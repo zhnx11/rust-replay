@@ -422,7 +422,8 @@ fn write_passthrough_mp4(
 
     let video_stream_idx = add_passthrough_stream(&sink_writer, &media_types.video, "video")?;
 
-    let sys_audio = if !snapshot.system_audio.is_empty() {
+    let sys_has_valid = snapshot.system_audio.iter().any(|p| !p.data.is_empty());
+    let sys_audio = if sys_has_valid {
         if let Some(ref mt) = media_types.system_audio {
             let idx = add_passthrough_stream(&sink_writer, mt, "system_audio")?;
             Some((idx, snapshot.system_audio.as_slice()))
@@ -433,7 +434,8 @@ fn write_passthrough_mp4(
         None
     };
 
-    let mic_audio = if !snapshot.mic_audio.is_empty() {
+    let mic_has_valid = snapshot.mic_audio.iter().any(|p| !p.data.is_empty());
+    let mic_audio = if mic_has_valid {
         if let Some(ref mt) = media_types.mic_audio {
             let idx = add_passthrough_stream(&sink_writer, mt, "mic_audio")?;
             Some((idx, snapshot.mic_audio.as_slice()))
@@ -696,6 +698,7 @@ fn enforce_folder_quota(root_dir: &Path, max_folder_gb: u32, keep_newest: &Path)
     // Sort oldest first.
     mp4s.sort_by_key(|(mtime, _, _)| *mtime);
 
+    let keep_canon = std::fs::canonicalize(keep_newest).ok();
     let mut removed_count = 0usize;
     let mut freed_bytes = 0u64;
 
@@ -703,7 +706,12 @@ fn enforce_folder_quota(root_dir: &Path, max_folder_gb: u32, keep_newest: &Path)
         if total_bytes <= limit_bytes {
             break;
         }
-        if path == keep_newest {
+        let is_newest = path == keep_newest
+            || keep_canon
+                .as_ref()
+                .zip(std::fs::canonicalize(&path).ok())
+                .is_some_and(|(a, b)| *a == b);
+        if is_newest {
             continue;
         }
         match std::fs::remove_file(&path) {

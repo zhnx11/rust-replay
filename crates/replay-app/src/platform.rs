@@ -1,4 +1,5 @@
 use std::f32::consts::PI;
+use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -6,14 +7,33 @@ use anyhow::{Context, Result, bail};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use replay_core::SaveSoundPreset;
 use tracing::{info, warn};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
 use windows::Win32::Media::Audio::{
     PlaySoundW, SND_ASYNC, SND_FILENAME, SND_FLAGS, SND_MEMORY, SND_NODEFAULT,
 };
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::UI::Shell::{
+    DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{BOOL, HSTRING, PCWSTR};
 
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_VALUE_NAME: &str = "RustReplay";
@@ -421,4 +441,295 @@ fn parse_key_code(key: &str) -> Result<Code> {
         ),
     };
     Ok(code)
+}
+
+/// Copies a file path onto the Windows clipboard in `CF_HDROP` format so the user can press
+/// `Ctrl+V` directly inside Discord, Telegram, or File Explorer to attach/paste the `.mp4` clip.
+pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    if !path.exists() {
+        bail!("Файл не найден: {}", path.display());
+    }
+
+    // Resolve absolute path and strip any `\\?\` verbatim prefix that apps like Discord reject.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = resolved.to_string_lossy();
+    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+
+    let wide_path: Vec<u16> = clean_path.encode_utf16().collect();
+    let header_bytes = std::mem::size_of::<DROPFILES>();
+    // Double-null terminator required by CF_HDROP list format.
+    let path_bytes = (wide_path.len() + 2) * std::mem::size_of::<u16>();
+    let total_bytes = header_bytes + path_bytes;
+
+    unsafe {
+        let hglobal: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
+            .context("GlobalAlloc(CF_HDROP) failed")?;
+
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            bail!("GlobalLock(CF_HDROP) returned null");
+        }
+
+        let dropfiles = DROPFILES {
+            pFiles: header_bytes as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: BOOL(0),
+            fWide: BOOL(1),
+        };
+        std::ptr::write_unaligned(ptr as *mut DROPFILES, dropfiles);
+
+        let dst_wide = (ptr as *mut u8).add(header_bytes) as *mut u16;
+        std::ptr::copy_nonoverlapping(wide_path.as_ptr(), dst_wide, wide_path.len());
+        *dst_wide.add(wide_path.len()) = 0;
+        *dst_wide.add(wide_path.len() + 1) = 0;
+
+        let _ = GlobalUnlock(hglobal);
+
+        if let Err(err) = OpenClipboard(None) {
+            let _ = GlobalFree(Some(hglobal));
+            return Err(err).context("OpenClipboard failed");
+        }
+
+        let set_res = (|| -> Result<()> {
+            EmptyClipboard().context("EmptyClipboard failed")?;
+            SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hglobal.0)))
+                .context("SetClipboardData(CF_HDROP) failed")?;
+            Ok(())
+        })();
+
+        let _ = CloseClipboard();
+
+        if let Err(err) = set_res {
+            // Ownership transfers to Windows only when SetClipboardData succeeds.
+            let _ = GlobalFree(Some(hglobal));
+            return Err(err);
+        }
+    }
+
+    info!(path = %clean_path, "Copied clip file to Windows clipboard (CF_HDROP)");
+    Ok(())
+}
+
+/// Moves a clip file to the Windows Recycle Bin (`SHFileOperationW` + `FOF_ALLOWUNDO`) so
+/// accidental deletions can be restored.
+pub fn delete_file_to_recycle_bin(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = resolved.to_string_lossy();
+    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+
+    // SHFileOperationW requires a double-null-terminated UTF-16 string.
+    let mut wide: Vec<u16> = clean_path.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        bail!("SHFileOperationW(FO_DELETE) failed with code {code}");
+    }
+
+    info!(path = %clean_path, "Moved clip to Windows Recycle Bin");
+    Ok(())
+}
+
+/// Opens an HTTPS URL in the user's default web browser via `ShellExecuteW` (no console flash).
+pub fn open_url_in_browser(url: &str) {
+    let verb = HSTRING::from("open");
+    let target = HSTRING::from(url);
+    unsafe {
+        let _ = ShellExecuteW(None, &verb, &target, None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Result of checking GitHub Releases for `zhnx11/rust-replay`.
+#[derive(Debug, Clone)]
+pub enum UpdateCheckResult {
+    UpToDate { latest_tag: String },
+    UpdateAvailable { latest_tag: String, release_url: String },
+}
+
+struct WinHttpHandle(*mut c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Queries `https://api.github.com/repos/zhnx11/rust-replay/releases/latest` using native
+/// Windows WinHTTP (TLS 1.3 + system proxy, zero external HTTP crate dependencies).
+pub fn check_github_latest_release(current_version: &str) -> Result<UpdateCheckResult> {
+    const FALLBACK_URL: &str = "https://github.com/zhnx11/rust-replay/releases/latest";
+
+    let ua = HSTRING::from(format!("rust-replay/{current_version}"));
+    let session = unsafe {
+        WinHttpOpen(
+            &ua,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        bail!("WinHttpOpen failed");
+    }
+    let _session = WinHttpHandle(session);
+
+    let host = HSTRING::from("api.github.com");
+    let connect = unsafe { WinHttpConnect(session, &host, 443, 0) };
+    if connect.is_null() {
+        bail!("Не удалось подключиться к api.github.com");
+    }
+    let _connect = WinHttpHandle(connect);
+
+    let method = HSTRING::from("GET");
+    let path = HSTRING::from("/repos/zhnx11/rust-replay/releases/latest");
+    let request = unsafe {
+        WinHttpOpenRequest(
+            connect,
+            &method,
+            &path,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if request.is_null() {
+        bail!("WinHttpOpenRequest failed");
+    }
+    let _request = WinHttpHandle(request);
+
+    let extra_headers: Vec<u16> = "Accept: application/vnd.github+json\r\n"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        WinHttpSendRequest(request, Some(&extra_headers), None, 0, 0, 0)
+            .context("Нет соединения с GitHub")?;
+        WinHttpReceiveResponse(request, std::ptr::null_mut())
+            .context("GitHub не ответил на запрос")?;
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_size = std::mem::size_of::<u32>() as u32;
+    let _ = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut c_void),
+            &mut status_size,
+            std::ptr::null_mut(),
+        )
+    };
+    if status_code == 404 {
+        return Ok(UpdateCheckResult::UpToDate {
+            latest_tag: format!("v{current_version}"),
+        });
+    }
+    if status_code != 200 {
+        bail!("GitHub API вернул HTTP {status_code}");
+    }
+
+    let mut body = Vec::with_capacity(4096);
+    loop {
+        let mut avail: u32 = 0;
+        unsafe {
+            WinHttpQueryDataAvailable(request, &mut avail)
+                .context("WinHttpQueryDataAvailable failed")?;
+        }
+        if avail == 0 {
+            break;
+        }
+        let to_read = avail.min(16 * 1024) as usize;
+        let start = body.len();
+        body.resize(start + to_read, 0);
+        let mut read: u32 = 0;
+        unsafe {
+            WinHttpReadData(
+                request,
+                body[start..].as_mut_ptr() as *mut c_void,
+                to_read as u32,
+                &mut read,
+            )
+            .context("WinHttpReadData failed")?;
+        }
+        body.truncate(start + read as usize);
+        if body.len() > 256 * 1024 {
+            break;
+        }
+    }
+
+    let json = String::from_utf8_lossy(&body);
+    let tag_name = extract_json_string_field(&json, "tag_name")
+        .context("Не удалось прочитать версию релиза на GitHub")?;
+    let release_url =
+        extract_json_string_field(&json, "html_url").unwrap_or_else(|| FALLBACK_URL.to_string());
+
+    if is_newer_semver(&tag_name, current_version) {
+        Ok(UpdateCheckResult::UpdateAvailable {
+            latest_tag: tag_name,
+            release_url,
+        })
+    } else {
+        Ok(UpdateCheckResult::UpToDate {
+            latest_tag: tag_name,
+        })
+    }
+}
+
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in after_quote.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let base = clean.split('-').next()?;
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    match (parse_semver_tuple(candidate), parse_semver_tuple(current)) {
+        (Some(cand), Some(curr)) => cand > curr,
+        _ => false,
+    }
 }

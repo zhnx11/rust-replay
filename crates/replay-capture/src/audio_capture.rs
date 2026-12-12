@@ -11,8 +11,9 @@ use nnnoiseless::DenoiseState;
 use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, EDataFlow,
     IActivateAudioInterfaceAsyncOperation,
@@ -1087,6 +1088,35 @@ impl Drop for ThreadComGuard {
     }
 }
 
+/// Returns `true` for WASAPI errors indicating an audio device was unplugged, disabled,
+/// switched by Windows, or the Windows Audio service restarted.
+#[inline]
+fn is_wasapi_device_lost(hr: HRESULT) -> bool {
+    hr == AUDCLNT_E_DEVICE_INVALIDATED
+        || hr == AUDCLNT_E_SERVICE_NOT_RUNNING
+        || hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        || hr == AUDCLNT_E_RESOURCES_INVALIDATED
+}
+
+fn open_worker_source(
+    source: &WorkerSource,
+) -> Result<(IAudioClient, IAudioCaptureClient, SourceFormat, String)> {
+    let (audio_client, capture_client, src_fmt, dev_name) = match source {
+        WorkerSource::SystemLoopback(device_id) => init_system_loopback(device_id.as_deref())?,
+        WorkerSource::ProcessLoopback(pid) => {
+            let (c, cap, fmt) = init_process_loopback(*pid)?;
+            (c, cap, fmt, format!("Process PID {pid}"))
+        }
+        WorkerSource::Microphone(device_id) => init_microphone(device_id.as_deref())?,
+    };
+    unsafe {
+        audio_client
+            .Start()
+            .context("IAudioClient::Start failed")?;
+    }
+    Ok((audio_client, capture_client, src_fmt, dev_name))
+}
+
 fn run_mic_mixer_thread(
     device_id: Option<&str>,
     mic_controls: Arc<MicRuntimeControls>,
@@ -1102,7 +1132,7 @@ fn run_mic_mixer_thread(
         }
     };
 
-    let (audio_client, capture_client, src_fmt, dev_name) = match init_microphone(device_id) {
+    let (init_client, init_cap, mut src_fmt, mut dev_name) = match init_microphone(device_id) {
         Ok(v) => v,
         Err(err) => {
             let _ = init_tx.send(Err(anyhow::anyhow!("{err:#}")));
@@ -1110,7 +1140,7 @@ fn run_mic_mixer_thread(
         }
     };
 
-    if let Err(err) = unsafe { audio_client.Start().context("Mic IAudioClient::Start failed") } {
+    if let Err(err) = unsafe { init_client.Start().context("Mic IAudioClient::Start failed") } {
         let _ = init_tx.send(Err(anyhow::anyhow!("{err:#}")));
         return Err(err);
     }
@@ -1125,6 +1155,8 @@ fn run_mic_mixer_thread(
     );
     let _ = init_tx.send(Ok(()));
 
+    let mut active_stream: Option<(IAudioClient, IAudioCaptureClient)> = Some((init_client, init_cap));
+    let mut last_reconnect_attempt = Instant::now();
     let mut resampler = StereoLinearResampler::new(src_fmt.sample_rate);
     let mut denoiser = MicDenoiser::new();
     let mut gate_state = NoiseGateState::new();
@@ -1136,69 +1168,132 @@ fn run_mic_mixer_thread(
     while !stop_flag.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(6));
 
-        loop {
-            let next_frames = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
-            if next_frames == 0 {
-                break;
+        // Attempt automatic hot-plug reconnect every 500 ms if the microphone was unplugged.
+        if active_stream.is_none() {
+            mic_controls.update_peak(0.0);
+            if last_reconnect_attempt.elapsed() >= Duration::from_millis(500) {
+                last_reconnect_attempt = Instant::now();
+                if let Ok((new_client, new_cap, new_fmt, new_name)) = init_microphone(device_id) {
+                    if unsafe { new_client.Start() }.is_ok() {
+                        src_fmt = new_fmt;
+                        dev_name = new_name;
+                        resampler = StereoLinearResampler::new(src_fmt.sample_rate);
+                        active_stream = Some((new_client, new_cap));
+                        info!(
+                            device = %dev_name,
+                            src_rate = src_fmt.sample_rate,
+                            "WASAPI microphone reconnected after hot-plug / device change"
+                        );
+                    }
+                }
             }
+            continue;
+        }
 
-            let mut data_ptr: *mut u8 = std::ptr::null_mut();
-            let mut num_frames: u32 = 0;
-            let mut flags: u32 = 0;
-
-            let get_res = unsafe {
-                capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-            };
-            if let Err(err) = get_res {
-                warn!(error = ?err, "Mic IAudioCaptureClient::GetBuffer failed");
-                break;
-            }
-
-            temp_stereo_src.clear();
-            temp_48k.clear();
-
-            if num_frames > 0 {
-                let is_silent =
-                    (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
-                if is_silent {
-                    temp_stereo_src.resize(num_frames as usize * 2, 0);
-                } else {
-                    let byte_len = num_frames as usize * src_fmt.block_align as usize;
-                    let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                    decode_to_stereo_i16(raw, num_frames as usize, src_fmt, &mut temp_stereo_src);
+        let mut device_lost = false;
+        if let Some((_, ref capture_client)) = active_stream {
+            loop {
+                let next_frames = match unsafe { capture_client.GetNextPacketSize() } {
+                    Ok(n) => n,
+                    Err(err) if is_wasapi_device_lost(err.code()) => {
+                        warn!(
+                            device = %dev_name,
+                            error = ?err,
+                            "WASAPI microphone invalidated/unplugged; waiting to reconnect automatically"
+                        );
+                        device_lost = true;
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                if next_frames == 0 {
+                    break;
                 }
 
-                // Pipeline order: WASAPI 48 kHz -> RNNoise (Wet/Dry) -> mic_gain -> Noise Gate -> VU & mix.
-                resampler.push_stereo_frames(&temp_stereo_src, &mut temp_48k);
-                denoiser.process_stereo_48k(
-                    &temp_48k,
-                    mic_controls.noise_suppression(),
-                    mic_controls.noise_suppression_strength(),
-                    mic_controls.is_muted(),
-                    &mut denoised_48k,
-                );
-                if !denoised_48k.is_empty() {
-                    let peak = apply_gain_gate_and_measure(
-                        &mut denoised_48k,
-                        mic_controls.gain(),
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+
+                let get_res = unsafe {
+                    capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                };
+                if let Err(err) = get_res {
+                    if is_wasapi_device_lost(err.code()) {
+                        warn!(
+                            device = %dev_name,
+                            error = ?err,
+                            "WASAPI microphone invalidated during GetBuffer; waiting to reconnect automatically"
+                        );
+                        device_lost = true;
+                    } else {
+                        warn!(error = ?err, "Mic IAudioCaptureClient::GetBuffer failed");
+                    }
+                    break;
+                }
+
+                temp_stereo_src.clear();
+                temp_48k.clear();
+
+                if num_frames > 0 {
+                    let is_silent =
+                        (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                    if is_silent {
+                        temp_stereo_src.resize(num_frames as usize * 2, 0);
+                    } else {
+                        let byte_len = num_frames as usize * src_fmt.block_align as usize;
+                        let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                        decode_to_stereo_i16(
+                            raw,
+                            num_frames as usize,
+                            src_fmt,
+                            &mut temp_stereo_src,
+                        );
+                    }
+
+                    // Pipeline order: WASAPI 48 kHz -> RNNoise (Wet/Dry) -> mic_gain -> Noise Gate -> VU & mix.
+                    resampler.push_stereo_frames(&temp_stereo_src, &mut temp_48k);
+                    denoiser.process_stereo_48k(
+                        &temp_48k,
+                        mic_controls.noise_suppression(),
+                        mic_controls.noise_suppression_strength(),
                         mic_controls.is_muted(),
-                        mic_controls.noise_gate(),
-                        &mut gate_state,
+                        &mut denoised_48k,
                     );
-                    mic_controls.update_peak(peak);
-                    mic_pcm.push(&denoised_48k);
-                    total_frames_captured += (denoised_48k.len() / 2) as u64;
+                    if !denoised_48k.is_empty() {
+                        let peak = apply_gain_gate_and_measure(
+                            &mut denoised_48k,
+                            mic_controls.gain(),
+                            mic_controls.is_muted(),
+                            mic_controls.noise_gate(),
+                            &mut gate_state,
+                        );
+                        mic_controls.update_peak(peak);
+                        mic_pcm.push(&denoised_48k);
+                        total_frames_captured += (denoised_48k.len() / 2) as u64;
+                    }
+                }
+
+                unsafe {
+                    let _ = capture_client.ReleaseBuffer(num_frames);
                 }
             }
+        }
 
-            unsafe {
-                let _ = capture_client.ReleaseBuffer(num_frames);
+        if device_lost {
+            if let Some((old_client, _)) = active_stream.take() {
+                unsafe {
+                    let _ = old_client.Stop();
+                }
             }
+            mic_controls.update_peak(0.0);
+            last_reconnect_attempt = Instant::now();
         }
     }
 
-    unsafe {
-        let _ = audio_client.Stop();
+    if let Some((audio_client, _)) = active_stream {
+        unsafe {
+            let _ = audio_client.Stop();
+        }
     }
 
     let max_peak = mic_controls.session_max_peak();
@@ -1243,25 +1338,9 @@ fn run_audio_thread(
         SendMediaType,
         String,
     )> {
-        let (audio_client, capture_client, src_fmt, dev_name) = match source {
-            WorkerSource::SystemLoopback(ref device_id) => {
-                init_system_loopback(device_id.as_deref())?
-            }
-            WorkerSource::ProcessLoopback(pid) => {
-                let (c, cap, fmt) = init_process_loopback(pid)?;
-                (c, cap, fmt, format!("Process PID {pid}"))
-            }
-            WorkerSource::Microphone(ref device_id) => init_microphone(device_id.as_deref())?,
-        };
-
+        let (audio_client, capture_client, src_fmt, dev_name) = open_worker_source(&source)?;
         let encoder = AacEncoder::new(label, audio_bitrate_kbps)?;
         let out_media_type = encoder.clone_output_media_type()?;
-
-        unsafe {
-            audio_client
-                .Start()
-                .context("IAudioClient::Start failed")?;
-        }
 
         info!(
             track = label,
@@ -1283,7 +1362,7 @@ fn run_audio_thread(
         ))
     })();
 
-    let (audio_client, capture_client, src_fmt, mut encoder, dev_name) = match init_res {
+    let (init_client, init_cap, mut src_fmt, mut encoder, mut dev_name) = match init_res {
         Ok(v) => {
             let _ = init_tx.send(Ok(v.4));
             (v.0, v.1, v.2, v.3, v.5)
@@ -1294,6 +1373,8 @@ fn run_audio_thread(
         }
     };
 
+    let mut active_stream: Option<(IAudioClient, IAudioCaptureClient)> = Some((init_client, init_cap));
+    let mut last_reconnect_attempt = Instant::now();
     let mut resampler = StereoLinearResampler::new(src_fmt.sample_rate);
     let mut mic_denoiser = mic_controls.as_ref().map(|_| MicDenoiser::new());
     let mut gate_state = NoiseGateState::new();
@@ -1314,92 +1395,152 @@ fn run_audio_thread(
 
         let mut received_any_wasapi = false;
 
-        loop {
-            let next_packet_frames = unsafe {
-                match capture_client.GetNextPacketSize() {
+        // If the audio endpoint was unplugged/invalidated, keep filling silence on timeline below
+        // and try reconnecting cleanly every 500 ms.
+        if active_stream.is_none() {
+            if last_reconnect_attempt.elapsed() >= Duration::from_millis(500) {
+                last_reconnect_attempt = Instant::now();
+                if let Ok((new_client, new_cap, new_fmt, new_name)) = open_worker_source(&source) {
+                    src_fmt = new_fmt;
+                    dev_name = new_name;
+                    resampler = StereoLinearResampler::new(src_fmt.sample_rate);
+                    active_stream = Some((new_client, new_cap));
+                    info!(
+                        track = label,
+                        device = %dev_name,
+                        src_rate = src_fmt.sample_rate,
+                        "WASAPI audio stream reconnected cleanly after device change"
+                    );
+                }
+            }
+        }
+
+        let mut device_lost = false;
+        if let Some((_, ref capture_client)) = active_stream {
+            loop {
+                let next_packet_frames = match unsafe { capture_client.GetNextPacketSize() } {
                     Ok(n) => n,
+                    Err(e) if is_wasapi_device_lost(e.code()) => {
+                        warn!(
+                            track = label,
+                            device = %dev_name,
+                            error = ?e,
+                            "WASAPI audio device invalidated/disconnected; switching to silence-fill and auto-reconnecting"
+                        );
+                        device_lost = true;
+                        break;
+                    }
                     Err(e) => {
                         warn!(track = label, error = ?e, "IAudioCaptureClient::GetNextPacketSize error");
-                        0
+                        break;
                     }
-                }
-            };
-            if next_packet_frames == 0 {
-                break;
-            }
-
-            let mut data_ptr: *mut u8 = std::ptr::null_mut();
-            let mut num_frames: u32 = 0;
-            let mut flags: u32 = 0;
-
-            let get_res = unsafe {
-                capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-            };
-            if let Err(err) = get_res {
-                warn!(track = label, error = ?err, "IAudioCaptureClient::GetBuffer failed");
-                break;
-            }
-
-            received_any_wasapi = true;
-            temp_stereo_src.clear();
-
-            if num_frames > 0 {
-                let is_silent =
-                    (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
-                if is_silent {
-                    temp_stereo_src.resize(num_frames as usize * 2, 0);
-                } else {
-                    let byte_len = num_frames as usize * src_fmt.block_align as usize;
-                    let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                    decode_to_stereo_i16(raw, num_frames as usize, src_fmt, &mut temp_stereo_src);
+                };
+                if next_packet_frames == 0 {
+                    break;
                 }
 
-                // If this thread IS a standalone microphone track:
-                // WASAPI 48 kHz -> RNNoise (Wet/Dry) -> mic_gain -> Noise Gate -> VU-meter & AAC.
-                if let Some(ref ctrl) = mic_controls {
-                    temp_mic_48k.clear();
-                    resampler.push_stereo_frames(&temp_stereo_src, &mut temp_mic_48k);
-                    if let Some(ref mut denoiser) = mic_denoiser {
-                        denoiser.process_stereo_48k(
-                            &temp_mic_48k,
-                            ctrl.noise_suppression(),
-                            ctrl.noise_suppression_strength(),
-                            ctrl.is_muted(),
-                            &mut denoised_mic_48k,
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+
+                let get_res = unsafe {
+                    capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                };
+                if let Err(err) = get_res {
+                    if is_wasapi_device_lost(err.code()) {
+                        warn!(
+                            track = label,
+                            device = %dev_name,
+                            error = ?err,
+                            "WASAPI audio device invalidated during GetBuffer; switching to silence-fill and auto-reconnecting"
                         );
+                        device_lost = true;
                     } else {
-                        denoised_mic_48k.clear();
-                        denoised_mic_48k.extend_from_slice(&temp_mic_48k);
+                        warn!(track = label, error = ?err, "IAudioCaptureClient::GetBuffer failed");
                     }
-                    if !denoised_mic_48k.is_empty() {
-                        let peak = apply_gain_gate_and_measure(
-                            &mut denoised_mic_48k,
-                            ctrl.gain(),
-                            ctrl.is_muted(),
-                            ctrl.noise_gate(),
-                            &mut gate_state,
+                    break;
+                }
+
+                received_any_wasapi = true;
+                temp_stereo_src.clear();
+
+                if num_frames > 0 {
+                    let is_silent =
+                        (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                    if is_silent {
+                        temp_stereo_src.resize(num_frames as usize * 2, 0);
+                    } else {
+                        let byte_len = num_frames as usize * src_fmt.block_align as usize;
+                        let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                        decode_to_stereo_i16(
+                            raw,
+                            num_frames as usize,
+                            src_fmt,
+                            &mut temp_stereo_src,
                         );
-                        ctrl.update_peak(peak);
-                        pcm_48k_fifo.extend_from_slice(&denoised_mic_48k);
                     }
-                } else {
-                    let start_idx = pcm_48k_fifo.len();
-                    resampler.push_stereo_frames(&temp_stereo_src, &mut pcm_48k_fifo);
-                    if let Some(ref sys_ctrl) = system_controls {
-                        // Apply game/system volume with soft clipping and update system audio VU-meter
-                        // BEFORE mixing microphone voice in, so system_volume only scales game/system audio.
-                        let peak = apply_system_volume_and_measure(
-                            &mut pcm_48k_fifo[start_idx..],
-                            sys_ctrl.volume(),
-                        );
-                        sys_ctrl.update_peak(peak);
+
+                    // If this thread IS a standalone microphone track:
+                    // WASAPI 48 kHz -> RNNoise (Wet/Dry) -> mic_gain -> Noise Gate -> VU-meter & AAC.
+                    if let Some(ref ctrl) = mic_controls {
+                        temp_mic_48k.clear();
+                        resampler.push_stereo_frames(&temp_stereo_src, &mut temp_mic_48k);
+                        if let Some(ref mut denoiser) = mic_denoiser {
+                            denoiser.process_stereo_48k(
+                                &temp_mic_48k,
+                                ctrl.noise_suppression(),
+                                ctrl.noise_suppression_strength(),
+                                ctrl.is_muted(),
+                                &mut denoised_mic_48k,
+                            );
+                        } else {
+                            denoised_mic_48k.clear();
+                            denoised_mic_48k.extend_from_slice(&temp_mic_48k);
+                        }
+                        if !denoised_mic_48k.is_empty() {
+                            let peak = apply_gain_gate_and_measure(
+                                &mut denoised_mic_48k,
+                                ctrl.gain(),
+                                ctrl.is_muted(),
+                                ctrl.noise_gate(),
+                                &mut gate_state,
+                            );
+                            ctrl.update_peak(peak);
+                            pcm_48k_fifo.extend_from_slice(&denoised_mic_48k);
+                        }
+                    } else {
+                        let start_idx = pcm_48k_fifo.len();
+                        resampler.push_stereo_frames(&temp_stereo_src, &mut pcm_48k_fifo);
+                        if let Some(ref sys_ctrl) = system_controls {
+                            // Apply game/system volume with soft clipping and update system audio VU-meter
+                            // BEFORE mixing microphone voice in, so system_volume only scales game/system audio.
+                            let peak = apply_system_volume_and_measure(
+                                &mut pcm_48k_fifo[start_idx..],
+                                sys_ctrl.volume(),
+                            );
+                            sys_ctrl.update_peak(peak);
+                        }
                     }
                 }
-            }
 
-            unsafe {
-                let _ = capture_client.ReleaseBuffer(num_frames);
+                unsafe {
+                    let _ = capture_client.ReleaseBuffer(num_frames);
+                }
             }
+        }
+
+        if device_lost {
+            if let Some((old_client, _)) = active_stream.take() {
+                unsafe {
+                    let _ = old_client.Stop();
+                }
+            }
+            if let Some(ref ctrl) = mic_controls {
+                ctrl.update_peak(0.0);
+            } else if let Some(ref sys_ctrl) = system_controls {
+                sys_ctrl.update_peak(0.0);
+            }
+            last_reconnect_attempt = Instant::now();
         }
 
         // Smoothly decay system VU-meter toward 0 when no WASAPI loopback packets arrive (silence).
@@ -1485,8 +1626,10 @@ fn run_audio_thread(
         }
     }
 
-    unsafe {
-        let _ = audio_client.Stop();
+    if let Some((audio_client, _)) = active_stream {
+        unsafe {
+            let _ = audio_client.Stop();
+        }
     }
 
     if let Some(ref ctrl) = mic_controls {

@@ -1037,6 +1037,7 @@ fn run_session_inner(
         st.process_loopback_pid = current_process_pid;
         st.process_loopback_name = current_process_name.clone();
         st.process_loopback_error = initial_process_error;
+        st.window_capture_waiting = capturer.is_window_waiting();
     }
     let _ = init_tx.send(Ok(()));
 
@@ -1066,6 +1067,7 @@ fn run_session_inner(
     let mut last_telemetry_update = Instant::now();
     let mut pipeline_telemetry = PipelineTelemetry::new();
     let mut last_fg_check = Instant::now();
+    let mut last_capture_err_log: Option<Instant> = None;
     let mut failed_pid_cooldown: Option<(u32, Instant)> = None;
     let mut active_muxers: Vec<JoinHandle<Result<PathBuf>>> = Vec::new();
     let mut live_recorder: Option<LiveMp4Recorder> = None;
@@ -1334,7 +1336,12 @@ fn run_session_inner(
                 None
             }
             Err(err) => {
-                warn!(error = %err, "Desktop capture transient error; retrying without resetting RingBuffer");
+                if last_capture_err_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    last_capture_err_log = Some(Instant::now());
+                    warn!(error = %err, "Desktop capture transient error; retrying without resetting RingBuffer");
+                }
                 None
             }
         };
@@ -1376,6 +1383,7 @@ fn run_session_inner(
             st.buffered_secs = stats.duration_secs;
             st.is_direct_recording = live_recorder.is_some();
             st.direct_recording_secs = live_recorder.as_ref().map(|r| r.elapsed_secs()).unwrap_or(0.0);
+            st.window_capture_waiting = capturer.is_window_waiting();
         }
     }
 

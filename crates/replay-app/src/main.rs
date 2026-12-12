@@ -5,7 +5,7 @@ mod overlay;
 mod platform;
 mod ui;
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,8 +217,27 @@ fn init_logging(headless_test: bool) {
         .and_then(|p| p.parent().map(|d| d.join("rust-replay.log")))
         .unwrap_or_else(|| PathBuf::from("rust-replay.log"));
 
-    let file = File::create(&log_path)
-        .or_else(|_| File::create("rust-replay.log"))
+    // Rotate rust-replay.log -> rust-replay.old.log when exceeding 5 MB so logs never grow unbounded
+    // while preserving crash diagnostics across restarts.
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let old_path = log_path.with_file_name("rust-replay.old.log");
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(&log_path, &old_path);
+        }
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .or_else(|_| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("rust-replay.log")
+        })
         .ok()
         .map(|f| Arc::new(Mutex::new(f)));
 
@@ -279,7 +298,10 @@ fn main() -> Result<()> {
 
     init_logging(headless_test);
 
-    info!("Starting rust-replay v0.2.0 (Zero-Copy GPU + Mixed/Multi-Track WASAPI + Safe Overlay)");
+    info!(
+        "Starting rust-replay v{} (Zero-Copy GPU + Mixed/Multi-Track WASAPI + Safe Overlay)",
+        env!("CARGO_PKG_VERSION")
+    );
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

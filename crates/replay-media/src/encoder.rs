@@ -22,7 +22,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -185,12 +186,20 @@ impl HardwareEncoder {
             CodecChoice::Hevc => vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
             CodecChoice::H264 => vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
         };
+        let preferred_codec = priority[0];
         let mut last_error: Option<anyhow::Error> = None;
 
-        for codec in priority {
+        for (idx, codec) in priority.into_iter().enumerate() {
             let candidates = enumerate_hardware_activates(Some(codec.mf_subtype()))?;
             if candidates.is_empty() {
-                info!(codec = codec.name(), "No hardware MFT found");
+                if idx == 0 && config.codec_choice != CodecChoice::Auto {
+                    warn!(
+                        requested_codec = codec.name(),
+                        "Requested hardware encoder is not available on this GPU; automatically falling back to next supported codec (AV1 -> HEVC -> H.264)"
+                    );
+                } else {
+                    info!(codec = codec.name(), "No hardware MFT found");
+                }
                 continue;
             }
 
@@ -218,6 +227,14 @@ impl HardwareEncoder {
 
                 match Self::try_init_mft(activate, mft_name.clone(), dxgi_manager, config, codec) {
                     Ok(encoder) => {
+                        if codec != preferred_codec && config.codec_choice != CodecChoice::Auto {
+                            warn!(
+                                requested_codec = preferred_codec.name(),
+                                active_codec = codec.name(),
+                                mft = %encoder.mft_name,
+                                "Hardware encoder fell back automatically because requested codec was unsupported on this GPU"
+                            );
+                        }
                         info!(
                             codec = codec.name(),
                             mft = %encoder.mft_name,
@@ -456,17 +473,47 @@ impl HardwareEncoder {
             Self::configure_codec_api(&mft, config, "pre-type");
 
             // 5. Set compressed OUTPUT media type first (required order for video encoder MFTs).
-            let output_type = build_output_media_type(config, codec)?;
-            unsafe {
-                mft.SetOutputType(output_stream_id, &output_type, 0)
-                    .context("IMFTransform::SetOutputType failed")?;
+            // If an older GPU driver (e.g. GTX 1650/1660, RX 580/5700) rejects strict profile or
+            // full color range metadata, retry with a minimal relaxed output media type before
+            // letting the outer loop fall back to HEVC / H.264.
+            let output_type = build_output_media_type(config, codec, false)?;
+            if let Err(first_err) = unsafe { mft.SetOutputType(output_stream_id, &output_type, 0) } {
+                let relaxed = build_output_media_type(config, codec, true)?;
+                if let Err(second_err) = unsafe { mft.SetOutputType(output_stream_id, &relaxed, 0) }
+                {
+                    return Err(second_err).with_context(|| {
+                        format!(
+                            "IMFTransform::SetOutputType failed (strict: {first_err}; relaxed also rejected)"
+                        )
+                    });
+                }
+                warn!(
+                    codec = codec.name(),
+                    mft = %mft_name,
+                    strict_error = %first_err,
+                    "Hardware MFT rejected strict output type; initialized with relaxed output profile/color metadata"
+                );
             }
 
-            // 6. Set uncompressed NV12 INPUT media type.
-            let input_type = build_input_media_type(config)?;
-            unsafe {
-                mft.SetInputType(input_stream_id, &input_type, 0)
-                    .context("IMFTransform::SetInputType failed")?;
+            // 6. Set uncompressed NV12 INPUT media type (with relaxed fallback for older drivers).
+            let input_type = build_input_media_type(config, false)?;
+            if let Err(first_err) = unsafe { mft.SetInputType(input_stream_id, &input_type, 0) } {
+                let relaxed_in = build_input_media_type(config, true)?;
+                if let Err(second_err) =
+                    unsafe { mft.SetInputType(input_stream_id, &relaxed_in, 0) }
+                {
+                    return Err(second_err).with_context(|| {
+                        format!(
+                            "IMFTransform::SetInputType failed (strict: {first_err}; relaxed also rejected)"
+                        )
+                    });
+                }
+                warn!(
+                    codec = codec.name(),
+                    mft = %mft_name,
+                    strict_error = %first_err,
+                    "Hardware MFT rejected strict NV12 input type; initialized with relaxed NV12 input type"
+                );
             }
 
             // Re-apply ICodecAPI after media types in case the MFT only accepts certain properties
@@ -847,7 +894,15 @@ impl Drop for HardwareEncoder {
         if !self.drained {
             let _ = self.drain();
         }
-        // Release MFT COM interfaces before shutting down the activator.
+        // Explicitly notify end of streaming and detach IMFDXGIDeviceManager (0) BEFORE releasing
+        // the MFT and shutting down the activator so AMD AMF / NVIDIA NVENC / Intel QSV release
+        // internal D3D11 VRAM surfaces deterministically across repeated engine restarts.
+        if let Some(ref mft) = self.mft {
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+        }
         self.event_gen.take();
         self.mft.take();
         unsafe {
@@ -856,7 +911,11 @@ impl Drop for HardwareEncoder {
     }
 }
 
-fn build_output_media_type(config: &EncoderConfig, codec: VideoCodec) -> Result<IMFMediaType> {
+fn build_output_media_type(
+    config: &EncoderConfig,
+    codec: VideoCodec,
+    relaxed: bool,
+) -> Result<IMFMediaType> {
     let media_type = unsafe { MFCreateMediaType().context("MFCreateMediaType failed")? };
     unsafe {
         media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -866,25 +925,29 @@ fn build_output_media_type(config: &EncoderConfig, codec: VideoCodec) -> Result<
         media_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(config.width, config.height))?;
         media_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(config.fps, 1))?;
         media_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-        media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, config.mf_nominal_range())?;
 
-        match codec {
-            VideoCodec::H264 => {
-                media_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        if !relaxed {
+            media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, config.mf_nominal_range())?;
+
+            match codec {
+                VideoCodec::H264 => {
+                    media_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+                }
+                VideoCodec::Hevc => {
+                    media_type
+                        .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)?;
+                }
+                VideoCodec::Av1 => {}
             }
-            VideoCodec::Hevc => {
-                media_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)?;
-            }
-            VideoCodec::Av1 => {}
         }
     }
     Ok(media_type)
 }
 
-fn build_input_media_type(config: &EncoderConfig) -> Result<IMFMediaType> {
+fn build_input_media_type(config: &EncoderConfig, relaxed: bool) -> Result<IMFMediaType> {
     let media_type = unsafe { MFCreateMediaType().context("MFCreateMediaType failed")? };
     unsafe {
         media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -893,10 +956,12 @@ fn build_input_media_type(config: &EncoderConfig) -> Result<IMFMediaType> {
         media_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(config.width, config.height))?;
         media_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(config.fps, 1))?;
         media_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-        media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, config.mf_nominal_range())?;
+        if !relaxed {
+            media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, config.mf_nominal_range())?;
+        }
     }
     Ok(media_type)
 }

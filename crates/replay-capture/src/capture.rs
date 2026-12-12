@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -426,6 +427,15 @@ impl DesktopCapturer {
         }
     }
 
+    /// Returns `true` in Window Capture mode when the selected application window is closed or
+    /// minimized and the capturer is quietly waiting for it to reopen.
+    pub fn is_window_waiting(&self) -> bool {
+        match &self.backend {
+            CaptureBackend::WgcWindow(w) => w.active.is_none(),
+            _ => false,
+        }
+    }
+
     pub fn take_access_lost_events(&mut self) -> u64 {
         match &mut self.backend {
             CaptureBackend::Wgc(_) | CaptureBackend::WgcWindow(_) => 0,
@@ -466,7 +476,9 @@ struct ActiveWindowCapture {
     pid: u32,
     exe_stem: String,
     label: String,
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
+    item_closed: Arc<AtomicBool>,
+    item_closed_token: i64,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
@@ -476,6 +488,7 @@ struct ActiveWindowCapture {
 
 impl Drop for ActiveWindowCapture {
     fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.item_closed_token);
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         let _ = self.session.Close();
         clear_latest_wgc_frame(&self.latest_frame);
@@ -624,6 +637,7 @@ impl WgcWindowCapturer {
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded (window) failed")?;
 
+        let (item_closed, item_closed_token) = subscribe_wgc_item_closed(&item)?;
         let (latest_frame, frame_arrived_token) = subscribe_wgc_frame_arrived(&frame_pool)?;
 
         let session = frame_pool
@@ -645,7 +659,9 @@ impl WgcWindowCapturer {
             pid: win.pid,
             exe_stem: win.exe_stem(),
             label: win.display_label(),
-            _item: item,
+            item,
+            item_closed,
+            item_closed_token,
             frame_pool,
             session,
             pool_size: initial_size,
@@ -677,12 +693,13 @@ impl WgcWindowCapturer {
     }
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
-        // 1. Check if the currently attached window was closed or minimized.
+        // 1. Check if the currently attached window was closed, minimized, or lost its WGC item.
         if let Some(ref act) = self.active {
             let alive = unsafe { IsWindow(Some(act.hwnd)) }.as_bool();
             let minimized = alive && unsafe { IsIconic(act.hwnd) }.as_bool();
             let visible = alive && unsafe { IsWindowVisible(act.hwnd) }.as_bool();
-            if !alive || minimized || !visible {
+            let item_closed = act.item_closed.load(Ordering::Acquire);
+            if !alive || minimized || !visible || item_closed {
                 if !self.waiting_logged {
                     self.waiting_logged = true;
                     info!(
@@ -690,7 +707,8 @@ impl WgcWindowCapturer {
                         window = %act.label,
                         closed = !alive,
                         minimized,
-                        "Target window minimized/closed; holding last cached frame and awaiting reconnect"
+                        item_closed,
+                        "Target window minimized/closed or WGC session ended; holding cached frame and awaiting reconnect"
                     );
                 }
                 if !alive {
@@ -916,13 +934,17 @@ struct WgcCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
+    item_closed: Arc<AtomicBool>,
+    item_closed_token: i64,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     latest_frame: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
     frame_arrived_token: i64,
     closed: bool,
+    last_reinit_attempt: Option<Instant>,
+    reinit_logged: bool,
     /// Persistent GPU-side VRAM texture holding the most recent acquired frame (zero CPU access).
     frame_texture: ID3D11Texture2D,
     has_frame: bool,
@@ -932,13 +954,18 @@ struct WgcCapturer {
 }
 
 impl WgcCapturer {
-    fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
-        let supported = GraphicsCaptureSession::IsSupported()
-            .context("GraphicsCaptureSession::IsSupported failed")?;
-        if !supported {
-            bail!("Windows.Graphics.Capture is not supported on this Windows build");
-        }
-
+    fn create_monitor_session(
+        winrt_device: &IDirect3DDevice,
+    ) -> Result<(
+        GraphicsCaptureItem,
+        Arc<AtomicBool>,
+        i64,
+        Direct3D11CaptureFramePool,
+        GraphicsCaptureSession,
+        SizeInt32,
+        Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
+        i64,
+    )> {
         let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
         if hmonitor.is_invalid() {
             bail!("MonitorFromPoint(MONITOR_DEFAULTTOPRIMARY) returned invalid HMONITOR");
@@ -962,25 +989,15 @@ impl WgcCapturer {
             );
         }
 
-        let dxgi_device: IDXGIDevice = device
-            .cast()
-            .context("Failed to query IDXGIDevice from ID3D11Device")?;
-        let inspectable = unsafe {
-            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
-                .context("CreateDirect3D11DeviceFromDXGIDevice failed")?
-        };
-        let winrt_device: IDirect3DDevice = inspectable
-            .cast()
-            .context("Failed to cast WinRT Direct3D device to IDirect3DDevice")?;
-
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &winrt_device,
+            winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             WGC_FRAME_POOL_BUFFERS,
             initial_size,
         )
         .context("Direct3D11CaptureFramePool::CreateFreeThreaded failed")?;
 
+        let (item_closed, item_closed_token) = subscribe_wgc_item_closed(&item)?;
         let (latest_frame, frame_arrived_token) = subscribe_wgc_frame_arrived(&frame_pool)?;
 
         let session = frame_pool
@@ -998,6 +1015,47 @@ impl WgcCapturer {
         session
             .StartCapture()
             .context("GraphicsCaptureSession::StartCapture failed")?;
+
+        Ok((
+            item,
+            item_closed,
+            item_closed_token,
+            frame_pool,
+            session,
+            initial_size,
+            latest_frame,
+            frame_arrived_token,
+        ))
+    }
+
+    fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+        let supported = GraphicsCaptureSession::IsSupported()
+            .context("GraphicsCaptureSession::IsSupported failed")?;
+        if !supported {
+            bail!("Windows.Graphics.Capture is not supported on this Windows build");
+        }
+
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .context("Failed to query IDXGIDevice from ID3D11Device")?;
+        let inspectable = unsafe {
+            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .context("CreateDirect3D11DeviceFromDXGIDevice failed")?
+        };
+        let winrt_device: IDirect3DDevice = inspectable
+            .cast()
+            .context("Failed to cast WinRT Direct3D device to IDirect3DDevice")?;
+
+        let (
+            item,
+            item_closed,
+            item_closed_token,
+            frame_pool,
+            session,
+            initial_size,
+            latest_frame,
+            frame_arrived_token,
+        ) = Self::create_monitor_session(&winrt_device)?;
 
         let width = initial_size.Width as u32;
         let height = initial_size.Height as u32;
@@ -1017,13 +1075,17 @@ impl WgcCapturer {
             device,
             context,
             winrt_device,
-            _item: item,
+            item,
+            item_closed,
+            item_closed_token,
             frame_pool,
             session,
             pool_size: initial_size,
             latest_frame,
             frame_arrived_token,
             closed: false,
+            last_reinit_attempt: None,
+            reinit_logged: false,
             frame_texture,
             has_frame: false,
             width,
@@ -1037,6 +1099,7 @@ impl WgcCapturer {
             return;
         }
         self.closed = true;
+        let _ = self.item.RemoveClosed(self.item_closed_token);
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         let _ = self.session.Close();
         clear_latest_wgc_frame(&self.latest_frame);
@@ -1046,8 +1109,58 @@ impl WgcCapturer {
     /// Takes the freshest frame deposited by the asynchronous `FrameArrived` callback (preventing
     /// pool overflow / delivery throttling even when CS2 renders at 800+ FPS), copies it zero-copy
     /// into our persistent VRAM texture, closes the frame immediately, and recreates the pool
-    /// automatically whenever `ContentSize` changes (e.g. 2560x1440 <-> 1280x960 4:3).
+    /// automatically whenever `ContentSize` changes (e.g. 2560x1440 <-> 1280x960 4:3) or when
+    /// the WGC session closes after Windows Sleep/Hibernate, monitor change, or lock screen.
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
+        if self.item_closed.load(Ordering::Acquire) {
+            if !self.reinit_logged {
+                self.reinit_logged = true;
+                warn!(
+                    backend = "WGC",
+                    "WGC monitor capture session closed (sleep / monitor change / display reset); reinitializing with 500ms backoff"
+                );
+            }
+            if let Some(last) = self.last_reinit_attempt {
+                if last.elapsed() < WINDOW_RECONNECT_INTERVAL {
+                    return Ok(CaptureOutcome::Reinitializing);
+                }
+            }
+            self.last_reinit_attempt = Some(Instant::now());
+            self.close();
+            match Self::create_monitor_session(&self.winrt_device) {
+                Ok((
+                    item,
+                    item_closed,
+                    item_closed_token,
+                    frame_pool,
+                    session,
+                    pool_size,
+                    latest_frame,
+                    frame_arrived_token,
+                )) => {
+                    self.item = item;
+                    self.item_closed = item_closed;
+                    self.item_closed_token = item_closed_token;
+                    self.frame_pool = frame_pool;
+                    self.session = session;
+                    self.pool_size = pool_size;
+                    self.latest_frame = latest_frame;
+                    self.frame_arrived_token = frame_arrived_token;
+                    self.closed = false;
+                    self.reinit_logged = false;
+                    info!(
+                        backend = "WGC",
+                        src_width = pool_size.Width,
+                        src_height = pool_size.Height,
+                        "WGC monitor capture recovered cleanly after display/sleep transition"
+                    );
+                }
+                Err(_) => {
+                    return Ok(CaptureOutcome::Reinitializing);
+                }
+            }
+        }
+
         let mut latest = take_latest_wgc_frame(&self.latest_frame);
 
         // Before the very first frame arrives on startup, wait briefly up to `timeout_ms` so the
@@ -1209,6 +1322,21 @@ impl Drop for WgcCapturer {
     }
 }
 
+/// Subscribes to `GraphicsCaptureItem::Closed` so sleep/hibernate, monitor disconnects, or
+/// window capture surface destruction are detected cleanly without polling errors.
+fn subscribe_wgc_item_closed(item: &GraphicsCaptureItem) -> Result<(Arc<AtomicBool>, i64)> {
+    let closed_flag = Arc::new(AtomicBool::new(false));
+    let flag_clone = Arc::clone(&closed_flag);
+    let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+        flag_clone.store(true, Ordering::Release);
+        Ok(())
+    });
+    let token = item
+        .Closed(&handler)
+        .context("GraphicsCaptureItem::Closed subscription failed")?;
+    Ok((closed_flag, token))
+}
+
 /// Subscribes to `Direct3D11CaptureFramePool::FrameArrived` so every newly composed WGC frame is
 /// immediately pulled out of the 3-buffer pool into a single latest-frame slot. If an unconsumed
 /// frame was already waiting in the slot, it is closed immediately outside the mutex so the WGC
@@ -1346,7 +1474,11 @@ impl DxgiCapturer {
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
         if self.duplication.is_none() {
-            let active_backoff = if self.in_access_lost_storm {
+            // Escalate backoff cleanly to 500 ms during extended screen unavailability
+            // (Windows Lock Screen Win+L, Sleep/Hibernate, UAC secure desktop) to keep CPU & logs quiet.
+            let active_backoff = if self.reinit_attempts >= 5 {
+                Duration::from_millis(500)
+            } else if self.in_access_lost_storm {
                 self.storm_backoff
             } else {
                 REINIT_BACKOFF
@@ -1635,13 +1767,13 @@ impl DxgiCapturer {
                 true
             }
             Err(err) => {
-                if !self.in_access_lost_storm
-                    && (self.reinit_attempts == 1 || self.reinit_attempts.is_multiple_of(20))
-                {
+                // Log once when display becomes unavailable (e.g. Win+L lock screen, Sleep, UAC);
+                // stay quiet during extended lockouts and log again upon recovery.
+                if !self.in_access_lost_storm && self.reinit_attempts == 1 {
                     warn!(
                         attempt = self.reinit_attempts,
                         error = %err,
-                        "DXGI Desktop Duplication reinit deferred (display mode transition in progress); retrying with backoff"
+                        "DXGI Desktop Duplication unavailable (display sleep / lock screen / UAC / mode switch); retrying with 500ms backoff"
                     );
                 }
                 false

@@ -28,6 +28,7 @@ pub struct EngineStatus {
     pub process_loopback_pid: Option<u32>,
     pub process_loopback_name: Option<String>,
     pub process_loopback_error: Option<String>,
+    pub window_capture_waiting: bool,
 }
 
 /// Aggregated pipeline telemetry snapshot logged periodically to `rust-replay.log`.

@@ -40,7 +40,10 @@ use replay_media::collect_mp4_files;
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
 use crate::overlay::{OverlayAction, OverlayManager, ToastKind};
-use crate::platform::{apply_autostart, parse_hotkey, play_save_sound};
+use crate::platform::{
+    UpdateCheckResult, apply_autostart, check_github_latest_release, copy_file_to_clipboard,
+    delete_file_to_recycle_bin, open_url_in_browser, parse_hotkey, play_save_sound,
+};
 
 const HOTKEY_DEBOUNCE: Duration = Duration::from_millis(450);
 const WINDOW_W: f32 = 900.0;
@@ -103,6 +106,7 @@ enum UiCommand {
         running: bool,
         error: Option<String>,
     },
+    UpdateCheckFinished(Result<UpdateCheckResult, String>),
     Exit,
 }
 
@@ -338,6 +342,9 @@ struct ReplayApp {
     is_restarting: bool,
     exiting: bool,
     ui_feedback: Option<(String, bool)>,
+    copied_clip_feedback: Option<(PathBuf, Instant)>,
+    checking_updates: bool,
+    update_status: Option<(String, bool)>,
 }
 
 impl ReplayApp {
@@ -454,6 +461,9 @@ impl ReplayApp {
             is_restarting: false,
             exiting: false,
             ui_feedback: None,
+            copied_clip_feedback: None,
+            checking_updates: false,
+            update_status: None,
         }
     }
 
@@ -646,6 +656,28 @@ impl ReplayApp {
                         if let Some(ref ov) = self.overlay {
                             ov.update_state(false, false, self.engine.is_mic_muted());
                             ov.show_toast("Запись на паузе", "Буфер остановлен", ToastKind::Paused);
+                        }
+                    }
+                }
+                UiCommand::UpdateCheckFinished(res) => {
+                    self.checking_updates = false;
+                    match res {
+                        Ok(UpdateCheckResult::UpToDate { latest_tag }) => {
+                            self.update_status =
+                                Some((format!("У вас актуальная версия ({latest_tag})"), false));
+                        }
+                        Ok(UpdateCheckResult::UpdateAvailable {
+                            latest_tag,
+                            release_url,
+                        }) => {
+                            open_url_in_browser(&release_url);
+                            self.update_status = Some((
+                                format!("Доступна новая версия {latest_tag} — открыта страница релиза"),
+                                false,
+                            ));
+                        }
+                        Err(err) => {
+                            self.update_status = Some((format!("Ошибка проверки: {err}"), true));
                         }
                     }
                 }
@@ -1015,7 +1047,7 @@ impl eframe::App for ReplayApp {
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new("v0.3 • Zero-Copy GPU")
+                        RichText::new(format!("v{} • Zero-Copy GPU", env!("CARGO_PKG_VERSION")))
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
@@ -1200,13 +1232,19 @@ impl ReplayApp {
                 } else {
                     "Микрофон 2-й дорожкой"
                 };
+                let window_wait_suffix = if status.window_capture_waiting {
+                    " • Ожидание окна игры..."
+                } else {
+                    ""
+                };
                 format!(
-                    "{} • {}x{} • {} FPS • {}",
+                    "{} • {}x{} • {} FPS • {}{}",
                     status.active_codec,
                     status.resolution.0,
                     status.resolution.1,
                     status.fps,
-                    mic_desc
+                    mic_desc,
+                    window_wait_suffix
                 )
             } else {
                 "Нажмите «Возобновить», чтобы снова писать буфер в RAM".to_string()
@@ -1366,8 +1404,58 @@ impl ReplayApp {
                             );
                         });
 
+                        let is_copied = self
+                            .copied_clip_feedback
+                            .as_ref()
+                            .is_some_and(|(p, t)| p == &clip.path && t.elapsed() < Duration::from_secs(2));
+
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Показать в папке").clicked() {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            if clip_trash_button(ui)
+                                .on_hover_text("Удалить в корзину Windows")
+                                .clicked()
+                            {
+                                match delete_file_to_recycle_bin(&clip.path) {
+                                    Ok(()) => {
+                                        self.recent_replays = scan_recent_replays(
+                                            &self.active_config.resolved_output_dir(),
+                                            5,
+                                        );
+                                        self.ui_feedback =
+                                            Some(("Клип перемещён в корзину".to_string(), false));
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Failed to move clip to Recycle Bin");
+                                        self.ui_feedback =
+                                            Some((format!("Ошибка удаления: {err}"), true));
+                                    }
+                                }
+                            }
+
+                            if clip_copy_button(ui, is_copied)
+                                .on_hover_text("Копировать файл в буфер (Ctrl+V в Discord / Telegram)")
+                                .clicked()
+                            {
+                                match copy_file_to_clipboard(&clip.path) {
+                                    Ok(()) => {
+                                        self.copied_clip_feedback =
+                                            Some((clip.path.clone(), Instant::now()));
+                                        self.ui_feedback = Some((
+                                            "Скопировано! Нажмите Ctrl+V в Discord или Telegram"
+                                                .to_string(),
+                                            false,
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Failed to copy clip file to clipboard");
+                                        self.ui_feedback =
+                                            Some((format!("Ошибка копирования: {err}"), true));
+                                    }
+                                }
+                            }
+
+                            if ui.button("Папка").on_hover_text("Показать файл в проводнике").clicked() {
                                 reveal_file_in_explorer(&clip.path);
                             }
                             if ui.button("Открыть").clicked() {
@@ -2480,11 +2568,157 @@ impl ReplayApp {
                         }
                     });
             }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Версия rust-replay: v{}", env!("CARGO_PKG_VERSION")))
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(8.0);
+                let btn_label = if self.checking_updates {
+                    "Проверка..."
+                } else {
+                    "Проверить обновления"
+                };
+                if ui
+                    .add_enabled(!self.checking_updates, egui::Button::new(btn_label))
+                    .clicked()
+                {
+                    self.checking_updates = true;
+                    self.update_status = None;
+                    let tx = self.cmd_tx.clone();
+                    let ctx_clone = self.ctx.clone();
+                    let current_ver = env!("CARGO_PKG_VERSION").to_string();
+                    let _ = thread::Builder::new()
+                        .name("github-update-check".to_string())
+                        .spawn(move || {
+                            let res = check_github_latest_release(&current_ver)
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(UiCommand::UpdateCheckFinished(res));
+                            ctx_clone.request_repaint();
+                        });
+                }
+
+                if let Some((ref msg, is_err)) = self.update_status {
+                    ui.add_space(6.0);
+                    let col = if is_err {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        Color32::from_rgb(74, 222, 128)
+                    };
+                    ui.label(RichText::new(msg).size(11.5).color(col));
+                }
+            });
         });
     }
 }
 
 // ── UI Building Blocks ──────────────────────────────────────────────────────────────────
+
+/// Compact vector-icon button for copying a clip file (`CF_HDROP`) directly into Discord/Telegram.
+fn clip_copy_button(ui: &mut egui::Ui, copied: bool) -> egui::Response {
+    let label = if copied { "Скопировано!" } else { "Копировать" };
+    let desired = Vec2::new(if copied { 108.0 } else { 98.0 }, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if copied {
+            Color32::from_rgb(22, 68, 44)
+        } else if resp.hovered() {
+            Color32::from_rgb(40, 48, 62)
+        } else {
+            BG_ELEVATED
+        };
+        let stroke_col = if copied {
+            Color32::from_rgb(74, 222, 128)
+        } else {
+            BORDER_SUBTLE
+        };
+        let text_col = if copied {
+            Color32::from_rgb(134, 239, 172)
+        } else {
+            TEXT_PRIMARY
+        };
+
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+
+        // Minimalist clipboard / checkmark vector icon (12x12)
+        let ic = Pos2::new(rect.left() + 13.0, rect.center().y);
+        let stroke = Stroke::new(1.3, text_col);
+        if copied {
+            p.line_segment([Pos2::new(ic.x - 4.0, ic.y), Pos2::new(ic.x - 1.0, ic.y + 3.0)], stroke);
+            p.line_segment([Pos2::new(ic.x - 1.0, ic.y + 3.0), Pos2::new(ic.x + 4.5, ic.y - 3.5)], stroke);
+        } else {
+            let board = Rect::from_center_size(Pos2::new(ic.x, ic.y + 1.0), Vec2::new(8.5, 10.0));
+            p.rect_stroke(board, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            let clip_top = Rect::from_center_size(Pos2::new(ic.x, ic.y - 4.0), Vec2::new(4.5, 2.5));
+            p.rect_filled(clip_top, CornerRadius::same(1), text_col);
+        }
+
+        p.text(
+            Pos2::new(rect.left() + 23.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            text_col,
+        );
+    }
+    resp
+}
+
+/// Compact vector trash-can button that moves an unwanted clip to the Windows Recycle Bin.
+fn clip_trash_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if hovered {
+            Color32::from_rgb(76, 29, 36)
+        } else {
+            BG_BASE
+        };
+        let border = if hovered { ACCENT_RED } else { BORDER_SUBTLE };
+        let icon_col = if hovered {
+            Color32::from_rgb(252, 165, 165)
+        } else {
+            TEXT_SECONDARY
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let c = rect.center();
+        let st = Stroke::new(1.3, icon_col);
+        // Lid + handle
+        p.line_segment([Pos2::new(c.x - 5.0, c.y - 3.5), Pos2::new(c.x + 5.0, c.y - 3.5)], st);
+        p.line_segment([Pos2::new(c.x - 2.0, c.y - 5.5), Pos2::new(c.x + 2.0, c.y - 5.5)], st);
+        // Bin body
+        let body = Rect::from_min_max(
+            Pos2::new(c.x - 4.0, c.y - 3.0),
+            Pos2::new(c.x + 4.0, c.y + 5.5),
+        );
+        p.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+        // Inner ribs
+        p.line_segment([Pos2::new(c.x - 1.3, c.y - 1.0), Pos2::new(c.x - 1.3, c.y + 3.5)], st);
+        p.line_segment([Pos2::new(c.x + 1.3, c.y - 1.0), Pos2::new(c.x + 1.3, c.y + 3.5)], st);
+    }
+    resp
+}
 
 fn format_duration_short(total_secs: u32) -> String {
     if total_secs >= 60 && total_secs.is_multiple_of(60) {
