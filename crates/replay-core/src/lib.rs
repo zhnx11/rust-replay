@@ -1,0 +1,18 @@
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod packet;
+pub mod ring_buffer;
+pub mod telemetry;
+
+pub use config::{
+    AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
+    EncoderLatencyMode, OverlayCorner, RateControlMode, ResolutionPreset, SaveSoundPreset,
+};
+pub use packet::{
+    AAC_FRAME_DURATION_HNS, AAC_FRAME_SAMPLES, AUDIO_BITS_PER_SAMPLE, AUDIO_BYTES_PER_FRAME,
+    AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTrack, DEFAULT_AAC_BITRATE_KBPS, EncodedAudioPacket,
+    EncodedPacket,
+};
+pub use ring_buffer::{ReplaySnapshot, RingBuffer, RingBufferStats};
+pub use telemetry::{EngineStatus, PipelineTelemetrySnapshot, SavedReplayInfo};

@@ -1,0 +1,1650 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossbeam_channel::{TrySendError, bounded};
+use replay_capture::{
+    AudioCaptureWorker, AudioMode, CaptureOutcome, DesktopCapturer, GpuConverter, GraphicsContext,
+    MicMixerWorker, MicRuntimeControls, RuntimeGuard, SendDxgiManager, SendTexture2D, SharedMicPcm,
+    SystemAudioRuntimeControls, current_foreground_game_process, current_foreground_pid,
+    is_process_alive, process_exe_name_for_pid, spawn_game_audio_worker, spawn_mic_mixer_worker,
+    spawn_mic_separate_worker, spawn_process_loopback_worker,
+};
+use replay_core::{
+    AppConfig, AudioModeConfig, AudioTrack, CaptureSource, EngineStatus, RingBuffer,
+    SaveSoundPreset, SavedReplayInfo,
+};
+use replay_media::{
+    EncoderConfig, HardwareEncoder, LiveMp4Recorder, LivePacketHub, MuxMediaTypes, SaveOptions,
+    SendMediaType, spawn_save_replay,
+};
+use tracing::{error, info, warn};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, INFINITE,
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_ABOVE_NORMAL,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
+};
+use windows::core::PWSTR;
+
+use crate::platform::play_save_sound;
+
+/// Interval for periodic `Pipeline telemetry` summaries written to `rust-replay.log`.
+const TELEMETRY_LOG_INTERVAL_SECS: f64 = 30.0;
+
+#[derive(Debug, Clone)]
+pub struct SaveSoundSettings {
+    pub enabled: bool,
+    pub preset: SaveSoundPreset,
+    pub volume: f32,
+    pub custom_path: Option<PathBuf>,
+}
+
+impl SaveSoundSettings {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            enabled: cfg.play_sound_on_save,
+            preset: cfg.save_sound_preset,
+            volume: cfg.save_sound_volume,
+            custom_path: cfg.save_sound_custom_path.clone(),
+        }
+    }
+
+    pub fn play_if_enabled(&self) {
+        if self.enabled {
+            play_save_sound(self.preset, self.volume, self.custom_path.as_deref());
+        }
+    }
+}
+
+type SavedCallback = Arc<dyn Fn(SavedReplayInfo) + Send + Sync>;
+
+struct EncodeFrameJob {
+    texture: SendTexture2D,
+    pts_100ns: i64,
+    duration_100ns: i64,
+}
+
+#[derive(Default)]
+struct EncoderThreadTelemetry {
+    encode_count: u64,
+    encode_sum_ms: f64,
+    encode_max_ms: f64,
+    encoded_packets: u64,
+}
+
+impl EncoderThreadTelemetry {
+    fn record(&mut self, ms: f64, packets: u64) {
+        self.encode_count += 1;
+        self.encode_sum_ms += ms;
+        if ms > self.encode_max_ms {
+            self.encode_max_ms = ms;
+        }
+        self.encoded_packets += packets;
+    }
+
+    fn take_snapshot(&mut self) -> (u64, f64, f64, u64) {
+        let snap = (
+            self.encode_count,
+            self.encode_sum_ms,
+            self.encode_max_ms,
+            self.encoded_packets,
+        );
+        *self = Self::default();
+        snap
+    }
+}
+
+struct SharedVideoMediaType(Mutex<SendMediaType>);
+
+impl SharedVideoMediaType {
+    fn new(mt: SendMediaType) -> Self {
+        Self(Mutex::new(mt))
+    }
+
+    fn update(&self, mt: SendMediaType) {
+        *self.0.lock().unwrap() = mt;
+    }
+
+    fn clone_media_type(&self) -> Result<SendMediaType> {
+        let guard = self.0.lock().unwrap();
+        SendMediaType::from_media_type(guard.as_inner())
+    }
+}
+
+enum EngineCmd {
+    SaveReplay {
+        reply: Option<mpsc::SyncSender<Result<PathBuf>>>,
+    },
+    ToggleDirectRecording {
+        reply: Option<mpsc::SyncSender<bool>>,
+    },
+    Stop,
+}
+
+struct RunningSession {
+    cmd_tx: mpsc::Sender<EngineCmd>,
+    stop_flag: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+/// Managed replay recording engine controlling DXGI capture, D3D11 NV12 conversion,
+/// hardware video MFT, WASAPI + AAC audio workers, PCM mic mixing + Noise Gate, RingBuffer,
+/// passthrough replay muxing, and live direct-to-disk recording (`Alt+F9`).
+pub struct ReplayEngine {
+    session: Mutex<Option<RunningSession>>,
+    status: Arc<Mutex<EngineStatus>>,
+    mic_controls: Arc<MicRuntimeControls>,
+    system_audio_controls: Arc<SystemAudioRuntimeControls>,
+    save_sound: Arc<Mutex<SaveSoundSettings>>,
+    on_saved: Arc<Mutex<Option<SavedCallback>>>,
+    pinned_audio_pid: Option<u32>,
+}
+
+impl ReplayEngine {
+    pub fn new(
+        pinned_audio_pid: Option<u32>,
+        initial_mic_gain: f32,
+        initial_noise_gate: f32,
+        initial_noise_suppression: bool,
+        initial_noise_suppression_strength: f32,
+        initial_system_volume: f32,
+        initial_audio_offset_ms: i32,
+        initial_save_sound: SaveSoundSettings,
+    ) -> Self {
+        Self {
+            session: Mutex::new(None),
+            status: Arc::new(Mutex::new(EngineStatus::default())),
+            mic_controls: Arc::new(MicRuntimeControls::new(
+                initial_mic_gain,
+                initial_noise_gate,
+                initial_noise_suppression,
+                initial_noise_suppression_strength,
+            )),
+            system_audio_controls: Arc::new(SystemAudioRuntimeControls::new(
+                initial_system_volume,
+                initial_audio_offset_ms,
+            )),
+            save_sound: Arc::new(Mutex::new(initial_save_sound)),
+            on_saved: Arc::new(Mutex::new(None)),
+            pinned_audio_pid,
+        }
+    }
+
+    pub fn system_audio_peak(&self) -> f32 {
+        self.system_audio_controls.peak()
+    }
+
+    pub fn set_system_volume(&self, volume: f32) {
+        self.system_audio_controls.set_volume(volume);
+    }
+
+    pub fn set_audio_offset_ms(&self, offset_ms: i32) {
+        self.system_audio_controls.set_offset_ms(offset_ms);
+    }
+
+    pub fn set_save_sound(&self, settings: SaveSoundSettings) {
+        *self.save_sound.lock().unwrap() = settings;
+    }
+
+    pub fn set_on_saved_callback(&self, cb: SavedCallback) {
+        *self.on_saved.lock().unwrap() = Some(cb);
+    }
+
+    pub fn mic_peak(&self) -> f32 {
+        self.mic_controls.peak()
+    }
+
+    pub fn mic_session_max_peak(&self) -> f32 {
+        self.mic_controls.session_max_peak()
+    }
+
+    pub fn set_mic_gain(&self, gain: f32) {
+        self.mic_controls.set_gain(gain);
+    }
+
+    pub fn set_mic_noise_gate(&self, threshold: f32) {
+        self.mic_controls.set_noise_gate(threshold);
+    }
+
+    pub fn set_mic_noise_suppression(&self, enabled: bool) {
+        self.mic_controls.set_noise_suppression(enabled);
+    }
+
+    pub fn set_mic_noise_suppression_strength(&self, strength: f32) {
+        self.mic_controls.set_noise_suppression_strength(strength);
+    }
+
+    pub fn is_mic_muted(&self) -> bool {
+        self.mic_controls.is_muted()
+    }
+
+    pub fn toggle_mic_mute(&self) -> bool {
+        let next = !self.mic_controls.is_muted();
+        self.mic_controls.set_muted(next);
+        info!(mic_muted = next, "Microphone mute toggled");
+        next
+    }
+
+    pub fn start(&self, config: AppConfig) -> Result<()> {
+        let mut session_guard = self.session.lock().unwrap();
+        if session_guard.is_some() {
+            return Ok(());
+        }
+
+        self.mic_controls.set_gain(config.mic_gain);
+        self.mic_controls.set_noise_gate(config.mic_noise_gate);
+        self.mic_controls
+            .set_noise_suppression(config.mic_noise_suppression);
+        self.mic_controls
+            .set_noise_suppression_strength(config.mic_noise_suppression_strength);
+        self.mic_controls.reset_session_peaks();
+        self.system_audio_controls.set_volume(config.system_volume);
+        self.system_audio_controls
+            .set_offset_ms(config.audio_offset_ms);
+        self.system_audio_controls.reset_peak();
+        self.set_save_sound(SaveSoundSettings::from_config(&config));
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let status_shared = Arc::clone(&self.status);
+        let mic_controls = Arc::clone(&self.mic_controls);
+        let system_audio_controls = Arc::clone(&self.system_audio_controls);
+        let save_sound = Arc::clone(&self.save_sound);
+        let on_saved = Arc::clone(&self.on_saved);
+        let stop_for_thread = Arc::clone(&stop_flag);
+        let pinned_pid = self.pinned_audio_pid;
+
+        let thread = thread::Builder::new()
+            .name("replay-engine".to_string())
+            .spawn(move || {
+                run_engine_thread(
+                    config,
+                    pinned_pid,
+                    cmd_rx,
+                    stop_for_thread,
+                    status_shared,
+                    mic_controls,
+                    system_audio_controls,
+                    save_sound,
+                    on_saved,
+                    init_tx,
+                );
+            })
+            .context("Failed to spawn replay-engine thread")?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {
+                *session_guard = Some(RunningSession {
+                    cmd_tx,
+                    stop_flag,
+                    thread,
+                });
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                let mut st = self.status.lock().unwrap();
+                st.is_recording = false;
+                st.last_error = Some(format!("{err:#}"));
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                let err = anyhow::anyhow!("Replay engine thread exited before completing startup");
+                let mut st = self.status.lock().unwrap();
+                st.is_recording = false;
+                st.last_error = Some(format!("{err:#}"));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        let running = self.session.lock().unwrap().take();
+        if let Some(session) = running {
+            info!("stop(): signaling stop_flag and sending EngineCmd::Stop");
+            session.stop_flag.store(true, Ordering::SeqCst);
+            let _ = session.cmd_tx.send(EngineCmd::Stop);
+            info!("stop(): joining replay-engine thread");
+            let _ = session.thread.join();
+            info!("stop(): engine stopped");
+        }
+        let mut st = self.status.lock().unwrap();
+        st.is_recording = false;
+        st.is_direct_recording = false;
+        st.direct_recording_secs = 0.0;
+        st.buffer_ram_mb = 0.0;
+        st.buffered_secs = 0.0;
+        st.process_loopback_pid = None;
+        st.process_loopback_name = None;
+        st.process_loopback_error = None;
+    }
+
+    pub fn restart(&self, new_config: AppConfig) -> Result<()> {
+        info!("Restarting ReplayEngine with updated configuration...");
+        self.stop();
+        self.start(new_config)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.session.lock().unwrap().is_some()
+    }
+
+    pub fn save_replay(&self) {
+        let guard = self.session.lock().unwrap();
+        if let Some(ref session) = *guard {
+            if let Err(err) = session.cmd_tx.send(EngineCmd::SaveReplay { reply: None }) {
+                warn!(?err, "Could not send SaveReplay command to engine");
+            }
+        } else {
+            warn!("Save replay requested while recording is paused");
+        }
+    }
+
+    /// Toggles direct streaming recording to disk (`Alt+F9`).
+    /// Returns `Some(true)` if recording started, `Some(false)` if stopped, or `None` if engine paused.
+    pub fn toggle_direct_recording(&self) -> Option<bool> {
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
+        {
+            let guard = self.session.lock().unwrap();
+            let session = guard.as_ref()?;
+            session
+                .cmd_tx
+                .send(EngineCmd::ToggleDirectRecording { reply: Some(tx) })
+                .ok()?;
+        }
+        rx.recv().ok()
+    }
+
+    pub fn save_replay_blocking(&self) -> Result<PathBuf> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<PathBuf>>(1);
+        {
+            let guard = self.session.lock().unwrap();
+            let session = guard
+                .as_ref()
+                .context("Cannot save replay: ReplayEngine is not running")?;
+            session
+                .cmd_tx
+                .send(EngineCmd::SaveReplay {
+                    reply: Some(reply_tx),
+                })
+                .context("Failed to send SaveReplay command to ReplayEngine")?;
+        }
+        reply_rx
+            .recv()
+            .context("ReplayEngine dropped reply channel before completing save")?
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        self.status.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ReplayEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Detects the foreground process name (e.g. `cs2`, `eldenring`) and sanitizes it for filenames.
+/// Returns `"Desktop"` when focused on Windows shell / desktop / rust-replay itself.
+pub fn detect_foreground_game_name() -> String {
+    let Some(pid) = current_foreground_pid() else {
+        return "Desktop".to_string();
+    };
+    if pid == std::process::id() {
+        return "Desktop".to_string();
+    }
+
+    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        Err(_) => return "Desktop".to_string(),
+    };
+
+    let mut wide_buf = vec![0u16; 1024];
+    let mut size = wide_buf.len() as u32;
+    let query_ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(wide_buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+
+    if !query_ok || size == 0 {
+        return "Desktop".to_string();
+    }
+
+    let full_path = String::from_utf16_lossy(&wide_buf[..size as usize]);
+    let stem = Path::new(&full_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Desktop");
+
+    let lower = stem.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "explorer"
+            | "shellexperiencehost"
+            | "searchhost"
+            | "startmenuexperiencehost"
+            | "applicationframehost"
+            | "lockapp"
+            | "dwm"
+            | "rust-replay"
+    ) {
+        return "Desktop".to_string();
+    }
+
+    sanitize_filename_segment(stem)
+}
+
+fn sanitize_filename_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    for ch in raw.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        let forbidden = matches!(
+            ch,
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+        ) || ch.is_control();
+        if !forbidden {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() {
+        "Desktop".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Spin-wait margin before each target frame tick to eliminate Windows timer wakeup jitter.
+const TIMER_SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// Exact CFR presentation offset in 100-nanosecond ticks (`round(frame_index * 10_000_000 / fps)`),
+/// keeping video strictly constant-frame-rate with zero cumulative drift against WASAPI audio.
+#[inline]
+fn cfr_offset_100ns(frame_index: u64, fps: u32) -> i64 {
+    let fps_u128 = fps.max(1) as u128;
+    let num = (frame_index as u128) * 10_000_000u128 + (fps_u128 / 2);
+    (num / fps_u128) as i64
+}
+
+struct HighResTimer {
+    handle: HANDLE,
+}
+
+impl HighResTimer {
+    fn new() -> Result<Self> {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .context("CreateWaitableTimerExW failed")?
+        };
+        Ok(Self { handle })
+    }
+
+    fn sleep_until(&self, target: Instant) {
+        let now = Instant::now();
+        if target <= now {
+            return;
+        }
+        let remaining = target - now;
+        if remaining > TIMER_SPIN_MARGIN {
+            let sleep_dur = remaining - TIMER_SPIN_MARGIN;
+            let due_time: i64 = -((sleep_dur.as_nanos() / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(self.handle, &due_time, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(self.handle, INFINITE);
+                } else {
+                    thread::sleep(sleep_dur);
+                }
+            }
+        }
+        while Instant::now() < target {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+struct PipelineTelemetry {
+    window_start: Instant,
+    new_dxgi_frames: u64,
+    static_timeout_frames: u64,
+    cursor_only_frames: u64,
+    cached_nv12_reuses: u64,
+    dropped_frames: u64,
+    reinit_ticks: u64,
+    capture_count: u64,
+    capture_sum_ms: f64,
+    capture_max_ms: f64,
+    convert_count: u64,
+    convert_sum_ms: f64,
+    convert_max_ms: f64,
+}
+
+impl PipelineTelemetry {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            new_dxgi_frames: 0,
+            static_timeout_frames: 0,
+            cursor_only_frames: 0,
+            cached_nv12_reuses: 0,
+            dropped_frames: 0,
+            reinit_ticks: 0,
+            capture_count: 0,
+            capture_sum_ms: 0.0,
+            capture_max_ms: 0.0,
+            convert_count: 0,
+            convert_sum_ms: 0.0,
+            convert_max_ms: 0.0,
+        }
+    }
+
+    fn record_capture(&mut self, ms: f64) {
+        self.capture_count += 1;
+        self.capture_sum_ms += ms;
+        if ms > self.capture_max_ms {
+            self.capture_max_ms = ms;
+        }
+    }
+
+    fn record_convert(&mut self, ms: f64) {
+        self.convert_count += 1;
+        self.convert_sum_ms += ms;
+        if ms > self.convert_max_ms {
+            self.convert_max_ms = ms;
+        }
+    }
+
+    fn maybe_log_and_reset(
+        &mut self,
+        capturer: &mut DesktopCapturer,
+        enc_telemetry: &Mutex<EncoderThreadTelemetry>,
+        force: bool,
+    ) {
+        let elapsed = self.window_start.elapsed().as_secs_f64();
+        if (!force && elapsed < TELEMETRY_LOG_INTERVAL_SECS) || (force && self.capture_count == 0) {
+            return;
+        }
+        let avg_capture_ms = if self.capture_count > 0 {
+            self.capture_sum_ms / self.capture_count as f64
+        } else {
+            0.0
+        };
+        let avg_convert_ms = if self.convert_count > 0 {
+            self.convert_sum_ms / self.convert_count as f64
+        } else {
+            0.0
+        };
+        let (enc_count, enc_sum_ms, enc_max_ms, encoded_packets) =
+            enc_telemetry.lock().unwrap().take_snapshot();
+        let avg_encode_ms = if enc_count > 0 {
+            enc_sum_ms / enc_count as f64
+        } else {
+            0.0
+        };
+        let dxgi_access_lost = capturer.take_access_lost_events();
+
+        info!(
+            backend = capturer.backend_name(),
+            window_secs = format_args!("{:.2}", elapsed),
+            new_dxgi_frames = self.new_dxgi_frames,
+            static_timeout_frames = self.static_timeout_frames,
+            cursor_only_frames = self.cursor_only_frames,
+            cached_nv12_reuses = self.cached_nv12_reuses,
+            dropped_frames = self.dropped_frames,
+            reinit_ticks = self.reinit_ticks,
+            dxgi_access_lost,
+            encoded_packets,
+            src_res = format_args!("{}x{}", capturer.width(), capturer.height()),
+            src_fmt = capturer.format_id(),
+            avg_capture_ms = format_args!("{:.2}", avg_capture_ms),
+            max_capture_ms = format_args!("{:.2}", self.capture_max_ms),
+            avg_convert_ms = format_args!("{:.2}", avg_convert_ms),
+            max_convert_ms = format_args!("{:.2}", self.convert_max_ms),
+            avg_encode_ms = format_args!("{:.2}", avg_encode_ms),
+            max_encode_ms = format_args!("{:.2}", enc_max_ms),
+            "Pipeline telemetry"
+        );
+
+        *self = Self::new();
+    }
+}
+
+struct EncoderThreadInit {
+    codec_name: &'static str,
+    codec_short_name: &'static str,
+    mft_name: String,
+    video_media_type: Arc<SharedVideoMediaType>,
+}
+
+fn spawn_encoder_thread(
+    dxgi_manager: SendDxgiManager,
+    enc_config: EncoderConfig,
+    frame_rx: crossbeam_channel::Receiver<EncodeFrameJob>,
+    ring_buffer: Arc<RingBuffer>,
+    live_hub: LivePacketHub,
+    enc_telemetry: Arc<Mutex<EncoderThreadTelemetry>>,
+    total_packets_produced: Arc<AtomicU64>,
+) -> Result<(EncoderThreadInit, JoinHandle<()>)> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<EncoderThreadInit>>(1);
+
+    let handle = thread::Builder::new()
+        .name("replay-encoder".to_string())
+        .spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
+            let _runtime = match RuntimeGuard::init() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let mut encoder = match HardwareEncoder::new(&dxgi_manager.0, &enc_config) {
+                Ok(enc) => enc,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let initial_mt = match encoder.clone_output_media_type() {
+                Ok(mt) => mt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let shared_mt = Arc::new(SharedVideoMediaType::new(initial_mt));
+            let mut last_mt_ver = encoder.output_type_version();
+
+            let _ = ready_tx.send(Ok(EncoderThreadInit {
+                codec_name: encoder.codec().name(),
+                codec_short_name: encoder.codec().short_name(),
+                mft_name: encoder.mft_name().to_string(),
+                video_media_type: Arc::clone(&shared_mt),
+            }));
+
+            while let Ok(job) = frame_rx.recv() {
+                let t_enc = Instant::now();
+                let enc_res =
+                    encoder.encode_frame(&job.texture.0, job.pts_100ns, job.duration_100ns);
+                let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+                // Publish refreshed sequence header (av1C / SPS+PPS) as soon as MFT finalizes it.
+                let cur_ver = encoder.output_type_version();
+                if cur_ver != last_mt_ver {
+                    if let Ok(updated_mt) = encoder.clone_output_media_type() {
+                        shared_mt.update(updated_mt);
+                        last_mt_ver = cur_ver;
+                    }
+                }
+
+                match enc_res {
+                    Ok(packets) => {
+                        let count = packets.len() as u64;
+                        enc_telemetry.lock().unwrap().record(enc_ms, count);
+                        if count > 0 {
+                            total_packets_produced.fetch_add(count, Ordering::Relaxed);
+                        }
+                        for pkt in packets {
+                            let pkt = Arc::new(pkt);
+                            live_hub.send_video(&pkt);
+                            ring_buffer.push_video(pkt);
+                        }
+                    }
+                    Err(err) => {
+                        enc_telemetry.lock().unwrap().record(enc_ms, 0);
+                        warn!(error = %err, "Hardware MFT transient encode error; skipping frame");
+                    }
+                }
+            }
+
+            if let Ok(drained) = encoder.drain() {
+                let count = drained.len() as u64;
+                if count > 0 {
+                    total_packets_produced.fetch_add(count, Ordering::Relaxed);
+                }
+                for pkt in drained {
+                    let pkt = Arc::new(pkt);
+                    live_hub.send_video(&pkt);
+                    ring_buffer.push_video(pkt);
+                }
+            }
+            drop(encoder);
+            drop(dxgi_manager);
+        })
+        .context("Failed to spawn replay-encoder thread")?;
+
+    match ready_rx.recv() {
+        Ok(Ok(info)) => Ok((info, handle)),
+        Ok(Err(err)) => {
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err(anyhow::anyhow!(
+                "replay-encoder thread exited before completing initialization"
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_engine_thread(
+    config: AppConfig,
+    pinned_audio_pid: Option<u32>,
+    cmd_rx: mpsc::Receiver<EngineCmd>,
+    stop_flag: Arc<AtomicBool>,
+    status_shared: Arc<Mutex<EngineStatus>>,
+    mic_controls: Arc<MicRuntimeControls>,
+    system_audio_controls: Arc<SystemAudioRuntimeControls>,
+    save_sound: Arc<Mutex<SaveSoundSettings>>,
+    on_saved: Arc<Mutex<Option<SavedCallback>>>,
+    init_tx: mpsc::SyncSender<Result<()>>,
+) {
+    unsafe {
+        if let Err(err) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
+            warn!(?err, "Could not elevate replay-engine thread priority to THREAD_PRIORITY_ABOVE_NORMAL");
+        } else {
+            info!("ReplayEngine thread priority elevated to THREAD_PRIORITY_ABOVE_NORMAL");
+        }
+    }
+
+    let _runtime = match RuntimeGuard::init() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+
+    if let Err(err) = run_session_inner(
+        config,
+        pinned_audio_pid,
+        cmd_rx,
+        stop_flag,
+        status_shared,
+        mic_controls,
+        system_audio_controls,
+        save_sound,
+        on_saved,
+        init_tx,
+    ) {
+        error!(error = %err, "ReplayEngine session terminated with error");
+    }
+
+    info!("ReplayEngine thread released all COM & Media Foundation resources cleanly.");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_inner(
+    config: AppConfig,
+    pinned_audio_pid: Option<u32>,
+    cmd_rx: mpsc::Receiver<EngineCmd>,
+    stop_flag: Arc<AtomicBool>,
+    status_shared: Arc<Mutex<EngineStatus>>,
+    mic_controls: Arc<MicRuntimeControls>,
+    system_audio_controls: Arc<SystemAudioRuntimeControls>,
+    save_sound: Arc<Mutex<SaveSoundSettings>>,
+    on_saved: Arc<Mutex<Option<SavedCallback>>>,
+    init_tx: mpsc::SyncSender<Result<()>>,
+) -> Result<()> {
+    let target_fps = config.fps.max(30);
+    let root_output_dir = config.resolved_output_dir();
+    let buffer_duration = Duration::from_secs(config.buffer_secs as u64);
+
+    let ring_buffer = Arc::new(RingBuffer::new(buffer_duration));
+    let live_hub = LivePacketHub::new();
+    let enc_telemetry = Arc::new(Mutex::new(EncoderThreadTelemetry::default()));
+    let total_video_packets = Arc::new(AtomicU64::new(0));
+    let (frame_tx, frame_rx) = bounded::<EncodeFrameJob>(2);
+
+    let init_res = (|| -> Result<(
+        GraphicsContext,
+        DesktopCapturer,
+        GpuConverter,
+        EncoderThreadInit,
+        JoinHandle<()>,
+        HighResTimer,
+    )> {
+        let gfx = GraphicsContext::new()?;
+        info!(gpu = %gfx.adapter_name, "Graphics context ready");
+
+        let capturer = DesktopCapturer::new(
+            gfx.device.clone(),
+            gfx.context.clone(),
+            &config.capture_source,
+            config.capture_backend,
+        )?;
+        let (out_w, out_h) = config
+            .resolution_preset
+            .resolve(capturer.width(), capturer.height());
+        let converter = GpuConverter::new(
+            gfx.device.clone(),
+            gfx.context.clone(),
+            capturer.width(),
+            capturer.height(),
+            out_w,
+            out_h,
+            target_fps,
+            config.color_range,
+        )?;
+
+        let enc_config = EncoderConfig::from_app_settings(
+            converter.output_width(),
+            converter.output_height(),
+            target_fps,
+            config.bitrate_mbps,
+            config.gop_secs,
+            config.rate_control,
+            config.color_range,
+            config.latency_mode,
+            config.codec,
+        );
+        let (enc_info, encoder_thread) = spawn_encoder_thread(
+            SendDxgiManager(gfx.dxgi_manager.clone()),
+            enc_config,
+            frame_rx,
+            Arc::clone(&ring_buffer),
+            live_hub.clone(),
+            Arc::clone(&enc_telemetry),
+            Arc::clone(&total_video_packets),
+        )?;
+        let timer = HighResTimer::new()?;
+        Ok((gfx, capturer, converter, enc_info, encoder_thread, timer))
+    })();
+
+    let (gfx, mut capturer, mut converter, enc_info, encoder_thread, timer) = match init_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = init_tx.send(Err(anyhow::anyhow!("{err:#}")));
+            return Err(err);
+        }
+    };
+
+    let mut frame_tx_opt = Some(frame_tx);
+    let session_start = Instant::now();
+    let self_pid = std::process::id();
+
+    let is_window_capture = matches!(config.capture_source, CaptureSource::Window { .. });
+    let dynamic_process_mode =
+        config.audio_mode == AudioModeConfig::ProcessLoopback && pinned_audio_pid.is_none();
+
+    let mix_mic_into_track1 =
+        config.mic_enabled && !config.mic_separate_track && config.audio_mode != AudioModeConfig::Off;
+
+    let mic_audio_stop = Arc::new(AtomicBool::new(false));
+    let mut mic_mixer_worker: Option<MicMixerWorker> = None;
+    let mut mic_separate_worker: Option<AudioCaptureWorker> = None;
+    let mut shared_mic_pcm: Option<SharedMicPcm> = None;
+
+    if mix_mic_into_track1 {
+        let pcm_buf = SharedMicPcm::new();
+        if let Some(worker) = spawn_mic_mixer_worker(
+            config.mic_device_id.clone(),
+            Arc::clone(&mic_controls),
+            pcm_buf.clone(),
+            Arc::clone(&mic_audio_stop),
+        ) {
+            mic_mixer_worker = Some(worker);
+            shared_mic_pcm = Some(pcm_buf);
+        }
+    }
+
+    let mut initial_process_name: Option<String> = None;
+    let initial_audio_mode = match config.audio_mode {
+        AudioModeConfig::SystemLoopback => AudioMode::SystemLoopback {
+            device_id: config.output_device_id.clone(),
+        },
+        AudioModeConfig::Off => AudioMode::Off,
+        AudioModeConfig::ProcessLoopback => {
+            let pid = if let Some(pinned) = pinned_audio_pid {
+                initial_process_name = process_exe_name_for_pid(pinned);
+                Some(pinned)
+            } else if is_window_capture {
+                // In Window Capture mode, lock Process Loopback strictly to the selected window's PID
+                // (never hijack audio to Discord/browser on Alt-Tab!).
+                let p = capturer.target_window_pid();
+                initial_process_name = p.and_then(process_exe_name_for_pid);
+                p
+            } else {
+                // In Monitor mode, attach only to a real application/game (never rust-replay or shell).
+                if let Some((p, name)) = current_foreground_game_process() {
+                    initial_process_name = Some(name);
+                    Some(p)
+                } else {
+                    None
+                }
+            };
+            AudioMode::ProcessLoopback { target_pid: pid }
+        }
+    };
+
+    let mut game_audio_stop = Arc::new(AtomicBool::new(false));
+    let mut initial_process_error: Option<String> = None;
+    let (mut game_audio_worker, mut current_process_pid, mut current_process_name) =
+        match spawn_game_audio_worker(
+            initial_audio_mode,
+            config.audio_bitrate_kbps,
+            session_start,
+            Arc::clone(&ring_buffer),
+            live_hub.clone(),
+            shared_mic_pcm.clone(),
+            Arc::clone(&system_audio_controls),
+            Arc::clone(&game_audio_stop),
+        ) {
+            Ok(Some((w, pid))) => {
+                let name = pid.and_then(|p| {
+                    initial_process_name
+                        .clone()
+                        .or_else(|| process_exe_name_for_pid(p))
+                });
+                (Some(w), pid, name)
+            }
+            Ok(None) => (None, None, None),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    process = ?initial_process_name,
+                    "Audio Track 1 initial Process Loopback activation failed (virtual mixers like Sonar/Equalizer APO may interfere — switch to System Loopback if silent)"
+                );
+                if config.audio_mode == AudioModeConfig::ProcessLoopback {
+                    initial_process_error = Some(format!("{err:#}"));
+                }
+                (None, None, None)
+            }
+        };
+
+    if config.mic_enabled && !mix_mic_into_track1 {
+        // Keep microphone on Track 2 whenever Track 1 audio is enabled (even if Process Loopback
+        // is waiting for the target window to open), so game audio can attach to Track 1 later.
+        let track = if config.audio_mode != AudioModeConfig::Off || game_audio_worker.is_some() {
+            AudioTrack::Microphone
+        } else {
+            AudioTrack::GameSystem
+        };
+        let worker = spawn_mic_separate_worker(
+            track,
+            config.mic_device_id.clone(),
+            config.audio_bitrate_kbps,
+            Arc::clone(&mic_controls),
+            Arc::clone(&system_audio_controls),
+            session_start,
+            Arc::clone(&ring_buffer),
+            live_hub.clone(),
+            Arc::clone(&mic_audio_stop),
+        );
+        if track == AudioTrack::GameSystem {
+            game_audio_worker = worker;
+        } else {
+            mic_separate_worker = worker;
+        }
+    }
+
+    let mic_active = mic_mixer_worker.is_some()
+        || mic_separate_worker.is_some()
+        || (config.mic_enabled && config.audio_mode == AudioModeConfig::Off && game_audio_worker.is_some());
+
+    {
+        let mut st = status_shared.lock().unwrap();
+        st.is_recording = true;
+        st.is_direct_recording = false;
+        st.direct_recording_secs = 0.0;
+        st.active_codec = enc_info.codec_short_name.to_string();
+        st.resolution = (converter.output_width(), converter.output_height());
+        st.fps = target_fps;
+        st.buffer_ram_mb = 0.0;
+        st.buffered_secs = 0.0;
+        st.last_error = None;
+        st.audio_track1_active = game_audio_worker.is_some();
+        st.mic_active = mic_active;
+        st.mic_mixed_into_track1 = mic_mixer_worker.is_some();
+        st.process_loopback_pid = current_process_pid;
+        st.process_loopback_name = current_process_name.clone();
+        st.process_loopback_error = initial_process_error;
+    }
+    let _ = init_tx.send(Ok(()));
+
+    info!(
+        capture_backend = capturer.backend_name(),
+        codec = enc_info.codec_name,
+        mft = %enc_info.mft_name,
+        width = converter.output_width(),
+        height = converter.output_height(),
+        fps = target_fps,
+        bitrate_mbps = config.bitrate_mbps,
+        buffer_secs = config.buffer_secs,
+        audio_mode = ?config.audio_mode,
+        mic_active,
+        mic_mixed_into_track1 = mic_mixer_worker.is_some(),
+        mic_rnnoise = config.mic_noise_suppression,
+        mic_rnnoise_strength = format_args!("{:.0}%", config.mic_noise_suppression_strength * 100.0),
+        mic_noise_gate = config.mic_noise_gate,
+        "ReplayEngine capture loop started"
+    );
+
+    let frame_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
+    let frame_duration_hns: i64 = 10_000_000 / target_fps as i64;
+    let mut video_origin_hns: Option<i64> = None;
+    let mut frame_index: u64 = 0;
+    let mut next_tick = Instant::now();
+    let mut last_telemetry_update = Instant::now();
+    let mut pipeline_telemetry = PipelineTelemetry::new();
+    let mut last_fg_check = Instant::now();
+    let mut failed_pid_cooldown: Option<(u32, Instant)> = None;
+    let mut active_muxers: Vec<JoinHandle<Result<PathBuf>>> = Vec::new();
+    let mut live_recorder: Option<LiveMp4Recorder> = None;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        let mut should_break = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                EngineCmd::Stop => {
+                    should_break = true;
+                    break;
+                }
+                EngineCmd::SaveReplay { reply } => {
+                    let game_name = capturer
+                        .target_window_exe_stem()
+                        .map(|s| sanitize_filename_segment(&s))
+                        .unwrap_or_else(detect_foreground_game_name);
+                    let save_opts = SaveOptions {
+                        root_output_dir: root_output_dir.clone(),
+                        game_name,
+                        sort_by_game_folder: config.sort_by_game_folder,
+                        max_folder_gb: config.max_folder_gb,
+                    };
+                    dispatch_save(
+                        &ring_buffer,
+                        &enc_info.video_media_type,
+                        game_audio_worker.as_ref(),
+                        mic_separate_worker.as_ref(),
+                        save_opts,
+                        &save_sound,
+                        &status_shared,
+                        &on_saved,
+                        reply,
+                        &mut active_muxers,
+                    );
+                }
+                EngineCmd::ToggleDirectRecording { reply } => {
+                    let started = if let Some(rec) = live_recorder.take() {
+                        finish_live_recording(
+                            rec,
+                            &live_hub,
+                            &save_sound,
+                            &status_shared,
+                            &on_saved,
+                        );
+                        false
+                    } else {
+                        let game_name = capturer
+                            .target_window_exe_stem()
+                            .map(|s| sanitize_filename_segment(&s))
+                            .unwrap_or_else(detect_foreground_game_name);
+                        match start_live_recording(
+                            &enc_info.video_media_type,
+                            game_audio_worker.as_ref(),
+                            mic_separate_worker.as_ref(),
+                            SaveOptions {
+                                root_output_dir: root_output_dir.clone(),
+                                game_name,
+                                sort_by_game_folder: config.sort_by_game_folder,
+                                max_folder_gb: config.max_folder_gb,
+                            },
+                            &live_hub,
+                            &status_shared,
+                        ) {
+                            Ok(rec) => {
+                                live_recorder = Some(rec);
+                                true
+                            }
+                            Err(err) => {
+                                error!(error = %err, "Failed to start direct recording");
+                                let mut st = status_shared.lock().unwrap();
+                                st.last_error = Some(format!("{err:#}"));
+                                false
+                            }
+                        }
+                    };
+                    if let Some(tx) = reply {
+                        let _ = tx.send(started);
+                    }
+                }
+            }
+        }
+        if should_break || stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+
+        reap_finished_muxers(&mut active_muxers);
+
+        if dynamic_process_mode && last_fg_check.elapsed() >= Duration::from_millis(250) {
+            last_fg_check = Instant::now();
+            let desired: Option<(u32, String)> = if is_window_capture {
+                // Keep Process Loopback strictly bound to the captured window's PID even across Alt-Tab.
+                capturer.target_window_pid().map(|pid| {
+                    let name =
+                        process_exe_name_for_pid(pid).unwrap_or_else(|| format!("PID {pid}"));
+                    (pid, name)
+                })
+            } else {
+                // Monitor mode: ignore shell/system windows and rust-replay itself so Alt-Tab
+                // or opening the overlay never detaches game audio.
+                current_foreground_game_process()
+            };
+
+            if let Some((target_pid, target_name)) = desired {
+                let on_cooldown = failed_pid_cooldown
+                    .is_some_and(|(fp, ts)| fp == target_pid && ts.elapsed() < Duration::from_secs(5));
+                if target_pid != self_pid && Some(target_pid) != current_process_pid && !on_cooldown
+                {
+                    info!(
+                        old_pid = ?current_process_pid,
+                        old_process = ?current_process_name,
+                        new_pid = target_pid,
+                        new_process = %target_name,
+                        window_locked = is_window_capture,
+                        "Switching WASAPI Process Loopback to active game/application (without restarting video or RingBuffer)"
+                    );
+                    if let Some(mut old_worker) = game_audio_worker.take() {
+                        old_worker.stop_and_join();
+                    }
+                    system_audio_controls.reset_peak();
+                    game_audio_stop = Arc::new(AtomicBool::new(false));
+                    let mut attach_error: Option<String> = None;
+                    match spawn_process_loopback_worker(
+                        target_pid,
+                        config.audio_bitrate_kbps,
+                        session_start,
+                        Arc::clone(&ring_buffer),
+                        live_hub.clone(),
+                        shared_mic_pcm.clone(),
+                        Arc::clone(&system_audio_controls),
+                        Arc::clone(&game_audio_stop),
+                    ) {
+                        Ok(new_worker) => {
+                            game_audio_worker = Some(new_worker);
+                            current_process_pid = Some(target_pid);
+                            current_process_name = Some(target_name);
+                            failed_pid_cooldown = None;
+                        }
+                        Err(err) => {
+                            warn!(
+                                pid = target_pid,
+                                process = %target_name,
+                                error = %err,
+                                "WASAPI Process Loopback activation failed for process (if using a virtual mixer/equalizer such as SteelSeries Sonar or Equalizer APO, switch audio mode to System Loopback)"
+                            );
+                            current_process_pid = None;
+                            current_process_name = None;
+                            failed_pid_cooldown = Some((target_pid, Instant::now()));
+                            attach_error = Some(format!("{target_name}: {err:#}"));
+                        }
+                    }
+                    let mut st = status_shared.lock().unwrap();
+                    st.audio_track1_active = game_audio_worker.is_some();
+                    st.process_loopback_pid = current_process_pid;
+                    st.process_loopback_name = current_process_name.clone();
+                    st.process_loopback_error = attach_error;
+                }
+            } else if let Some(active_pid) = current_process_pid {
+                // In Window Capture mode detach when target window closes; in Monitor mode keep
+                // capturing across Alt-Tab unless the attached game process itself exited.
+                let should_detach = is_window_capture || !is_process_alive(active_pid);
+                if should_detach {
+                    info!(
+                        old_pid = active_pid,
+                        old_process = ?current_process_name,
+                        "Tracked game/window process exited — detaching WASAPI Process Loopback and waiting for next game"
+                    );
+                    if let Some(mut old_worker) = game_audio_worker.take() {
+                        old_worker.stop_and_join();
+                    }
+                    system_audio_controls.reset_peak();
+                    current_process_pid = None;
+                    current_process_name = None;
+                    let mut st = status_shared.lock().unwrap();
+                    st.audio_track1_active = false;
+                    st.process_loopback_pid = None;
+                    st.process_loopback_name = None;
+                    st.process_loopback_error = None;
+                }
+            }
+        }
+
+        timer.sleep_until(next_tick);
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // Advance strictly by `frame_interval` (drift-free pacing). Only re-anchor if we fell
+        // >4 frame intervals behind (e.g. OS suspend/stall), so tiny jitter never skips a slot.
+        next_tick += frame_interval;
+        let now_after = Instant::now();
+        if now_after > next_tick + frame_interval * 4 {
+            next_tick = now_after + frame_interval;
+        }
+
+        // For DXGI Desktop Duplication use a 4 ms AcquireNextFrame timeout so high-FPS fullscreen
+        // games (700+ FPS CS2) don't spuriously miss swapchain flips with WAIT_TIMEOUT; for WGC
+        // take the latest frame non-blocking (0 ms) from the `FrameArrived` slot.
+        let acquire_timeout_ms = if frame_index > 0 {
+            if capturer.backend_name() == "DXGI" {
+                4
+            } else {
+                0
+            }
+        } else {
+            50
+        };
+        let t_cap = Instant::now();
+        let acquire_res = capturer.acquire_frame(acquire_timeout_ms);
+        pipeline_telemetry.record_capture(t_cap.elapsed().as_secs_f64() * 1000.0);
+
+        // Capture a fresh frame or reuse the already-converted NV12 VRAM texture on static frames
+        // (skipping redundant VideoProcessorBlt GPU work during StaticTimeout / CursorOnly).
+        let nv12_opt = match acquire_res {
+            Ok(CaptureOutcome::NewFrame {
+                texture,
+                cursor_only_skipped,
+            }) => {
+                pipeline_telemetry.new_dxgi_frames += 1;
+                pipeline_telemetry.cursor_only_frames += cursor_only_skipped as u64;
+
+                let t_conv = Instant::now();
+                let conv_res = converter.convert(texture);
+                pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
+                match conv_res {
+                    Ok(nv12_tex) => Some(nv12_tex),
+                    Err(err) => {
+                        warn!(error = %err, "GPU VideoProcessor transient conversion error; skipping frame");
+                        None
+                    }
+                }
+            }
+            Ok(CaptureOutcome::Timeout { cached }) => {
+                pipeline_telemetry.static_timeout_frames += 1;
+                if let Some(cached_nv12) = converter.last_nv12() {
+                    pipeline_telemetry.cached_nv12_reuses += 1;
+                    Some(cached_nv12)
+                } else if let Some(bgra_tex) = cached {
+                    let t_conv = Instant::now();
+                    let conv_res = converter.convert(bgra_tex);
+                    pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
+                    conv_res.ok()
+                } else {
+                    None
+                }
+            }
+            Ok(CaptureOutcome::CursorOnly {
+                cached,
+                cursor_only_skipped,
+            }) => {
+                pipeline_telemetry.cursor_only_frames += cursor_only_skipped.max(1) as u64;
+                if let Some(cached_nv12) = converter.last_nv12() {
+                    pipeline_telemetry.cached_nv12_reuses += 1;
+                    Some(cached_nv12)
+                } else if let Some(bgra_tex) = cached {
+                    let t_conv = Instant::now();
+                    let conv_res = converter.convert(bgra_tex);
+                    pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
+                    conv_res.ok()
+                } else {
+                    None
+                }
+            }
+            Ok(CaptureOutcome::Reinitializing) => {
+                pipeline_telemetry.reinit_ticks += 1;
+                None
+            }
+            Err(err) => {
+                warn!(error = %err, "Desktop capture transient error; retrying without resetting RingBuffer");
+                None
+            }
+        };
+
+        if let Some(nv12_tex) = nv12_opt {
+            // Anchor frame 0 to the shared `session_start` clock (same epoch as WASAPI audio),
+            // then step strictly by rational CFR `frame_index * 10_000_000 / target_fps`.
+            let origin_hns = *video_origin_hns
+                .get_or_insert_with(|| (session_start.elapsed().as_nanos() / 100) as i64);
+            let pts_hns = origin_hns + cfr_offset_100ns(frame_index, target_fps);
+            frame_index += 1;
+
+            if let Some(ref tx) = frame_tx_opt {
+                let job = EncodeFrameJob {
+                    texture: SendTexture2D(nv12_tex),
+                    pts_100ns: pts_hns,
+                    duration_100ns: frame_duration_hns,
+                };
+                match tx.try_send(job) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        pipeline_telemetry.dropped_frames += 1;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        warn!("Hardware encoder channel disconnected unexpectedly");
+                        frame_tx_opt = None;
+                    }
+                }
+            }
+        }
+
+        pipeline_telemetry.maybe_log_and_reset(&mut capturer, &enc_telemetry, false);
+
+        if last_telemetry_update.elapsed() >= Duration::from_millis(300) {
+            last_telemetry_update = Instant::now();
+            let stats = ring_buffer.stats();
+            let mut st = status_shared.lock().unwrap();
+            st.buffer_ram_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
+            st.buffered_secs = stats.duration_secs;
+            st.is_direct_recording = live_recorder.is_some();
+            st.direct_recording_secs = live_recorder.as_ref().map(|r| r.elapsed_secs()).unwrap_or(0.0);
+        }
+    }
+
+    // Strict deterministic shutdown order:
+    // 1. Signal stop flags for audio workers immediately so they begin exiting in parallel.
+    stop_flag.store(true, Ordering::SeqCst);
+    game_audio_stop.store(true, Ordering::SeqCst);
+    mic_audio_stop.store(true, Ordering::SeqCst);
+
+    // 2. Drop `frame_tx` BEFORE joining `encoder_thread` so `frame_rx.recv()` unblocks immediately.
+    info!("stop(): dropping frame_tx");
+    drop(frame_tx_opt);
+
+    info!("stop(): joining encoder");
+    let _ = encoder_thread.join();
+
+    pipeline_telemetry.maybe_log_and_reset(&mut capturer, &enc_telemetry, true);
+
+    // 3. Join WASAPI audio workers.
+    info!("stop(): stopping audio");
+    if let Some(ref mut w) = mic_mixer_worker {
+        w.stop_and_join();
+    }
+    if let Some(ref mut w) = game_audio_worker {
+        w.stop_and_join();
+    }
+    if let Some(ref mut w) = mic_separate_worker {
+        w.stop_and_join();
+    }
+
+    // 4. Finalize any active direct recording cleanly before shutting down.
+    if let Some(rec) = live_recorder.take() {
+        finish_live_recording(rec, &live_hub, &save_sound, &status_shared, &on_saved);
+    }
+
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let EngineCmd::SaveReplay { reply } = cmd {
+            let game_name = capturer
+                .target_window_exe_stem()
+                .map(|s| sanitize_filename_segment(&s))
+                .unwrap_or_else(detect_foreground_game_name);
+            let save_opts = SaveOptions {
+                root_output_dir: root_output_dir.clone(),
+                game_name,
+                sort_by_game_folder: config.sort_by_game_folder,
+                max_folder_gb: config.max_folder_gb,
+            };
+            dispatch_save(
+                &ring_buffer,
+                &enc_info.video_media_type,
+                game_audio_worker.as_ref(),
+                mic_separate_worker.as_ref(),
+                save_opts,
+                &save_sound,
+                &status_shared,
+                &on_saved,
+                reply,
+                &mut active_muxers,
+            );
+        }
+    }
+
+    for handle in active_muxers {
+        match handle.join() {
+            Ok(Ok(path)) => info!(path = %path.display(), "Background muxer thread finished"),
+            Ok(Err(err)) => error!(error = %err, "Background muxer returned error"),
+            Err(_) => error!("Background muxer thread panicked"),
+        }
+    }
+
+    // 5. Explicitly close WGC (`session.Close()`, `frame_pool.Close()`) / DXGI duplication and
+    //    release GPU converter & capture textures strictly BEFORE dropping the D3D11 device (`gfx`).
+    info!("stop(): closing capture");
+    capturer.close();
+    drop(converter);
+    drop(capturer);
+    drop(gfx);
+
+    let mut st = status_shared.lock().unwrap();
+    st.is_recording = false;
+    st.is_direct_recording = false;
+    st.direct_recording_secs = 0.0;
+    let final_stats = ring_buffer.stats();
+    info!(
+        total_video_packets = total_video_packets.load(Ordering::Relaxed),
+        ring_video_packets = final_stats.video_packets,
+        ring_track1_audio_packets = final_stats.system_audio_packets,
+        ring_track2_mic_packets = final_stats.mic_audio_packets,
+        mic_peak_max = format_args!("{:.4}", mic_controls.session_max_peak()),
+        ring_secs = format_args!("{:.2}", final_stats.duration_secs),
+        ring_ram_mb = format_args!("{:.2}", final_stats.total_bytes as f64 / (1024.0 * 1024.0)),
+        "ReplayEngine session stopped cleanly"
+    );
+    Ok(())
+}
+
+fn start_live_recording(
+    video_media_type: &SharedVideoMediaType,
+    track1_audio: Option<&AudioCaptureWorker>,
+    track2_mic: Option<&AudioCaptureWorker>,
+    options: SaveOptions,
+    live_hub: &LivePacketHub,
+    status_shared: &Arc<Mutex<EngineStatus>>,
+) -> Result<LiveMp4Recorder> {
+    let media_types = MuxMediaTypes {
+        video: video_media_type.clone_media_type()?,
+        system_audio: track1_audio.and_then(|w| w.clone_media_type().ok()),
+        mic_audio: track2_mic.and_then(|w| w.clone_media_type().ok()),
+    };
+    let recorder = LiveMp4Recorder::start(media_types, options, live_hub)?;
+    {
+        let mut st = status_shared.lock().unwrap();
+        st.is_direct_recording = true;
+        st.direct_recording_secs = 0.0;
+        st.last_error = None;
+    }
+    Ok(recorder)
+}
+
+fn finish_live_recording(
+    recorder: LiveMp4Recorder,
+    live_hub: &LivePacketHub,
+    save_sound: &Arc<Mutex<SaveSoundSettings>>,
+    status_shared: &Arc<Mutex<EngineStatus>>,
+    on_saved: &Arc<Mutex<Option<SavedCallback>>>,
+) {
+    let res = recorder.finish(live_hub);
+    {
+        let mut st = status_shared.lock().unwrap();
+        st.is_direct_recording = false;
+        st.direct_recording_secs = 0.0;
+    }
+    match res {
+        Ok((path, duration_secs, size_mb)) => {
+            {
+                let mut st = status_shared.lock().unwrap();
+                st.last_saved_path = Some(path.clone());
+                st.last_error = None;
+            }
+            save_sound.lock().unwrap().play_if_enabled();
+            if let Some(ref cb) = *on_saved.lock().unwrap() {
+                cb(SavedReplayInfo {
+                    path,
+                    duration_secs,
+                    size_mb,
+                    is_direct_recording: true,
+                });
+            }
+        }
+        Err(err) => {
+            error!(error = %err, "Failed to finalize direct MP4 recording");
+            let mut st = status_shared.lock().unwrap();
+            st.last_error = Some(format!("{err:#}"));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_save(
+    ring_buffer: &RingBuffer,
+    video_media_type: &SharedVideoMediaType,
+    track1_audio: Option<&AudioCaptureWorker>,
+    track2_mic: Option<&AudioCaptureWorker>,
+    options: SaveOptions,
+    save_sound: &Arc<Mutex<SaveSoundSettings>>,
+    status_shared: &Arc<Mutex<EngineStatus>>,
+    on_saved: &Arc<Mutex<Option<SavedCallback>>>,
+    reply: Option<mpsc::SyncSender<Result<PathBuf>>>,
+    active_muxers: &mut Vec<JoinHandle<Result<PathBuf>>>,
+) {
+    let snap_start = Instant::now();
+    let Some(snapshot) = ring_buffer.snapshot() else {
+        warn!("RingBuffer snapshot is empty (no keyframes captured yet); skipping save");
+        if let Some(tx) = reply {
+            let _ = tx.send(Err(anyhow::anyhow!(
+                "RingBuffer is empty (no keyframes captured yet)"
+            )));
+        }
+        return;
+    };
+    let snap_ms = snap_start.elapsed().as_secs_f64() * 1000.0;
+    let duration_secs =
+        snapshot.end_pts_100ns.saturating_sub(snapshot.start_pts_100ns) as f64 / 10_000_000.0;
+
+    let video_mt = match video_media_type.clone_media_type() {
+        Ok(mt) => mt,
+        Err(err) => {
+            error!(error = %err, "Failed to clone video output IMFMediaType");
+            if let Some(tx) = reply {
+                let _ = tx.send(Err(err));
+            }
+            return;
+        }
+    };
+    let system_audio_mt = track1_audio.and_then(|w| w.clone_media_type().ok());
+    let mic_audio_mt = track2_mic.and_then(|w| w.clone_media_type().ok());
+
+    info!(
+        game = %options.game_name,
+        video_packets = snapshot.video.len(),
+        track1_audio_packets = snapshot.system_audio.len(),
+        track2_mic_packets = snapshot.mic_audio.len(),
+        first_is_keyframe = snapshot.video[0].is_keyframe,
+        snapshot_ms = format_args!("{:.2}", snap_ms),
+        "Spawning background passthrough MP4 muxer"
+    );
+
+    let media_types = MuxMediaTypes {
+        video: video_mt,
+        system_audio: system_audio_mt,
+        mic_audio: mic_audio_mt,
+    };
+
+    let status_for_cb = Arc::clone(status_shared);
+    let sound_for_cb = Arc::clone(save_sound);
+    let on_saved_cb = on_saved.lock().unwrap().clone();
+
+    match spawn_save_replay(snapshot, media_types, options, move |res| {
+        match res {
+            Ok(path) => {
+                let size_mb = std::fs::metadata(path)
+                    .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                {
+                    let mut st = status_for_cb.lock().unwrap();
+                    st.last_saved_path = Some(path.clone());
+                    st.last_error = None;
+                }
+                sound_for_cb.lock().unwrap().play_if_enabled();
+                if let Some(ref cb) = on_saved_cb {
+                    cb(SavedReplayInfo {
+                        path: path.clone(),
+                        duration_secs,
+                        size_mb,
+                        is_direct_recording: false,
+                    });
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(Ok(path.clone()));
+                }
+            }
+            Err(err) => {
+                {
+                    let mut st = status_for_cb.lock().unwrap();
+                    st.last_error = Some(format!("{err:#}"));
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(Err(anyhow::anyhow!("{err:#}")));
+                }
+            }
+        }
+    }) {
+        Ok(handle) => active_muxers.push(handle),
+        Err(err) => error!(error = %err, "Failed to spawn muxer thread"),
+    }
+}
+
+fn reap_finished_muxers(active_muxers: &mut Vec<JoinHandle<Result<PathBuf>>>) {
+    let mut i = 0;
+    while i < active_muxers.len() {
+        if active_muxers[i].is_finished() {
+            let handle = active_muxers.remove(i);
+            match handle.join() {
+                Ok(Ok(path)) => info!(path = %path.display(), "Async replay save completed"),
+                Ok(Err(err)) => error!(error = %err, "Async replay save failed"),
+                Err(_) => error!("Async replay muxer thread panicked"),
+            }
+        } else {
+            i += 1;
+        }
+    }
+}

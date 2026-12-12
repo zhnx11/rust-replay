@@ -1,0 +1,1831 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use replay_core::{CaptureBackendChoice, CaptureSource};
+use tracing::{debug, info, warn};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HWND, LPARAM, POINT};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput,
+    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN,
+    SM_CYSCREEN, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, IInspectable, Interface, PWSTR};
+
+/// Standard backoff interval between DXGI Desktop Duplication reinitialization retries during
+/// isolated fullscreen / resolution mode switches.
+const REINIT_BACKOFF: Duration = Duration::from_millis(65);
+/// Sliding window duration used to detect `DXGI_ERROR_ACCESS_LOST` storms (>3 events in 2s).
+const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(2);
+/// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` that triggers storm mode.
+const ACCESS_LOST_STORM_THRESHOLD: usize = 3;
+/// Reconnect polling interval for WGC Window Capture when the target window is minimized or closed.
+const WINDOW_RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Number of frame buffers in the WGC `Direct3D11CaptureFramePool`.
+/// 3 buffers + asynchronous `FrameArrived` draining ensures DWM never throttles delivery
+/// even when the captured game runs at 800+ FPS.
+const WGC_FRAME_POOL_BUFFERS: i32 = 3;
+
+/// Metadata for a visible top-level application window suitable for WGC Window Capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub exe_name: String,
+    pub title: String,
+}
+
+impl WindowInfo {
+    pub fn display_label(&self) -> String {
+        if self.exe_name.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} — {}", self.exe_name, self.title)
+        }
+    }
+
+    pub fn exe_stem(&self) -> String {
+        Path::new(&self.exe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Game")
+            .to_string()
+    }
+
+    fn match_score(&self, query: &str) -> Option<u8> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let q_lower = q.to_ascii_lowercase();
+        let label_lower = self.display_label().to_ascii_lowercase();
+        let exe_lower = self.exe_name.to_ascii_lowercase();
+        let title_lower = self.title.to_ascii_lowercase();
+
+        if label_lower == q_lower {
+            return Some(4);
+        }
+        if !exe_lower.is_empty() && exe_lower == q_lower {
+            return Some(3);
+        }
+        if let Some((q_exe, q_title)) = q_lower.split_once(" — ") {
+            let q_exe = q_exe.trim();
+            let q_title = q_title.trim();
+            if !exe_lower.is_empty() && exe_lower == q_exe {
+                if !q_title.is_empty() && title_lower.contains(q_title) {
+                    return Some(4);
+                }
+                return Some(3);
+            }
+            if !q_title.is_empty() && title_lower == q_title {
+                return Some(2);
+            }
+        }
+        if title_lower == q_lower {
+            return Some(2);
+        }
+        if title_lower.contains(&q_lower) || (!exe_lower.is_empty() && exe_lower.contains(&q_lower))
+        {
+            return Some(1);
+        }
+        None
+    }
+}
+
+/// Enumerates visible top-level application windows via `EnumWindows` + `IsWindowVisible` +
+/// `GetWindowTextW` + `QueryFullProcessImageNameW`, excluding hidden/system/tool windows and
+/// `rust-replay` itself.
+pub fn enumerate_windows() -> Vec<WindowInfo> {
+    let mut windows_list: Vec<WindowInfo> = Vec::new();
+    let ptr = &mut windows_list as *mut Vec<WindowInfo> as isize;
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(ptr));
+    }
+    windows_list.sort_by(|a, b| {
+        a.exe_name
+            .to_ascii_lowercase()
+            .cmp(&b.exe_name.to_ascii_lowercase())
+            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+    });
+    windows_list
+}
+
+/// Finds the best-matching currently open window for `query` (e.g. `"cs2.exe — Counter-Strike 2"`
+/// or `"cs2.exe"`), preferring exact label matches and non-minimized windows.
+pub fn find_matching_window(query: &str) -> Option<WindowInfo> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let all = enumerate_windows();
+    all.into_iter()
+        .filter_map(|w| {
+            let score = w.match_score(query)?;
+            let not_minimized = !unsafe { IsIconic(HWND(w.hwnd as *mut _)) }.as_bool();
+            Some(((score, not_minimized), w))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, w)| w)
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // CRITICAL: Check PID *before* calling GetWindowTextLengthW/GetWindowTextW!
+    // Calling GetWindowText* on a window belonging to our own process sends a synchronous
+    // WM_GETTEXT message to the UI thread, which deadlocks if the UI thread is busy.
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return BOOL(1);
+    }
+
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if title_len <= 0 {
+        return BOOL(1);
+    }
+
+    let mut title_buf = vec![0u16; (title_len as usize) + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+    if copied <= 0 {
+        return BOOL(1);
+    }
+    let raw_title = String::from_utf16_lossy(&title_buf[..copied as usize]);
+    let title = sanitize_window_title(&raw_title);
+    if title.is_empty() {
+        return BOOL(1);
+    }
+
+    let exe_name = query_process_exe_name(pid).unwrap_or_default();
+    if is_excluded_system_window(&exe_name, &title) {
+        return BOOL(1);
+    }
+
+    let list = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
+    list.push(WindowInfo {
+        hwnd: hwnd.0 as isize,
+        pid,
+        exe_name,
+        title,
+    });
+    BOOL(1)
+}
+
+fn query_process_exe_name(pid: u32) -> Option<String> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut wide_buf = vec![0u16; 1024];
+    let mut size = wide_buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(wide_buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok || size == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&wide_buf[..size as usize]);
+    Path::new(&full)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string())
+}
+
+fn sanitize_window_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let cp = ch as u32;
+        // Filter non-BMP emoji, variation selectors, ZWJ, and misc dingbats/symbols that render
+        // as missing-glyph squares (`□□`) in lightweight UI fonts.
+        let is_unrenderable_symbol = cp > 0xFFFF
+            || (0xFE00..=0xFE0F).contains(&cp)
+            || cp == 0x200D
+            || cp == 0x200B
+            || (0x2600..=0x27BF).contains(&cp)
+            || ch.is_control();
+        if is_unrenderable_symbol {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_excluded_system_window(exe_name: &str, title: &str) -> bool {
+    let exe_l = exe_name.to_ascii_lowercase();
+    let title_l = title.to_ascii_lowercase();
+    matches!(
+        exe_l.as_str(),
+        "rust-replay.exe"
+            | "textinputhost.exe"
+            | "shellexperiencehost.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "lockapp.exe"
+            | "applicationframehost.exe"
+            | "systemsettings.exe"
+            | "dwm.exe"
+    ) || matches!(
+        title_l.as_str(),
+        "program manager" | "windows input experience" | "settings" | "microsoft text input application"
+    )
+}
+
+/// Outcome of a single capture attempt.
+pub enum CaptureOutcome<'a> {
+    /// A fresh desktop/game frame was copied into the GPU-resident VRAM texture.
+    NewFrame {
+        texture: &'a ID3D11Texture2D,
+        cursor_only_skipped: u32,
+    },
+    /// No new visual image arrived since the last tick (sample-and-hold).
+    /// Contains the last valid GPU-resident VRAM texture if at least one frame has been captured.
+    Timeout {
+        cached: Option<&'a ID3D11Texture2D>,
+    },
+    /// DXGI returned only mouse cursor update(s) (`LastPresentTime == 0`) with no new rendered
+    /// desktop/game frame; texture was NOT overwritten.
+    CursorOnly {
+        cached: Option<&'a ID3D11Texture2D>,
+        cursor_only_skipped: u32,
+    },
+    /// Duplication was lost (DXGI fallback mode switch / Alt-Tab / UAC) and is reinitializing.
+    /// Caller must NOT reset encoder or RingBuffer.
+    Reinitializing,
+}
+
+enum CaptureBackend {
+    Wgc(WgcCapturer),
+    WgcWindow(WgcWindowCapturer),
+    Dxgi(DxgiCapturer),
+}
+
+/// Zero-copy screen / window capturer.
+/// - `CaptureSource::Monitor`: defaults to **DXGI Desktop Duplication** (Exclusive Fullscreen / 4:3),
+///   with **Windows.Graphics.Capture (WGC)** selectable in Pro settings and automatic fallback.
+/// - `CaptureSource::Window`: uses **Windows.Graphics.Capture** (`CreateForWindow`) with automatic
+///   reconnect on minimize/close/reopen and PID tracking for Process Loopback audio.
+pub struct DesktopCapturer {
+    backend: CaptureBackend,
+}
+
+impl DesktopCapturer {
+    pub fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        source: &CaptureSource,
+        preferred: CaptureBackendChoice,
+    ) -> Result<Self> {
+        if let CaptureSource::Window { title_or_exe } = source {
+            let win_cap = WgcWindowCapturer::new(device, context, title_or_exe.clone())?;
+            return Ok(Self {
+                backend: CaptureBackend::WgcWindow(win_cap),
+            });
+        }
+
+        match preferred {
+            CaptureBackendChoice::Dxgi => match DxgiCapturer::new(device.clone(), context.clone()) {
+                Ok(dxgi) => Ok(Self {
+                    backend: CaptureBackend::Dxgi(dxgi),
+                }),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "DXGI Desktop Duplication unavailable; falling back to Windows.Graphics.Capture"
+                    );
+                    let wgc = WgcCapturer::new(device, context)?;
+                    Ok(Self {
+                        backend: CaptureBackend::Wgc(wgc),
+                    })
+                }
+            },
+            CaptureBackendChoice::Wgc => match WgcCapturer::new(device.clone(), context.clone()) {
+                Ok(wgc) => Ok(Self {
+                    backend: CaptureBackend::Wgc(wgc),
+                }),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Windows.Graphics.Capture unavailable; falling back to DXGI Desktop Duplication"
+                    );
+                    let dxgi = DxgiCapturer::new(device, context)?;
+                    Ok(Self {
+                        backend: CaptureBackend::Dxgi(dxgi),
+                    })
+                }
+            },
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            CaptureBackend::Wgc(_) => "WGC",
+            CaptureBackend::WgcWindow(_) => "WGC-Window",
+            CaptureBackend::Dxgi(_) => "DXGI",
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match &self.backend {
+            CaptureBackend::Wgc(w) => w.width,
+            CaptureBackend::WgcWindow(w) => w.width,
+            CaptureBackend::Dxgi(d) => d.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match &self.backend {
+            CaptureBackend::Wgc(w) => w.height,
+            CaptureBackend::WgcWindow(w) => w.height,
+            CaptureBackend::Dxgi(d) => d.height,
+        }
+    }
+
+    pub fn format_id(&self) -> i32 {
+        match &self.backend {
+            CaptureBackend::Wgc(w) => w.format.0,
+            CaptureBackend::WgcWindow(w) => w.format.0,
+            CaptureBackend::Dxgi(d) => d.format.0,
+        }
+    }
+
+    /// Returns the PID of the target window in `CaptureSource::Window` mode (stays alive even when
+    /// minimized / Alt-Tabbed so WASAPI Process Loopback keeps recording game audio cleanly).
+    pub fn target_window_pid(&mut self) -> Option<u32> {
+        match &mut self.backend {
+            CaptureBackend::WgcWindow(w) => w.target_pid(),
+            _ => None,
+        }
+    }
+
+    /// Returns the executable stem (e.g. `"cs2"`) of the captured window if in Window mode.
+    pub fn target_window_exe_stem(&self) -> Option<String> {
+        match &self.backend {
+            CaptureBackend::WgcWindow(w) => w.target_exe_stem(),
+            _ => None,
+        }
+    }
+
+    pub fn take_access_lost_events(&mut self) -> u64 {
+        match &mut self.backend {
+            CaptureBackend::Wgc(_) | CaptureBackend::WgcWindow(_) => 0,
+            CaptureBackend::Dxgi(d) => d.take_access_lost_events(),
+        }
+    }
+
+    pub fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
+        match &mut self.backend {
+            CaptureBackend::Wgc(w) => w.acquire_frame(timeout_ms),
+            CaptureBackend::WgcWindow(w) => w.acquire_frame(timeout_ms),
+            CaptureBackend::Dxgi(d) => d.acquire_frame(timeout_ms),
+        }
+    }
+
+    /// Explicitly closes WGC `GraphicsCaptureSession` / `Direct3D11CaptureFramePool` (or drops
+    /// `IDXGIOutputDuplication`) before the underlying `ID3D11Device` is released.
+    pub fn close(&mut self) {
+        match &mut self.backend {
+            CaptureBackend::Wgc(w) => {
+                w.close();
+            }
+            CaptureBackend::WgcWindow(w) => {
+                // Dropping ActiveWindowCapture unsubscribes FrameArrived and closes session + frame_pool.
+                w.active = None;
+            }
+            CaptureBackend::Dxgi(d) => {
+                d.duplication = None;
+            }
+        }
+    }
+}
+
+// ── WGC Window Capture Backend (`CreateForWindow`) ───────────────────────────────────────────────
+
+struct ActiveWindowCapture {
+    hwnd: HWND,
+    pid: u32,
+    exe_stem: String,
+    label: String,
+    _item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    pool_size: SizeInt32,
+    latest_frame: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
+    frame_arrived_token: i64,
+}
+
+impl Drop for ActiveWindowCapture {
+    fn drop(&mut self) {
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
+        let _ = self.session.Close();
+        clear_latest_wgc_frame(&self.latest_frame);
+        let _ = self.frame_pool.Close();
+    }
+}
+
+struct WgcWindowCapturer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+    target_query: String,
+    active: Option<ActiveWindowCapture>,
+    /// Preserves `(hwnd, pid, exe_stem)` while minimized so Process Loopback audio stays attached
+    /// to the game across Alt-Tab until the window is actually closed.
+    last_known_window: Option<(HWND, u32, String)>,
+    frame_texture: ID3D11Texture2D,
+    has_frame: bool,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    last_reconnect_attempt: Option<Instant>,
+    waiting_logged: bool,
+}
+
+impl WgcWindowCapturer {
+    fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        target_query: String,
+    ) -> Result<Self> {
+        let supported = GraphicsCaptureSession::IsSupported()
+            .context("GraphicsCaptureSession::IsSupported failed")?;
+        if !supported {
+            bail!("Windows.Graphics.Capture is not supported on this Windows build");
+        }
+
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .context("Failed to query IDXGIDevice from ID3D11Device")?;
+        let inspectable = unsafe {
+            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .context("CreateDirect3D11DeviceFromDXGIDevice failed")?
+        };
+        let winrt_device: IDirect3DDevice = inspectable
+            .cast()
+            .context("Failed to cast WinRT Direct3D device to IDirect3DDevice")?;
+
+        let (mon_w, mon_h) = primary_monitor_dimensions();
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        let mut active: Option<ActiveWindowCapture> = None;
+        let mut last_known_window: Option<(HWND, u32, String)> = None;
+        let mut width = mon_w;
+        let mut height = mon_h;
+
+        if let Some(win) = find_matching_window(&target_query) {
+            let hwnd = HWND(win.hwnd as *mut _);
+            last_known_window = Some((hwnd, win.pid, win.exe_stem()));
+            if !unsafe { IsIconic(hwnd) }.as_bool() {
+                match Self::attach_to_window(&winrt_device, &win) {
+                    Ok(attached) => {
+                        width = (attached.pool_size.Width.max(2) as u32) & !1;
+                        height = (attached.pool_size.Height.max(2) as u32) & !1;
+                        info!(
+                            backend = "WGC-Window",
+                            window = %attached.label,
+                            pid = attached.pid,
+                            src_width = width,
+                            src_height = height,
+                            "WGC Window Capture initialized via CreateForWindow"
+                        );
+                        active = Some(attached);
+                    }
+                    Err(err) => {
+                        warn!(
+                            window = %win.display_label(),
+                            error = %err,
+                            "Initial WGC CreateForWindow attach deferred; will retry automatically"
+                        );
+                    }
+                }
+            } else {
+                info!(
+                    window = %win.display_label(),
+                    pid = win.pid,
+                    "Selected target window is currently minimized; holding black placeholder until restored"
+                );
+            }
+        } else {
+            info!(
+                query = %target_query,
+                "Target window not found yet; holding black placeholder and waiting for window to appear"
+            );
+        }
+
+        let frame_texture = create_frame_texture(&device, width, height, format)?;
+        clear_texture_black(&device, &context, &frame_texture);
+
+        Ok(Self {
+            device,
+            context,
+            winrt_device,
+            target_query,
+            active,
+            last_known_window,
+            frame_texture,
+            has_frame: true,
+            width,
+            height,
+            format,
+            last_reconnect_attempt: Some(Instant::now()),
+            waiting_logged: false,
+        })
+    }
+
+    fn attach_to_window(
+        winrt_device: &IDirect3DDevice,
+        win: &WindowInfo,
+    ) -> Result<ActiveWindowCapture> {
+        let hwnd = HWND(win.hwnd as *mut _);
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .context("Failed to obtain IGraphicsCaptureItemInterop activation factory")?;
+        let item: GraphicsCaptureItem = unsafe {
+            interop
+                .CreateForWindow(hwnd)
+                .context("IGraphicsCaptureItemInterop::CreateForWindow failed")?
+        };
+
+        let initial_size = item.Size().context("GraphicsCaptureItem::Size failed")?;
+        if initial_size.Width <= 0 || initial_size.Height <= 0 {
+            bail!(
+                "Window '{}' reported zero capture size ({}x{})",
+                win.display_label(),
+                initial_size.Width,
+                initial_size.Height
+            );
+        }
+
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            WGC_FRAME_POOL_BUFFERS,
+            initial_size,
+        )
+        .context("Direct3D11CaptureFramePool::CreateFreeThreaded (window) failed")?;
+
+        let (latest_frame, frame_arrived_token) = subscribe_wgc_frame_arrived(&frame_pool)?;
+
+        let session = frame_pool
+            .CreateCaptureSession(&item)
+            .context("Direct3D11CaptureFramePool::CreateCaptureSession (window) failed")?;
+
+        if let Err(err) = session.SetIsBorderRequired(false) {
+            debug!(?err, "WGC Window SetIsBorderRequired(false) unsupported on this OS build");
+        }
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+
+        session
+            .StartCapture()
+            .context("GraphicsCaptureSession::StartCapture (window) failed")?;
+
+        Ok(ActiveWindowCapture {
+            hwnd,
+            pid: win.pid,
+            exe_stem: win.exe_stem(),
+            label: win.display_label(),
+            _item: item,
+            frame_pool,
+            session,
+            pool_size: initial_size,
+            latest_frame,
+            frame_arrived_token,
+        })
+    }
+
+    fn target_pid(&mut self) -> Option<u32> {
+        if let Some(ref act) = self.active {
+            if unsafe { IsWindow(Some(act.hwnd)) }.as_bool() {
+                return Some(act.pid);
+            }
+        }
+        if let Some((hwnd, pid, _)) = self.last_known_window {
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                return Some(pid);
+            }
+            self.last_known_window = None;
+        }
+        None
+    }
+
+    fn target_exe_stem(&self) -> Option<String> {
+        if let Some(ref act) = self.active {
+            return Some(act.exe_stem.clone());
+        }
+        self.last_known_window.as_ref().map(|(_, _, s)| s.clone())
+    }
+
+    fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
+        // 1. Check if the currently attached window was closed or minimized.
+        if let Some(ref act) = self.active {
+            let alive = unsafe { IsWindow(Some(act.hwnd)) }.as_bool();
+            let minimized = alive && unsafe { IsIconic(act.hwnd) }.as_bool();
+            let visible = alive && unsafe { IsWindowVisible(act.hwnd) }.as_bool();
+            if !alive || minimized || !visible {
+                if !self.waiting_logged {
+                    self.waiting_logged = true;
+                    info!(
+                        backend = "WGC-Window",
+                        window = %act.label,
+                        closed = !alive,
+                        minimized,
+                        "Target window minimized/closed; holding last cached frame and awaiting reconnect"
+                    );
+                }
+                if !alive {
+                    self.last_known_window = None;
+                }
+                self.active = None;
+                self.last_reconnect_attempt = Some(Instant::now());
+            }
+        }
+
+        // 2. If not attached, poll periodically for the target window to reopen / unminimize.
+        if self.active.is_none() {
+            let should_try = self
+                .last_reconnect_attempt
+                .is_none_or(|t| t.elapsed() >= WINDOW_RECONNECT_INTERVAL);
+            if should_try {
+                self.last_reconnect_attempt = Some(Instant::now());
+                if let Some(win) = find_matching_window(&self.target_query) {
+                    let hwnd = HWND(win.hwnd as *mut _);
+                    self.last_known_window = Some((hwnd, win.pid, win.exe_stem()));
+                    if !unsafe { IsIconic(hwnd) }.as_bool()
+                        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    {
+                        match Self::attach_to_window(&self.winrt_device, &win) {
+                            Ok(attached) => {
+                                info!(
+                                    backend = "WGC-Window",
+                                    window = %attached.label,
+                                    pid = attached.pid,
+                                    width = attached.pool_size.Width,
+                                    height = attached.pool_size.Height,
+                                    "WGC Window Capture reconnected to target window"
+                                );
+                                self.active = Some(attached);
+                                self.waiting_logged = false;
+                            }
+                            Err(err) => {
+                                debug!(
+                                    window = %win.display_label(),
+                                    error = %err,
+                                    "WGC Window Capture reconnect deferred"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(ref mut act) = self.active else {
+            return Ok(CaptureOutcome::Timeout {
+                cached: self.has_frame.then_some(&self.frame_texture),
+            });
+        };
+
+        let mut latest = take_latest_wgc_frame(&act.latest_frame);
+
+        if latest.is_none() && timeout_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            while latest.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+                latest = take_latest_wgc_frame(&act.latest_frame);
+            }
+        }
+
+        let Some(frame) = latest else {
+            return Ok(CaptureOutcome::Timeout {
+                cached: self.has_frame.then_some(&self.frame_texture),
+            });
+        };
+
+        let copy_res = (|| -> Result<Option<SizeInt32>> {
+            let content_size = frame
+                .ContentSize()
+                .context("Direct3D11CaptureFrame::ContentSize failed")?;
+            let surface = frame
+                .Surface()
+                .context("Direct3D11CaptureFrame::Surface failed")?;
+            let access: IDirect3DDxgiInterfaceAccess = surface
+                .cast()
+                .context("Failed to cast IDirect3DSurface to IDirect3DDxgiInterfaceAccess")?;
+            let src_tex: ID3D11Texture2D = unsafe {
+                access
+                    .GetInterface()
+                    .context("IDirect3DDxgiInterfaceAccess::GetInterface<ID3D11Texture2D> failed")?
+            };
+
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut src_desc) };
+
+            let content_w = if content_size.Width > 0 {
+                content_size.Width as u32
+            } else {
+                src_desc.Width
+            };
+            let content_h = if content_size.Height > 0 {
+                content_size.Height as u32
+            } else {
+                src_desc.Height
+            };
+
+            let copy_w = content_w.min(src_desc.Width);
+            let copy_h = content_h.min(src_desc.Height);
+            if copy_w < 2 || copy_h < 2 {
+                return Ok(None);
+            }
+
+            if copy_w != self.width || copy_h != self.height || src_desc.Format != self.format {
+                info!(
+                    backend = "WGC-Window",
+                    old_w = self.width,
+                    old_h = self.height,
+                    new_w = copy_w,
+                    new_h = copy_h,
+                    format = src_desc.Format.0,
+                    "WGC window ContentSize changed dynamically — resizing VRAM texture"
+                );
+                self.frame_texture =
+                    create_frame_texture(&self.device, copy_w, copy_h, src_desc.Format)?;
+                self.width = copy_w;
+                self.height = copy_h;
+                self.format = src_desc.Format;
+            }
+
+            unsafe {
+                if copy_w == src_desc.Width && copy_h == src_desc.Height {
+                    self.context.CopyResource(&self.frame_texture, &src_tex);
+                } else {
+                    let src_box = D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: copy_w,
+                        bottom: copy_h,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &self.frame_texture,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_tex,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            }
+            self.has_frame = true;
+
+            let need_recreate = content_size.Width > 0
+                && content_size.Height > 0
+                && (content_size.Width != act.pool_size.Width
+                    || content_size.Height != act.pool_size.Height);
+            Ok(need_recreate.then_some(content_size))
+        })();
+
+        let _ = frame.Close();
+
+        let recreate_size = copy_res?;
+        if let Some(new_size) = recreate_size {
+            clear_latest_wgc_frame(&act.latest_frame);
+            if let Err(err) = act.frame_pool.Recreate(
+                &self.winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                WGC_FRAME_POOL_BUFFERS,
+                new_size,
+            ) {
+                warn!(
+                    error = %err,
+                    new_w = new_size.Width,
+                    new_h = new_size.Height,
+                    "WGC Window Direct3D11CaptureFramePool::Recreate failed"
+                );
+            } else {
+                info!(
+                    backend = "WGC-Window",
+                    old_w = act.pool_size.Width,
+                    old_h = act.pool_size.Height,
+                    new_w = new_size.Width,
+                    new_h = new_size.Height,
+                    "Recreated WGC Window CaptureFramePool for new ContentSize"
+                );
+                act.pool_size = new_size;
+            }
+        }
+
+        Ok(CaptureOutcome::NewFrame {
+            texture: &self.frame_texture,
+            cursor_only_skipped: 0,
+        })
+    }
+}
+
+fn primary_monitor_dimensions() -> (u32, u32) {
+    let (w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN).max(1280) as u32,
+            GetSystemMetrics(SM_CYSCREEN).max(720) as u32,
+        )
+    };
+    (w & !1, h & !1)
+}
+
+fn clear_texture_black(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+) {
+    let mut rtv: Option<ID3D11RenderTargetView> = None;
+    if unsafe { device.CreateRenderTargetView(texture, None, Some(&mut rtv)) }.is_ok() {
+        if let Some(view) = rtv {
+            unsafe {
+                context.ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+    }
+}
+
+// ── Primary Backend: Windows.Graphics.Capture (WGC) ──────────────────────────────────────────────
+
+struct WgcCapturer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+    _item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    pool_size: SizeInt32,
+    latest_frame: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
+    frame_arrived_token: i64,
+    closed: bool,
+    /// Persistent GPU-side VRAM texture holding the most recent acquired frame (zero CPU access).
+    frame_texture: ID3D11Texture2D,
+    has_frame: bool,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+impl WgcCapturer {
+    fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+        let supported = GraphicsCaptureSession::IsSupported()
+            .context("GraphicsCaptureSession::IsSupported failed")?;
+        if !supported {
+            bail!("Windows.Graphics.Capture is not supported on this Windows build");
+        }
+
+        let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        if hmonitor.is_invalid() {
+            bail!("MonitorFromPoint(MONITOR_DEFAULTTOPRIMARY) returned invalid HMONITOR");
+        }
+
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .context("Failed to obtain IGraphicsCaptureItemInterop activation factory")?;
+        let item: GraphicsCaptureItem = unsafe {
+            interop
+                .CreateForMonitor(hmonitor)
+                .context("IGraphicsCaptureItemInterop::CreateForMonitor failed")?
+        };
+
+        let initial_size = item.Size().context("GraphicsCaptureItem::Size failed")?;
+        if initial_size.Width <= 0 || initial_size.Height <= 0 {
+            bail!(
+                "GraphicsCaptureItem returned invalid initial size {}x{}",
+                initial_size.Width,
+                initial_size.Height
+            );
+        }
+
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .context("Failed to query IDXGIDevice from ID3D11Device")?;
+        let inspectable = unsafe {
+            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .context("CreateDirect3D11DeviceFromDXGIDevice failed")?
+        };
+        let winrt_device: IDirect3DDevice = inspectable
+            .cast()
+            .context("Failed to cast WinRT Direct3D device to IDirect3DDevice")?;
+
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            WGC_FRAME_POOL_BUFFERS,
+            initial_size,
+        )
+        .context("Direct3D11CaptureFramePool::CreateFreeThreaded failed")?;
+
+        let (latest_frame, frame_arrived_token) = subscribe_wgc_frame_arrived(&frame_pool)?;
+
+        let session = frame_pool
+            .CreateCaptureSession(&item)
+            .context("Direct3D11CaptureFramePool::CreateCaptureSession failed")?;
+
+        // Hide the Windows 11 yellow capture border when supported (OS silently ignores if denied).
+        if let Err(err) = session.SetIsBorderRequired(false) {
+            debug!(?err, "WGC SetIsBorderRequired(false) not supported on this OS build");
+        }
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        // Request unthrottled frame arrival on Windows 11 22H2+ so 60/120 Hz pacing always has fresh frames.
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+
+        session
+            .StartCapture()
+            .context("GraphicsCaptureSession::StartCapture failed")?;
+
+        let width = initial_size.Width as u32;
+        let height = initial_size.Height as u32;
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let frame_texture = create_frame_texture(&device, width, height, format)?;
+
+        info!(
+            backend = "WGC",
+            src_width = width,
+            src_height = height,
+            pool_buffers = WGC_FRAME_POOL_BUFFERS,
+            format = format.0,
+            "Windows.Graphics.Capture initialized on primary monitor (zero-copy FreeThreaded + FrameArrived)"
+        );
+
+        Ok(Self {
+            device,
+            context,
+            winrt_device,
+            _item: item,
+            frame_pool,
+            session,
+            pool_size: initial_size,
+            latest_frame,
+            frame_arrived_token,
+            closed: false,
+            frame_texture,
+            has_frame: false,
+            width,
+            height,
+            format,
+        })
+    }
+
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
+        let _ = self.session.Close();
+        clear_latest_wgc_frame(&self.latest_frame);
+        let _ = self.frame_pool.Close();
+    }
+
+    /// Takes the freshest frame deposited by the asynchronous `FrameArrived` callback (preventing
+    /// pool overflow / delivery throttling even when CS2 renders at 800+ FPS), copies it zero-copy
+    /// into our persistent VRAM texture, closes the frame immediately, and recreates the pool
+    /// automatically whenever `ContentSize` changes (e.g. 2560x1440 <-> 1280x960 4:3).
+    fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
+        let mut latest = take_latest_wgc_frame(&self.latest_frame);
+
+        // Before the very first frame arrives on startup, wait briefly up to `timeout_ms` so the
+        // initial desktop image is captured immediately without a black startup gap.
+        if latest.is_none() && !self.has_frame && timeout_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+            while latest.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+                latest = take_latest_wgc_frame(&self.latest_frame);
+            }
+        }
+
+        let Some(frame) = latest else {
+            // Sample-and-hold: return the cached persistent VRAM texture so the HighResTimer loop
+            // keeps feeding steady 60/120 Hz frames to VideoProcessor -> AMDav1Encoder.
+            return Ok(CaptureOutcome::Timeout {
+                cached: self.has_frame.then_some(&self.frame_texture),
+            });
+        };
+
+        let copy_res = (|| -> Result<Option<SizeInt32>> {
+            let content_size = frame
+                .ContentSize()
+                .context("Direct3D11CaptureFrame::ContentSize failed")?;
+            let surface = frame
+                .Surface()
+                .context("Direct3D11CaptureFrame::Surface failed")?;
+            let access: IDirect3DDxgiInterfaceAccess = surface
+                .cast()
+                .context("Failed to cast IDirect3DSurface to IDirect3DDxgiInterfaceAccess")?;
+            let src_tex: ID3D11Texture2D = unsafe {
+                access
+                    .GetInterface()
+                    .context("IDirect3DDxgiInterfaceAccess::GetInterface<ID3D11Texture2D> failed")?
+            };
+
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut src_desc) };
+
+            let content_w = if content_size.Width > 0 {
+                content_size.Width as u32
+            } else {
+                src_desc.Width
+            };
+            let content_h = if content_size.Height > 0 {
+                content_size.Height as u32
+            } else {
+                src_desc.Height
+            };
+
+            let copy_w = content_w.min(src_desc.Width);
+            let copy_h = content_h.min(src_desc.Height);
+
+            if copy_w == 0 || copy_h == 0 {
+                return Ok(None);
+            }
+
+            if copy_w != self.width || copy_h != self.height || src_desc.Format != self.format {
+                info!(
+                    backend = "WGC",
+                    old_w = self.width,
+                    old_h = self.height,
+                    new_w = copy_w,
+                    new_h = copy_h,
+                    format = src_desc.Format.0,
+                    "WGC frame ContentSize changed dynamically — resizing VRAM texture"
+                );
+                self.frame_texture =
+                    create_frame_texture(&self.device, copy_w, copy_h, src_desc.Format)?;
+                self.width = copy_w;
+                self.height = copy_h;
+                self.format = src_desc.Format;
+            }
+
+            unsafe {
+                if copy_w == src_desc.Width && copy_h == src_desc.Height {
+                    self.context.CopyResource(&self.frame_texture, &src_tex);
+                } else {
+                    // During the transition frame after a resolution change (e.g. 2560x1440 -> 1280x960),
+                    // the active game image sits in the top-left ContentSize region before Recreate takes effect.
+                    let src_box = D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: copy_w,
+                        bottom: copy_h,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &self.frame_texture,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_tex,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            }
+            self.has_frame = true;
+
+            let need_recreate = content_size.Width > 0
+                && content_size.Height > 0
+                && (content_size.Width != self.pool_size.Width
+                    || content_size.Height != self.pool_size.Height);
+
+            Ok(need_recreate.then_some(content_size))
+        })();
+
+        // Always close the WGC frame immediately to release its slot back into the 3-buffer pool.
+        let _ = frame.Close();
+
+        let recreate_size = copy_res?;
+        if let Some(new_size) = recreate_size {
+            clear_latest_wgc_frame(&self.latest_frame);
+            match self.frame_pool.Recreate(
+                &self.winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                WGC_FRAME_POOL_BUFFERS,
+                new_size,
+            ) {
+                Ok(()) => {
+                    info!(
+                        backend = "WGC",
+                        old_w = self.pool_size.Width,
+                        old_h = self.pool_size.Height,
+                        new_w = new_size.Width,
+                        new_h = new_size.Height,
+                        "Recreated WGC Direct3D11CaptureFramePool for new ContentSize"
+                    );
+                    self.pool_size = new_size;
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        new_w = new_size.Width,
+                        new_h = new_size.Height,
+                        "WGC Direct3D11CaptureFramePool::Recreate failed; will retry on next frame"
+                    );
+                }
+            }
+        }
+
+        if self.has_frame {
+            Ok(CaptureOutcome::NewFrame {
+                texture: &self.frame_texture,
+                cursor_only_skipped: 0,
+            })
+        } else {
+            Ok(CaptureOutcome::Timeout { cached: None })
+        }
+    }
+}
+
+impl Drop for WgcCapturer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Subscribes to `Direct3D11CaptureFramePool::FrameArrived` so every newly composed WGC frame is
+/// immediately pulled out of the 3-buffer pool into a single latest-frame slot. If an unconsumed
+/// frame was already waiting in the slot, it is closed immediately outside the mutex so the WGC
+/// pool never fills up or throttles delivery on 800+ FPS games.
+fn subscribe_wgc_frame_arrived(
+    frame_pool: &Direct3D11CaptureFramePool,
+) -> Result<(Arc<Mutex<Option<Direct3D11CaptureFrame>>>, i64)> {
+    let latest_frame: Arc<Mutex<Option<Direct3D11CaptureFrame>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&latest_frame);
+
+    let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+        move |sender: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
+            if let Some(pool) = sender.as_ref() {
+                for _ in 0..8 {
+                    match pool.TryGetNextFrame() {
+                        Ok(frame) => {
+                            let prev = {
+                                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.replace(frame)
+                            };
+                            if let Some(old) = prev {
+                                let _ = old.Close();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+
+    let token = frame_pool
+        .FrameArrived(&handler)
+        .context("Direct3D11CaptureFramePool::FrameArrived failed")?;
+    Ok((latest_frame, token))
+}
+
+#[inline]
+fn take_latest_wgc_frame(
+    slot: &Mutex<Option<Direct3D11CaptureFrame>>,
+) -> Option<Direct3D11CaptureFrame> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn clear_latest_wgc_frame(slot: &Mutex<Option<Direct3D11CaptureFrame>>) {
+    if let Some(frame) = take_latest_wgc_frame(slot) {
+        let _ = frame.Close();
+    }
+}
+
+// ── Fallback Backend: DXGI Desktop Duplication ───────────────────────────────────────────────────
+
+struct DxgiCapturer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: Option<IDXGIOutputDuplication>,
+    /// Persistent GPU-side VRAM texture holding the most recent acquired frame (zero CPU access).
+    frame_texture: ID3D11Texture2D,
+    has_frame: bool,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    last_reinit_attempt: Option<Instant>,
+    last_access_lost: Option<Instant>,
+    recent_access_lost: VecDeque<Instant>,
+    in_access_lost_storm: bool,
+    storm_suppressed_events: u64,
+    storm_backoff: Duration,
+    reinit_attempts: u32,
+    access_lost_events: u64,
+    awaiting_first_frame_after_reinit: bool,
+}
+
+impl DxgiCapturer {
+    fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+        let (duplication, width, height, format) = Self::create_duplication(&device, false)?;
+        let frame_texture = create_frame_texture(&device, width, height, format)?;
+
+        info!(
+            backend = "DXGI",
+            src_width = width,
+            src_height = height,
+            format = format.0,
+            "DXGI Desktop Duplication initialized on primary monitor"
+        );
+
+        Ok(Self {
+            device,
+            context,
+            duplication: Some(duplication),
+            frame_texture,
+            has_frame: false,
+            width,
+            height,
+            format,
+            last_reinit_attempt: None,
+            last_access_lost: None,
+            recent_access_lost: VecDeque::with_capacity(8),
+            in_access_lost_storm: false,
+            storm_suppressed_events: 0,
+            storm_backoff: Duration::from_millis(250),
+            reinit_attempts: 0,
+            access_lost_events: 0,
+            awaiting_first_frame_after_reinit: false,
+        })
+    }
+
+    fn take_access_lost_events(&mut self) -> u64 {
+        let count = self.access_lost_events;
+        self.access_lost_events = 0;
+        count
+    }
+
+    fn maybe_exit_storm(&mut self) {
+        if self.in_access_lost_storm {
+            if let Some(last) = self.last_access_lost {
+                if last.elapsed() >= ACCESS_LOST_STORM_WINDOW {
+                    info!(
+                        backend = "DXGI",
+                        suppressed_events = self.storm_suppressed_events,
+                        src_width = self.width,
+                        src_height = self.height,
+                        format = self.format.0,
+                        "Exited DXGI_ERROR_ACCESS_LOST storm — stable capture restored"
+                    );
+                    self.in_access_lost_storm = false;
+                    self.storm_suppressed_events = 0;
+                    self.storm_backoff = Duration::from_millis(250);
+                    self.recent_access_lost.clear();
+                }
+            }
+        }
+    }
+
+    fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
+        if self.duplication.is_none() {
+            let active_backoff = if self.in_access_lost_storm {
+                self.storm_backoff
+            } else {
+                REINIT_BACKOFF
+            };
+            if let Some(last) = self.last_reinit_attempt {
+                if last.elapsed() < active_backoff {
+                    return Ok(CaptureOutcome::Reinitializing);
+                }
+            }
+            if !self.try_reinitialize_nonblocking() {
+                return Ok(CaptureOutcome::Reinitializing);
+            }
+        }
+
+        let mut cursor_only_skipped: u32 = 0;
+
+        for attempt in 0..3u32 {
+            let wait_ms = if attempt == 0 { timeout_ms } else { 0 };
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+
+            let acquire_res = {
+                let dup = self.duplication.as_ref().unwrap();
+                unsafe { dup.AcquireNextFrame(wait_ms, &mut frame_info, &mut resource) }
+            };
+
+            match acquire_res {
+                Ok(()) => {
+                    if frame_info.LastPresentTime == 0 && self.has_frame {
+                        drop(resource);
+                        let release_res = {
+                            let dup = self.duplication.as_ref().unwrap();
+                            unsafe { dup.ReleaseFrame() }
+                        };
+                        if let Err(release_err) = release_res {
+                            if is_access_lost_error(release_err.code()) {
+                                self.invalidate_duplication(
+                                    release_err.code(),
+                                    "ReleaseFrame after cursor-only update",
+                                );
+                                return Ok(CaptureOutcome::Reinitializing);
+                            }
+                            return Err(release_err)
+                                .context("IDXGIOutputDuplication::ReleaseFrame failed");
+                        }
+
+                        cursor_only_skipped += 1;
+                        continue;
+                    }
+
+                    let copy_result = (|| -> Result<bool> {
+                        let res =
+                            resource.context("AcquireNextFrame succeeded with null resource")?;
+                        let desktop_tex: ID3D11Texture2D = res
+                            .cast()
+                            .context("Failed to cast IDXGIResource to ID3D11Texture2D")?;
+
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { desktop_tex.GetDesc(&mut desc) };
+
+                        if desc.Width == 0 || desc.Height == 0 {
+                            return Ok(false);
+                        }
+
+                        if desc.Width != self.width
+                            || desc.Height != self.height
+                            || desc.Format != self.format
+                        {
+                            info!(
+                                backend = "DXGI",
+                                old_w = self.width,
+                                old_h = self.height,
+                                old_format = self.format.0,
+                                new_w = desc.Width,
+                                new_h = desc.Height,
+                                format = desc.Format.0,
+                                "Captured surface dimensions/format changed dynamically — resizing VRAM texture"
+                            );
+                            self.frame_texture = create_frame_texture(
+                                &self.device,
+                                desc.Width,
+                                desc.Height,
+                                desc.Format,
+                            )?;
+                            self.width = desc.Width;
+                            self.height = desc.Height;
+                            self.format = desc.Format;
+                        }
+
+                        unsafe {
+                            self.context.CopyResource(&self.frame_texture, &desktop_tex);
+                        }
+                        self.has_frame = true;
+
+                        if self.awaiting_first_frame_after_reinit {
+                            self.awaiting_first_frame_after_reinit = false;
+                            if self.in_access_lost_storm {
+                                debug!(
+                                    backend = "DXGI",
+                                    src_width = self.width,
+                                    src_height = self.height,
+                                    format = self.format.0,
+                                    "Capture resumed with live frame during storm"
+                                );
+                            } else {
+                                info!(
+                                    backend = "DXGI",
+                                    src_width = self.width,
+                                    src_height = self.height,
+                                    format = self.format.0,
+                                    "Capture resumed with live frame after mode switch"
+                                );
+                            }
+                        }
+
+                        Ok(true)
+                    })();
+
+                    let release_res = {
+                        let dup = self.duplication.as_ref().unwrap();
+                        unsafe { dup.ReleaseFrame() }
+                    };
+                    if let Err(release_err) = release_res {
+                        if is_access_lost_error(release_err.code()) {
+                            self.invalidate_duplication(
+                                release_err.code(),
+                                "ReleaseFrame (mode switch / fullscreen transition)",
+                            );
+                            return Ok(CaptureOutcome::Reinitializing);
+                        }
+                        return Err(release_err)
+                            .context("IDXGIOutputDuplication::ReleaseFrame failed");
+                    }
+
+                    if copy_result? {
+                        self.maybe_exit_storm();
+                        return Ok(CaptureOutcome::NewFrame {
+                            texture: &self.frame_texture,
+                            cursor_only_skipped,
+                        });
+                    }
+                    return Ok(CaptureOutcome::Timeout {
+                        cached: self.has_frame.then_some(&self.frame_texture),
+                    });
+                }
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    self.maybe_exit_storm();
+                    if cursor_only_skipped > 0 {
+                        return Ok(CaptureOutcome::CursorOnly {
+                            cached: self.has_frame.then_some(&self.frame_texture),
+                            cursor_only_skipped,
+                        });
+                    }
+                    debug!("DXGI_ERROR_WAIT_TIMEOUT (static screen)");
+                    return Ok(CaptureOutcome::Timeout {
+                        cached: self.has_frame.then_some(&self.frame_texture),
+                    });
+                }
+                Err(err) if is_access_lost_error(err.code()) => {
+                    self.invalidate_duplication(
+                        err.code(),
+                        "AcquireNextFrame (DXGI_ERROR_ACCESS_LOST / fullscreen switch)",
+                    );
+                    return Ok(CaptureOutcome::Reinitializing);
+                }
+                Err(err) => {
+                    self.invalidate_duplication(
+                        err.code(),
+                        "AcquireNextFrame unexpected DXGI error",
+                    );
+                    return Ok(CaptureOutcome::Reinitializing);
+                }
+            }
+        }
+
+        Ok(CaptureOutcome::CursorOnly {
+            cached: self.has_frame.then_some(&self.frame_texture),
+            cursor_only_skipped,
+        })
+    }
+
+    fn invalidate_duplication(&mut self, code: windows::core::HRESULT, context_msg: &str) {
+        let now = Instant::now();
+        let rapid_repeat = self
+            .last_access_lost
+            .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(500));
+        self.last_access_lost = Some(now);
+        self.access_lost_events = self.access_lost_events.saturating_add(1);
+
+        while let Some(&front) = self.recent_access_lost.front() {
+            if now.duration_since(front) > ACCESS_LOST_STORM_WINDOW {
+                self.recent_access_lost.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_access_lost.push_back(now);
+
+        if self.recent_access_lost.len() > ACCESS_LOST_STORM_THRESHOLD {
+            if !self.in_access_lost_storm {
+                self.in_access_lost_storm = true;
+                self.storm_suppressed_events = 0;
+                self.storm_backoff = Duration::from_millis(250);
+                warn!(
+                    code = format_args!("0x{:08x}", code.0 as u32),
+                    events_in_2s = self.recent_access_lost.len(),
+                    backoff_ms = self.storm_backoff.as_millis(),
+                    prev_width = self.width,
+                    prev_height = self.height,
+                    prev_format = self.format.0,
+                    "Entering DXGI_ERROR_ACCESS_LOST storm (>3 events in 2s); increasing reinit backoff to 250–500ms and silencing repeated logs"
+                );
+            } else {
+                self.storm_suppressed_events = self.storm_suppressed_events.saturating_add(1);
+                // Escalate storm backoff smoothly: 250 ms -> 350 ms -> 500 ms max.
+                let next_ms = (self.storm_backoff.as_millis() as u64 + 50).min(500);
+                self.storm_backoff = Duration::from_millis(next_ms);
+            }
+        } else if !self.in_access_lost_storm {
+            warn!(
+                code = format_args!("0x{:08x}", code.0 as u32),
+                prev_width = self.width,
+                prev_height = self.height,
+                prev_format = self.format.0,
+                reason = context_msg,
+                "DXGI_ERROR_ACCESS_LOST — dropping stale duplication for safe reinitialization"
+            );
+        } else {
+            self.storm_suppressed_events = self.storm_suppressed_events.saturating_add(1);
+        }
+
+        self.duplication = None;
+        self.has_frame = false;
+        self.reinit_attempts = 0;
+        self.awaiting_first_frame_after_reinit = true;
+        self.last_reinit_attempt = if self.in_access_lost_storm || rapid_repeat {
+            Some(now)
+        } else {
+            None
+        };
+    }
+
+    fn try_reinitialize_nonblocking(&mut self) -> bool {
+        self.reinit_attempts = self.reinit_attempts.saturating_add(1);
+        self.last_reinit_attempt = Some(Instant::now());
+
+        match Self::create_duplication(&self.device, self.in_access_lost_storm) {
+            Ok((duplication, new_w, new_h, new_fmt)) => {
+                if new_w != self.width || new_h != self.height || new_fmt != self.format {
+                    match create_frame_texture(&self.device, new_w, new_h, new_fmt) {
+                        Ok(tex) => {
+                            self.frame_texture = tex;
+                            self.width = new_w;
+                            self.height = new_h;
+                            self.format = new_fmt;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to allocate resized VRAM texture during reinit; will retry");
+                            return false;
+                        }
+                    }
+                }
+                self.duplication = Some(duplication);
+                self.has_frame = false;
+                self.awaiting_first_frame_after_reinit = true;
+                if self.in_access_lost_storm {
+                    debug!(
+                        backend = "DXGI",
+                        src_width = self.width,
+                        src_height = self.height,
+                        format = self.format.0,
+                        attempts = self.reinit_attempts,
+                        "DXGI Desktop Duplication reinitialized during storm"
+                    );
+                } else {
+                    info!(
+                        backend = "DXGI",
+                        src_width = self.width,
+                        src_height = self.height,
+                        format = self.format.0,
+                        attempts = self.reinit_attempts,
+                        "DXGI Desktop Duplication reinitialized successfully"
+                    );
+                }
+                self.reinit_attempts = 0;
+                true
+            }
+            Err(err) => {
+                if !self.in_access_lost_storm
+                    && (self.reinit_attempts == 1 || self.reinit_attempts.is_multiple_of(20))
+                {
+                    warn!(
+                        attempt = self.reinit_attempts,
+                        error = %err,
+                        "DXGI Desktop Duplication reinit deferred (display mode transition in progress); retrying with backoff"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    fn create_duplication(
+        device: &ID3D11Device,
+        quiet_log: bool,
+    ) -> Result<(IDXGIOutputDuplication, u32, u32, DXGI_FORMAT)> {
+        Self::attach_to_input_desktop();
+
+        let dxgi_device: IDXGIDevice = device
+            .cast()
+            .context("Failed to query IDXGIDevice from ID3D11Device")?;
+        let adapter: IDXGIAdapter = unsafe {
+            dxgi_device
+                .GetAdapter()
+                .context("IDXGIDevice::GetAdapter failed")?
+        };
+
+        let mut primary_output: Option<(IDXGIOutput, u32, u32, String)> = None;
+        let mut fallback_output: Option<(IDXGIOutput, u32, u32, String)> = None;
+
+        for idx in 0.. {
+            let output = match unsafe { adapter.EnumOutputs(idx) } {
+                Ok(o) => o,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e).context("IDXGIAdapter::EnumOutputs failed"),
+            };
+            let desc = unsafe { output.GetDesc().context("IDXGIOutput::GetDesc failed")? };
+            let name_len = desc
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.DeviceName.len());
+            let name = String::from_utf16_lossy(&desc.DeviceName[..name_len]);
+            let rect = desc.DesktopCoordinates;
+            let width = (rect.right - rect.left).max(0) as u32;
+            let height = (rect.bottom - rect.top).max(0) as u32;
+            let attached = desc.AttachedToDesktop.as_bool();
+
+            if attached && width > 0 && height > 0 {
+                if rect.left == 0 && rect.top == 0 && primary_output.is_none() {
+                    primary_output = Some((output, width, height, name));
+                } else if fallback_output.is_none() {
+                    fallback_output = Some((output, width, height, name));
+                }
+            }
+        }
+
+        let (output, coord_w, coord_h, name) = match primary_output.or(fallback_output) {
+            Some(found) => found,
+            None => bail!("No attached DXGI monitor output found on adapter"),
+        };
+
+        let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+            let formats = [
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+            ];
+            match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
+                Ok(dup) => dup,
+                Err(err) => {
+                    debug!(
+                        ?err,
+                        "IDXGIOutput5::DuplicateOutput1 failed; falling back to IDXGIOutput1::DuplicateOutput"
+                    );
+                    let output1: IDXGIOutput1 = output
+                        .cast()
+                        .context("Failed to cast IDXGIOutput to IDXGIOutput1")?;
+                    unsafe {
+                        output1
+                            .DuplicateOutput(device)
+                            .context("IDXGIOutput1::DuplicateOutput failed")?
+                    }
+                }
+            }
+        } else {
+            let output1: IDXGIOutput1 = output
+                .cast()
+                .context("Failed to cast IDXGIOutput to IDXGIOutput1")?;
+            unsafe {
+                output1
+                    .DuplicateOutput(device)
+                    .context("IDXGIOutput1::DuplicateOutput failed")?
+            }
+        };
+
+        let dupl_desc = unsafe { duplication.GetDesc() };
+
+        let width = if dupl_desc.ModeDesc.Width > 0 {
+            dupl_desc.ModeDesc.Width
+        } else {
+            coord_w
+        };
+        let height = if dupl_desc.ModeDesc.Height > 0 {
+            dupl_desc.ModeDesc.Height
+        } else {
+            coord_h
+        };
+        let format = if dupl_desc.ModeDesc.Format.0 != 0 {
+            dupl_desc.ModeDesc.Format
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
+
+        if quiet_log {
+            debug!(
+                device = %name,
+                src_width = width,
+                src_height = height,
+                format = format.0,
+                "Selected primary monitor output for DXGI Desktop Duplication"
+            );
+        } else {
+            info!(
+                device = %name,
+                src_width = width,
+                src_height = height,
+                format = format.0,
+                "Selected primary monitor output for DXGI Desktop Duplication"
+            );
+        }
+
+        Ok((duplication, width, height, format))
+    }
+
+    fn attach_to_input_desktop() {
+        let access = DESKTOP_ACCESS_FLAGS(0x8000_0000);
+        match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) } {
+            Ok(hdesk) => {
+                if let Err(err) = unsafe { SetThreadDesktop(hdesk) } {
+                    debug!(?err, "SetThreadDesktop returned error (often benign if already attached)");
+                }
+                unsafe {
+                    let _ = CloseDesktop(hdesk);
+                }
+            }
+            Err(err) => {
+                debug!(?err, "OpenInputDesktop deferred (secure desktop / mode transition)");
+            }
+        }
+    }
+}
+
+fn create_frame_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    let mut texture: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&desc, None, Some(&mut texture))
+            .context("Failed to create GPU-resident frame texture")?;
+    }
+    texture.context("CreateTexture2D returned null frame texture")
+}
+
+fn is_access_lost_error(code: windows::core::HRESULT) -> bool {
+    code == DXGI_ERROR_ACCESS_LOST
+        || code == DXGI_ERROR_INVALID_CALL
+        || code == E_ACCESSDENIED
+        || code == DXGI_ERROR_UNSUPPORTED
+        || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        || code == DXGI_ERROR_SESSION_DISCONNECTED
+}

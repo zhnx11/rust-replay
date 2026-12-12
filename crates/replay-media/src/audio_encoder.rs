@@ -1,0 +1,331 @@
+use std::mem::ManuallyDrop;
+
+use anyhow::{Context, Result};
+use tracing::{debug, info, warn};
+use windows::Win32::Media::MediaFoundation::{
+    AACMFTEncoder, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_MT_USER_DATA, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Audio, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+
+use replay_core::{
+    AAC_FRAME_DURATION_HNS, AUDIO_BITS_PER_SAMPLE, AUDIO_BYTES_PER_FRAME, AUDIO_CHANNELS,
+    AUDIO_SAMPLE_RATE, DEFAULT_AAC_BITRATE_KBPS, EncodedAudioPacket,
+};
+
+use crate::encoder::SendMediaType;
+
+/// Windows Media Foundation AAC Encoder MFT (`CLSID_AACMFTEncoder`).
+/// Input: 48000 Hz, 2ch stereo, 16-bit signed PCM.
+/// Output: Raw AAC-LC (192 kbps) with AudioSpecificConfig (`MF_MT_USER_DATA`) for MP4 passthrough.
+pub struct AacEncoder {
+    mft: IMFTransform,
+    output_media_type: IMFMediaType,
+    mft_provides_samples: bool,
+    output_buffer_size: u32,
+    drained: bool,
+    packets_produced: u64,
+    label: String,
+}
+
+impl AacEncoder {
+    /// Creates an AAC-LC MFT encoder at `requested_bitrate_kbps` (128/192/256/320).
+    /// If the Windows AAC MFT rejects >192 kbps (e.g. 256/320 kbps), safely falls back to 192 kbps.
+    pub fn new(label: impl Into<String>, requested_bitrate_kbps: u32) -> Result<Self> {
+        let label = label.into();
+
+        let mft: IMFTransform = unsafe {
+            CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)
+                .context("CoCreateInstance(CLSID_AACMFTEncoder) failed")?
+        };
+
+        // Per Microsoft AAC Encoder MFT docs, INPUT media type MUST be set BEFORE OUTPUT type.
+        let input_type = build_pcm_input_type()?;
+        unsafe {
+            mft.SetInputType(0, &input_type, 0)
+                .context("AAC MFT SetInputType(PCM 48kHz stereo 16-bit) failed")?;
+        }
+
+        let mut active_bitrate_kbps = requested_bitrate_kbps;
+        let output_type = build_aac_output_type(active_bitrate_kbps)?;
+        if let Err(err) = unsafe { mft.SetOutputType(0, &output_type, 0) } {
+            if active_bitrate_kbps != DEFAULT_AAC_BITRATE_KBPS {
+                warn!(
+                    track = %label,
+                    requested_kbps = active_bitrate_kbps,
+                    ?err,
+                    "Windows AAC MFT rejected requested bitrate; falling back safely to 192 kbps"
+                );
+                active_bitrate_kbps = DEFAULT_AAC_BITRATE_KBPS;
+                let fallback_type = build_aac_output_type(active_bitrate_kbps)?;
+                unsafe {
+                    mft.SetOutputType(0, &fallback_type, 0)
+                        .context("AAC MFT SetOutputType(fallback 192kbps) failed")?;
+                }
+            } else {
+                return Err(err).context("AAC MFT SetOutputType failed");
+            }
+        }
+
+        // Retrieve the finalized output type populated by the AAC MFT (contains MF_MT_USER_DATA /
+        // HEAACWAVEINFO + AudioSpecificConfig needed by IMFSinkWriter passthrough).
+        let current_out_type = unsafe {
+            mft.GetOutputCurrentType(0)
+                .context("AAC MFT GetOutputCurrentType failed")?
+        };
+        let user_data_len = unsafe {
+            current_out_type
+                .GetBlobSize(&MF_MT_USER_DATA)
+                .unwrap_or(0)
+        };
+
+        let out_info = unsafe {
+            mft.GetOutputStreamInfo(0)
+                .context("AAC MFT GetOutputStreamInfo failed")?
+        };
+        let provides_flags = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+            | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        let mft_provides_samples = (out_info.dwFlags & provides_flags) != 0;
+        let output_buffer_size = out_info.cbSize.max(8192);
+
+        unsafe {
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .context("AAC MFT MFT_MESSAGE_NOTIFY_BEGIN_STREAMING failed")?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .context("AAC MFT MFT_MESSAGE_NOTIFY_START_OF_STREAM failed")?;
+        }
+
+        info!(
+            track = %label,
+            sample_rate = AUDIO_SAMPLE_RATE,
+            channels = AUDIO_CHANNELS,
+            bitrate_kbps = active_bitrate_kbps,
+            user_data_bytes = user_data_len,
+            mft_provides_samples,
+            "Media Foundation AAC Encoder MFT ready"
+        );
+
+        Ok(Self {
+            mft,
+            output_media_type: current_out_type,
+            mft_provides_samples,
+            output_buffer_size,
+            drained: false,
+            packets_produced: 0,
+            label,
+        })
+    }
+
+    /// Returns a cloned, thread-safe snapshot of the AAC output `IMFMediaType` (with `MF_MT_USER_DATA`)
+    /// for passthrough MP4 muxing.
+    pub fn clone_output_media_type(&self) -> Result<SendMediaType> {
+        SendMediaType::from_media_type(&self.output_media_type)
+    }
+
+    /// Feeds interleaved stereo 16-bit PCM samples (`samples.len() == frames * 2`) with the given
+    /// timestamp in 100ns units and collects any AAC packets emitted by the MFT.
+    pub fn encode_pcm(
+        &mut self,
+        pcm_interleaved_i16: &[i16],
+        pts_100ns: i64,
+    ) -> Result<Vec<EncodedAudioPacket>> {
+        if pcm_interleaved_i16.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let frames = pcm_interleaved_i16.len() / AUDIO_CHANNELS as usize;
+        let byte_len = (frames * AUDIO_BYTES_PER_FRAME as usize) as u32;
+        let duration_hns = (frames as i64 * 10_000_000) / AUDIO_SAMPLE_RATE as i64;
+
+        let sample = unsafe {
+            let buffer = MFCreateMemoryBuffer(byte_len).context("MFCreateMemoryBuffer failed")?;
+            let mut dst: *mut u8 = std::ptr::null_mut();
+            buffer
+                .Lock(&mut dst, None, None)
+                .context("IMFMediaBuffer::Lock failed")?;
+            std::ptr::copy_nonoverlapping(
+                pcm_interleaved_i16.as_ptr() as *const u8,
+                dst,
+                byte_len as usize,
+            );
+            buffer
+                .Unlock()
+                .context("IMFMediaBuffer::Unlock failed")?;
+            buffer
+                .SetCurrentLength(byte_len)
+                .context("IMFMediaBuffer::SetCurrentLength failed")?;
+
+            let sample = MFCreateSample().context("MFCreateSample failed")?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(pts_100ns)?;
+            sample.SetSampleDuration(duration_hns)?;
+            sample
+        };
+
+        unsafe {
+            self.mft
+                .ProcessInput(0, &sample, 0)
+                .context("AAC MFT ProcessInput failed")?;
+        }
+
+        let mut packets = Vec::new();
+        self.pull_outputs(&mut packets)?;
+        Ok(packets)
+    }
+
+    /// Drains any remaining AAC packets buffered inside the MFT at stream end.
+    pub fn drain(&mut self) -> Result<Vec<EncodedAudioPacket>> {
+        if self.drained {
+            return Ok(Vec::new());
+        }
+        self.drained = true;
+
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        }
+
+        let mut packets = Vec::new();
+        let _ = self.pull_outputs(&mut packets);
+        debug!(
+            track = %self.label,
+            total_packets = self.packets_produced,
+            drained = packets.len(),
+            "AAC Encoder MFT drained"
+        );
+        Ok(packets)
+    }
+
+    fn pull_outputs(&mut self, packets: &mut Vec<EncodedAudioPacket>) -> Result<()> {
+        loop {
+            let preallocated = if self.mft_provides_samples {
+                None
+            } else {
+                unsafe {
+                    let sample = MFCreateSample().context("MFCreateSample failed")?;
+                    let buffer = MFCreateMemoryBuffer(self.output_buffer_size)
+                        .context("MFCreateMemoryBuffer failed")?;
+                    sample.AddBuffer(&buffer)?;
+                    Some(sample)
+                }
+            };
+
+            let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(preallocated),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            };
+            let mut status: u32 = 0;
+
+            let res = unsafe {
+                self.mft
+                    .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status)
+            };
+
+            let sample_opt = unsafe { ManuallyDrop::take(&mut out_buf.pSample) };
+            let _events_opt = unsafe { ManuallyDrop::take(&mut out_buf.pEvents) };
+
+            match res {
+                Ok(()) => {
+                    if let Some(sample) = sample_opt {
+                        let pkt = extract_audio_packet(&sample)?;
+                        if !pkt.data.is_empty() {
+                            self.packets_produced += 1;
+                            packets.push(pkt);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) => return Err(e).context("AAC MFT ProcessOutput failed"),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AacEncoder {
+    fn drop(&mut self) {
+        if !self.drained {
+            let _ = self.drain();
+        }
+    }
+}
+
+fn build_pcm_input_type() -> Result<IMFMediaType> {
+    let mt = unsafe { MFCreateMediaType().context("MFCreateMediaType failed")? };
+    unsafe {
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE)?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, AUDIO_BYTES_PER_FRAME)?;
+        mt.SetUINT32(
+            &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+            AUDIO_SAMPLE_RATE * AUDIO_BYTES_PER_FRAME,
+        )?;
+    }
+    Ok(mt)
+}
+
+fn build_aac_output_type(bitrate_kbps: u32) -> Result<IMFMediaType> {
+    let avg_bytes_per_sec = (bitrate_kbps.saturating_mul(1000)) / 8;
+    let mt = unsafe { MFCreateMediaType().context("MFCreateMediaType failed")? };
+    unsafe {
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE)?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)?;
+        mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bytes_per_sec)?;
+        // Payload type 0 = raw AAC frames (required for MP4 muxing via IMFSinkWriter).
+        mt.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+        mt.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+    }
+    Ok(mt)
+}
+
+fn extract_audio_packet(sample: &IMFSample) -> Result<EncodedAudioPacket> {
+    let pts_100ns = unsafe { sample.GetSampleTime().unwrap_or(0) };
+    let duration_100ns = unsafe { sample.GetSampleDuration().unwrap_or(AAC_FRAME_DURATION_HNS) };
+
+    let buffer = unsafe {
+        sample
+            .ConvertToContiguousBuffer()
+            .context("Audio IMFSample::ConvertToContiguousBuffer failed")?
+    };
+
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut current_len: u32 = 0;
+    unsafe {
+        buffer
+            .Lock(&mut ptr, None, Some(&mut current_len))
+            .context("Audio IMFMediaBuffer::Lock failed")?;
+    }
+
+    let data = if !ptr.is_null() && current_len > 0 {
+        unsafe { std::slice::from_raw_parts(ptr, current_len as usize).to_vec() }
+    } else {
+        Vec::new()
+    };
+
+    unsafe {
+        let _ = buffer.Unlock();
+    }
+
+    Ok(EncodedAudioPacket {
+        data,
+        pts_100ns,
+        duration_100ns,
+    })
+}
