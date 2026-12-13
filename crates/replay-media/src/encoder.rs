@@ -335,11 +335,20 @@ impl HardwareEncoder {
             sample
         };
 
-        // 3. Feed input sample to the hardware MFT.
+        // 3. Feed input sample to the hardware MFT (logging explicit HRESULT on any failure).
         let mft = self.mft.as_ref().context("MFT already shut down")?;
-        unsafe {
-            mft.ProcessInput(self.input_stream_id, &sample, 0)
-                .context("IMFTransform::ProcessInput failed")?;
+        if let Err(err) = unsafe { mft.ProcessInput(self.input_stream_id, &sample, 0) } {
+            let hr = err.code().0 as u32;
+            return Err(err).with_context(|| {
+                format!(
+                    "IMFTransform::ProcessInput failed (codec={}, mft={}, {}x{}@{}fps, HRESULT=0x{hr:08x})",
+                    self.codec.name(),
+                    self.mft_name,
+                    self.config.width,
+                    self.config.height,
+                    self.config.fps,
+                )
+            });
         }
         self.frames_submitted += 1;
         if self.is_async {
@@ -698,7 +707,19 @@ impl HardwareEncoder {
                 self.refresh_output_media_type()?;
                 Ok(false)
             }
-            Err(e) => Err(e).context("IMFTransform::ProcessOutput failed"),
+            Err(e) => {
+                let hr = e.code().0 as u32;
+                Err(e).with_context(|| {
+                    format!(
+                        "IMFTransform::ProcessOutput failed (codec={}, mft={}, {}x{}@{}fps, HRESULT=0x{hr:08x})",
+                        self.codec.name(),
+                        self.mft_name,
+                        self.config.width,
+                        self.config.height,
+                        self.config.fps,
+                    )
+                })
+            }
         }
     }
 

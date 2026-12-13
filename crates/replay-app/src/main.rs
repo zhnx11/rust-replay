@@ -29,7 +29,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::{BOOL, HSTRING};
 
-use replay_core::{AppConfig, AudioModeConfig};
+use replay_core::{AppConfig, AudioModeConfig, CaptureSource};
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
 use crate::platform::apply_autostart;
@@ -49,8 +49,10 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 struct CliArgs {
     test_save_after: Option<Duration>,
     buffer_secs_override: Option<u32>,
+    capture_window_override: Option<String>,
     audio_mode_override: Option<AudioModeConfig>,
     audio_pid_override: Option<u32>,
+    audio_bitrate_override: Option<u32>,
     mic_override: Option<bool>,
     mic_separate_override: Option<bool>,
 }
@@ -60,8 +62,10 @@ impl CliArgs {
         let mut args = std::env::args().skip(1);
         let mut test_save_after: Option<Duration> = None;
         let mut buffer_secs_override: Option<u32> = None;
+        let mut capture_window_override: Option<String> = None;
         let mut audio_mode_override: Option<AudioModeConfig> = None;
         let mut audio_pid_override: Option<u32> = None;
+        let mut audio_bitrate_override: Option<u32> = None;
         let mut mic_override: Option<bool> = None;
         let mut mic_separate_override: Option<bool> = None;
 
@@ -91,6 +95,12 @@ impl CliArgs {
                     }
                     buffer_secs_override = Some(secs);
                 }
+                "--capture-window" => {
+                    let query = args
+                        .next()
+                        .context("--capture-window requires a window title or exe query")?;
+                    capture_window_override = Some(query);
+                }
                 "--audio-mode" => {
                     let mode = args
                         .next()
@@ -116,6 +126,15 @@ impl CliArgs {
                         bail!("--audio-pid must be > 0");
                     }
                     audio_pid_override = Some(pid);
+                }
+                "--audio-bitrate" => {
+                    let val = args
+                        .next()
+                        .context("--audio-bitrate requires kbps (128, 192, 256, or 320)")?;
+                    let kbps: u32 = val
+                        .parse()
+                        .with_context(|| format!("Invalid kbps for --audio-bitrate: {val}"))?;
+                    audio_bitrate_override = Some(kbps);
                 }
                 "--mic" => mic_override = Some(true),
                 "--no-mic" => mic_override = Some(false),
@@ -148,8 +167,10 @@ impl CliArgs {
         Ok(Self {
             test_save_after,
             buffer_secs_override,
+            capture_window_override,
             audio_mode_override,
             audio_pid_override,
+            audio_bitrate_override,
             mic_override,
             mic_separate_override,
         })
@@ -318,6 +339,11 @@ fn main() -> Result<()> {
     if let Some(secs) = cli.buffer_secs_override {
         config.buffer_secs = secs;
     }
+    if let Some(query) = cli.capture_window_override {
+        config.capture_source = CaptureSource::Window {
+            title_or_exe: query,
+        };
+    }
     if let Some(mode) = cli.audio_mode_override {
         config.audio_mode = mode;
     }
@@ -326,6 +352,9 @@ fn main() -> Result<()> {
     }
     if let Some(sep) = cli.mic_separate_override {
         config.mic_separate_track = sep;
+    }
+    if let Some(kbps) = cli.audio_bitrate_override {
+        config.audio_bitrate_kbps = kbps;
     }
     config.sanitize();
 
@@ -343,6 +372,7 @@ fn main() -> Result<()> {
         config.mic_noise_suppression_strength,
         config.system_volume,
         config.audio_offset_ms,
+        config.extra_audio_apps.clone(),
         SaveSoundSettings::from_config(&config),
     ));
 
@@ -383,6 +413,7 @@ fn run_headless_regression_test(
 
     let saved_path = engine.save_replay_blocking()?;
     let st = engine.status();
+    let sys_peak_max = engine.system_audio_session_max_peak();
     let mic_peak_max = engine.mic_session_max_peak();
     info!(
         path = %saved_path.display(),
@@ -391,6 +422,8 @@ fn run_headless_regression_test(
         fps = st.fps,
         buffer_ram_mb = format_args!("{:.2}", st.buffer_ram_mb),
         buffered_secs = format_args!("{:.2}", st.buffered_secs),
+        system_audio_peak_max = format_args!("{:.4}", sys_peak_max),
+        system_audio_signal_detected = sys_peak_max > 0.0005,
         mic_active = st.mic_active,
         mic_mixed_into_track1 = st.mic_mixed_into_track1,
         mic_peak_max = format_args!("{:.4}", mic_peak_max),

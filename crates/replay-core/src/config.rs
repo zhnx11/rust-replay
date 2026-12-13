@@ -190,6 +190,10 @@ pub struct AppConfig {
     /// Audio timestamp synchronization offset in milliseconds (`-200..=200`, default `0`).
     pub audio_offset_ms: i32,
     pub audio_bitrate_kbps: u32,
+    /// Additional applications (by `.exe` filename, e.g. `"Discord.exe"`, `"Spotify.exe"`) whose
+    /// audio is captured via WASAPI Process Loopback and mixed into the game track in
+    /// `ProcessLoopback` mode. Persisted across restarts.
+    pub extra_audio_apps: Vec<String>,
     pub mic_enabled: bool,
     pub mic_device_id: Option<String>,
     /// Linear microphone gain multiplier (`0.5..=2.0`, default `1.0`).
@@ -241,7 +245,8 @@ impl Default for AppConfig {
             output_device_id: None,
             system_volume: 1.0,
             audio_offset_ms: 0,
-            audio_bitrate_kbps: 192,
+            audio_bitrate_kbps: 256,
+            extra_audio_apps: Vec::new(),
             mic_enabled: true,
             mic_device_id: None,
             mic_gain: 1.0,
@@ -353,8 +358,20 @@ impl AppConfig {
             self.gop_secs = 1;
         }
         if !matches!(self.audio_bitrate_kbps, 128 | 192 | 256 | 320) {
-            self.audio_bitrate_kbps = 192;
+            self.audio_bitrate_kbps = 256;
         }
+        // Normalize extra_audio_apps: trim, drop empty, deduplicate case-insensitively.
+        let mut deduped: Vec<String> = Vec::with_capacity(self.extra_audio_apps.len());
+        for exe in &self.extra_audio_apps {
+            let trimmed = exe.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !deduped.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        self.extra_audio_apps = deduped;
         if !self.system_volume.is_finite() {
             self.system_volume = 1.0;
         }

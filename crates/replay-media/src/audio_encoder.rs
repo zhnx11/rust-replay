@@ -38,7 +38,8 @@ pub struct AacEncoder {
 
 impl AacEncoder {
     /// Creates an AAC-LC MFT encoder at `requested_bitrate_kbps` (128/192/256/320).
-    /// If the Windows AAC MFT rejects >192 kbps (e.g. 256/320 kbps), safely falls back to 192 kbps.
+    /// Tries requested bitrate -> 256 kbps -> 192 kbps cleanly so older Windows AAC MFT builds
+    /// never fail initialization.
     pub fn new(label: impl Into<String>, requested_bitrate_kbps: u32) -> Result<Self> {
         let label = label.into();
 
@@ -54,25 +55,41 @@ impl AacEncoder {
                 .context("AAC MFT SetInputType(PCM 48kHz stereo 16-bit) failed")?;
         }
 
-        let mut active_bitrate_kbps = requested_bitrate_kbps;
-        let output_type = build_aac_output_type(active_bitrate_kbps)?;
-        if let Err(err) = unsafe { mft.SetOutputType(0, &output_type, 0) } {
-            if active_bitrate_kbps != DEFAULT_AAC_BITRATE_KBPS {
-                warn!(
-                    track = %label,
-                    requested_kbps = active_bitrate_kbps,
-                    ?err,
-                    "Windows AAC MFT rejected requested bitrate; falling back safely to 192 kbps"
-                );
-                active_bitrate_kbps = DEFAULT_AAC_BITRATE_KBPS;
-                let fallback_type = build_aac_output_type(active_bitrate_kbps)?;
-                unsafe {
-                    mft.SetOutputType(0, &fallback_type, 0)
-                        .context("AAC MFT SetOutputType(fallback 192kbps) failed")?;
-                }
-            } else {
-                return Err(err).context("AAC MFT SetOutputType failed");
+        let mut candidates = vec![requested_bitrate_kbps];
+        for fallback in [DEFAULT_AAC_BITRATE_KBPS, 192] {
+            if !candidates.contains(&fallback) {
+                candidates.push(fallback);
             }
+        }
+
+        let mut active_bitrate_kbps = requested_bitrate_kbps;
+        let mut last_err: Option<windows::core::Error> = None;
+        let mut set_ok = false;
+
+        for &kbps in &candidates {
+            let output_type = build_aac_output_type(kbps)?;
+            match unsafe { mft.SetOutputType(0, &output_type, 0) } {
+                Ok(()) => {
+                    if kbps != requested_bitrate_kbps {
+                        warn!(
+                            track = %label,
+                            requested_kbps = requested_bitrate_kbps,
+                            active_kbps = kbps,
+                            "Windows AAC MFT rejected requested bitrate; falling back safely"
+                        );
+                    }
+                    active_bitrate_kbps = kbps;
+                    set_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if !set_ok {
+            return Err(last_err.unwrap()).context("AAC MFT SetOutputType failed for all bitrates");
         }
 
         // Retrieve the finalized output type populated by the AAC MFT (contains MF_MT_USER_DATA /

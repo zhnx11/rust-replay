@@ -29,7 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use replay_capture::{
-    AudioDeviceInfo, WindowInfo, enumerate_microphones, enumerate_output_devices, enumerate_windows,
+    AudioDeviceInfo, AudioSessionAppInfo, WindowInfo, default_device_is_hands_free,
+    enumerate_audio_session_apps, enumerate_microphones, enumerate_output_devices,
+    enumerate_windows,
 };
 use replay_core::{
     AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
@@ -329,6 +331,9 @@ struct ReplayApp {
     binding_hotkey: Option<BindingTarget>,
     microphones: Vec<AudioDeviceInfo>,
     output_devices: Vec<AudioDeviceInfo>,
+    audio_session_apps: Vec<AudioSessionAppInfo>,
+    default_output_hands_free: bool,
+    default_mic_hands_free: bool,
     available_windows: Vec<WindowInfo>,
     recent_replays: Vec<RecentReplay>,
     cmd_tx: mpsc::Sender<UiCommand>,
@@ -360,6 +365,9 @@ impl ReplayApp {
         let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
         let microphones = enumerate_microphones();
         let output_devices = enumerate_output_devices();
+        let audio_session_apps = enumerate_audio_session_apps();
+        let default_output_hands_free = default_device_is_hands_free(false);
+        let default_mic_hands_free = default_device_is_hands_free(true);
         let available_windows = enumerate_windows();
         let recent_replays = scan_recent_replays(&config.resolved_output_dir(), 5);
 
@@ -448,6 +456,9 @@ impl ReplayApp {
             binding_hotkey: None,
             microphones,
             output_devices,
+            audio_session_apps,
+            default_output_hands_free,
+            default_mic_hands_free,
             available_windows,
             recent_replays,
             cmd_tx,
@@ -532,6 +543,9 @@ impl ReplayApp {
                 UiCommand::ShowWindow => {
                     self.microphones = enumerate_microphones();
                     self.output_devices = enumerate_output_devices();
+                    self.audio_session_apps = enumerate_audio_session_apps();
+                    self.default_output_hands_free = default_device_is_hands_free(false);
+                    self.default_mic_hands_free = default_device_is_hands_free(true);
                     self.available_windows = enumerate_windows();
                     self.recent_replays =
                         scan_recent_replays(&self.active_config.resolved_output_dir(), 5);
@@ -844,6 +858,8 @@ impl ReplayApp {
             .set_mic_noise_suppression_strength(new_cfg.mic_noise_suppression_strength);
         self.engine.set_system_volume(new_cfg.system_volume);
         self.engine.set_audio_offset_ms(new_cfg.audio_offset_ms);
+        self.engine
+            .set_extra_audio_apps(new_cfg.extra_audio_apps.clone());
         self.engine
             .set_save_sound(SaveSoundSettings::from_config(&new_cfg));
         self.active_config = new_cfg.clone();
@@ -1333,6 +1349,25 @@ impl ReplayApp {
                     open_folder_in_explorer(&self.active_config.resolved_output_dir());
                 }
             });
+
+            if let Some(ref warn_msg) = status.capture_warning {
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 95),
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(warn_msg)
+                                .size(12.0)
+                                .color(Color32::from_rgb(252, 211, 77)),
+                        );
+                    });
+            }
 
             if let Some(ref err) = status.last_error {
                 ui.add_space(8.0);
@@ -1915,6 +1950,47 @@ impl ReplayApp {
     fn render_audio_tab(&mut self, ui: &mut egui::Ui, status: &replay_core::EngineStatus) {
         page_header(ui, "Аудио", "Звук игры, микрофон, Noise Gate и схема дорожек");
 
+        let output_hands_free = self.draft.audio_mode == AudioModeConfig::SystemLoopback
+            && match &self.draft.output_device_id {
+                None => self.default_output_hands_free,
+                Some(id) => self
+                    .output_devices
+                    .iter()
+                    .find(|d| &d.id == id)
+                    .is_some_and(|d| d.is_hands_free_low_quality()),
+            };
+        let mic_hands_free = self.draft.mic_enabled
+            && match &self.draft.mic_device_id {
+                None => self.default_mic_hands_free,
+                Some(id) => self
+                    .microphones
+                    .iter()
+                    .find(|d| &d.id == id)
+                    .is_some_and(|d| d.is_hands_free_low_quality()),
+            };
+
+        if output_hands_free || mic_hands_free {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 95),
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(
+                            "Внимание: выбран профиль гарнитуры Hands-Free (низкое качество звука). Выберите профиль Stereo или отдельный микрофон",
+                        )
+                        .size(12.0)
+                        .color(Color32::from_rgb(252, 211, 77)),
+                    );
+                });
+            ui.add_space(10.0);
+        }
+
         card(ui, |ui| {
             ui.label(
                 RichText::new("Источник звука игры")
@@ -1986,6 +2062,128 @@ impl ReplayApp {
                             .size(11.0)
                             .color(hint_color),
                         );
+
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(BG_BASE)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Дополнительные приложения (Discord, музыка и др.)",
+                                        )
+                                        .size(12.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Обновить").clicked() {
+                                            self.audio_session_apps =
+                                                enumerate_audio_session_apps();
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+
+                                // Merge live audio sessions with saved exe names so offline persisted apps can be unchecked too.
+                                let mut entries: Vec<(String, String, bool, bool)> = Vec::new();
+                                for app in &self.audio_session_apps {
+                                    let is_captured = status
+                                        .active_extra_audio_apps
+                                        .iter()
+                                        .any(|a| a.eq_ignore_ascii_case(&app.exe_name));
+                                    let label = if app
+                                        .display_name
+                                        .eq_ignore_ascii_case(&app.exe_name)
+                                        || app.display_name.is_empty()
+                                    {
+                                        app.exe_name.clone()
+                                    } else {
+                                        format!("{} ({})", app.display_name, app.exe_name)
+                                    };
+                                    entries.push((app.exe_name.clone(), label, true, is_captured));
+                                }
+                                for saved in &self.draft.extra_audio_apps {
+                                    if !entries
+                                        .iter()
+                                        .any(|(exe, _, _, _)| exe.eq_ignore_ascii_case(saved))
+                                    {
+                                        entries.push((
+                                            saved.clone(),
+                                            format!("{saved} (не запущено)"),
+                                            false,
+                                            false,
+                                        ));
+                                    }
+                                }
+
+                                if entries.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "Нет активных аудиосессий. Запустите Discord, браузер или музыку и нажмите «Обновить».",
+                                        )
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                } else {
+                                    let mut changed_extra = false;
+                                    for (exe, label, is_running, is_captured) in entries {
+                                        let mut checked = self
+                                            .draft
+                                            .extra_audio_apps
+                                            .iter()
+                                            .any(|e| e.eq_ignore_ascii_case(&exe));
+                                        ui.horizontal(|ui| {
+                                            let text_col = if is_running {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            if ui
+                                                .checkbox(
+                                                    &mut checked,
+                                                    RichText::new(label)
+                                                        .size(12.0)
+                                                        .color(text_col),
+                                                )
+                                                .changed()
+                                            {
+                                                if checked {
+                                                    if !self
+                                                        .draft
+                                                        .extra_audio_apps
+                                                        .iter()
+                                                        .any(|e| e.eq_ignore_ascii_case(&exe))
+                                                    {
+                                                        self.draft.extra_audio_apps.push(exe);
+                                                    }
+                                                } else {
+                                                    self.draft
+                                                        .extra_audio_apps
+                                                        .retain(|e| !e.eq_ignore_ascii_case(&exe));
+                                                }
+                                                changed_extra = true;
+                                            }
+                                            if is_captured {
+                                                ui.label(
+                                                    RichText::new("• микшируется")
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(74, 222, 128)),
+                                                );
+                                            }
+                                        });
+                                    }
+                                    if changed_extra {
+                                        self.engine.set_extra_audio_apps(
+                                            self.draft.extra_audio_apps.clone(),
+                                        );
+                                    }
+                                }
+                            });
                     });
                 });
             }
@@ -2039,6 +2237,8 @@ impl ReplayApp {
                                     });
                                 if ui.button("Обновить").clicked() {
                                     self.output_devices = enumerate_output_devices();
+                                    self.default_output_hands_free =
+                                        default_device_is_hands_free(false);
                                 }
                             });
                             ui.end_row();
@@ -2114,6 +2314,7 @@ impl ReplayApp {
                                 });
                             if ui.button("Обновить").clicked() {
                                 self.microphones = enumerate_microphones();
+                                self.default_mic_hands_free = default_device_is_hands_free(true);
                             }
                         });
                         ui.end_row();

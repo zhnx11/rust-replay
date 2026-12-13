@@ -95,10 +95,10 @@ impl WindowInfo {
         if q.is_empty() {
             return None;
         }
-        let q_lower = q.to_ascii_lowercase();
-        let label_lower = self.display_label().to_ascii_lowercase();
-        let exe_lower = self.exe_name.to_ascii_lowercase();
-        let title_lower = self.title.to_ascii_lowercase();
+        let q_lower = q.to_lowercase();
+        let label_lower = self.display_label().to_lowercase();
+        let exe_lower = self.exe_name.to_lowercase();
+        let title_lower = self.title.to_lowercase();
 
         if label_lower == q_lower {
             return Some(4);
@@ -146,6 +146,46 @@ pub fn enumerate_windows() -> Vec<WindowInfo> {
             .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
     });
     windows_list
+}
+
+/// Extracts the executable filename (e.g. `"cs2.exe"`) from a saved Window Capture query
+/// such as `"cs2.exe — Counter-Strike 2"` or `"cs2.exe"`.
+pub fn extract_exe_from_window_query(query: &str) -> Option<&str> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some((left, _)) = q.split_once(" — ") {
+        let left = left.trim();
+        if left.to_ascii_lowercase().ends_with(".exe") {
+            return Some(left);
+        }
+    }
+    if q.to_ascii_lowercase().ends_with(".exe") {
+        return Some(q);
+    }
+    None
+}
+
+/// Resolves the live `(pid, exe_name)` directly from a `CaptureSource::Window` query via
+/// `find_matching_window` + `GetWindowThreadProcessId(hwnd)`, without waiting for any video frame.
+pub fn resolve_window_target_pid(query: &str) -> Option<(u32, String)> {
+    let win = find_matching_window(query)?;
+    let hwnd = HWND(win.hwnd as *mut _);
+    let mut live_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut live_pid));
+    }
+    let pid = if live_pid != 0 { live_pid } else { win.pid };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let exe_name = if !win.exe_name.is_empty() {
+        win.exe_name
+    } else {
+        query_process_exe_name(pid).unwrap_or_default()
+    };
+    Some((pid, exe_name))
 }
 
 /// Finds the best-matching currently open window for `query` (e.g. `"cs2.exe — Counter-Strike 2"`
@@ -345,21 +385,50 @@ impl DesktopCapturer {
         }
 
         match preferred {
-            CaptureBackendChoice::Dxgi => match DxgiCapturer::new(device.clone(), context.clone()) {
-                Ok(dxgi) => Ok(Self {
-                    backend: CaptureBackend::Dxgi(dxgi),
-                }),
-                Err(err) => {
+            CaptureBackendChoice::Dxgi => {
+                // Retry briefly on startup (e.g. Windows logon autostart while DWM/desktop is
+                // still initializing) so transient E_ACCESSDENIED never silently traps the user
+                // on WGC (which cannot capture exclusive Fullscreen CS2 4:3).
+                let mut last_err: Option<anyhow::Error> = None;
+                for attempt in 0..3u32 {
+                    match DxgiCapturer::new(device.clone(), context.clone()) {
+                        Ok(dxgi) => {
+                            return Ok(Self {
+                                backend: CaptureBackend::Dxgi(dxgi),
+                            });
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt < 2 {
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                        }
+                    }
+                }
+                let err = last_err.unwrap();
+                if err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<windows::core::Error>())
+                    .is_some_and(|we| is_access_lost_error(we.code()))
+                {
                     warn!(
                         error = %err,
-                        "DXGI Desktop Duplication unavailable; falling back to Windows.Graphics.Capture"
+                        "DXGI Desktop Duplication temporarily blocked (Windows logon / UAC / Lock screen); keeping DXGI active in deferred auto-reinit mode"
                     );
-                    let wgc = WgcCapturer::new(device, context)?;
-                    Ok(Self {
-                        backend: CaptureBackend::Wgc(wgc),
-                    })
+                    let dxgi = DxgiCapturer::new_deferred(device, context)?;
+                    return Ok(Self {
+                        backend: CaptureBackend::Dxgi(dxgi),
+                    });
                 }
-            },
+                warn!(
+                    error = %err,
+                    "DXGI Desktop Duplication unsupported on this adapter; falling back to Windows.Graphics.Capture"
+                );
+                let wgc = WgcCapturer::new(device, context)?;
+                Ok(Self {
+                    backend: CaptureBackend::Wgc(wgc),
+                })
+            }
             CaptureBackendChoice::Wgc => match WgcCapturer::new(device.clone(), context.clone()) {
                 Ok(wgc) => Ok(Self {
                     backend: CaptureBackend::Wgc(wgc),
@@ -427,6 +496,14 @@ impl DesktopCapturer {
         }
     }
 
+    /// Returns the executable filename (e.g. `"cs2.exe"`) of the target window if in Window mode.
+    pub fn target_window_exe_name(&self) -> Option<String> {
+        match &self.backend {
+            CaptureBackend::WgcWindow(w) => w.target_exe_name(),
+            _ => None,
+        }
+    }
+
     /// Returns `true` in Window Capture mode when the selected application window is closed or
     /// minimized and the capturer is quietly waiting for it to reopen.
     pub fn is_window_waiting(&self) -> bool {
@@ -474,6 +551,7 @@ impl DesktopCapturer {
 struct ActiveWindowCapture {
     hwnd: HWND,
     pid: u32,
+    exe_name: String,
     exe_stem: String,
     label: String,
     item: GraphicsCaptureItem,
@@ -502,9 +580,9 @@ struct WgcWindowCapturer {
     winrt_device: IDirect3DDevice,
     target_query: String,
     active: Option<ActiveWindowCapture>,
-    /// Preserves `(hwnd, pid, exe_stem)` while minimized so Process Loopback audio stays attached
-    /// to the game across Alt-Tab until the window is actually closed.
-    last_known_window: Option<(HWND, u32, String)>,
+    /// Preserves `(hwnd, pid, exe_name, exe_stem)` while minimized so Process Loopback audio stays
+    /// attached to the game across Alt-Tab until the window is actually closed.
+    last_known_window: Option<(HWND, u32, String, String)>,
     frame_texture: ID3D11Texture2D,
     has_frame: bool,
     width: u32,
@@ -541,13 +619,13 @@ impl WgcWindowCapturer {
         let format = DXGI_FORMAT_B8G8R8A8_UNORM;
 
         let mut active: Option<ActiveWindowCapture> = None;
-        let mut last_known_window: Option<(HWND, u32, String)> = None;
+        let mut last_known_window: Option<(HWND, u32, String, String)> = None;
         let mut width = mon_w;
         let mut height = mon_h;
 
         if let Some(win) = find_matching_window(&target_query) {
             let hwnd = HWND(win.hwnd as *mut _);
-            last_known_window = Some((hwnd, win.pid, win.exe_stem()));
+            last_known_window = Some((hwnd, win.pid, win.exe_name.clone(), win.exe_stem()));
             if !unsafe { IsIconic(hwnd) }.as_bool() {
                 match Self::attach_to_window(&winrt_device, &win) {
                     Ok(attached) => {
@@ -588,6 +666,8 @@ impl WgcWindowCapturer {
         let frame_texture = create_frame_texture(&device, width, height, format)?;
         clear_texture_black(&device, &context, &frame_texture);
 
+        let last_reconnect_attempt = active.as_ref().map(|_| Instant::now());
+
         Ok(Self {
             device,
             context,
@@ -600,7 +680,7 @@ impl WgcWindowCapturer {
             width,
             height,
             format,
-            last_reconnect_attempt: Some(Instant::now()),
+            last_reconnect_attempt,
             waiting_logged: false,
         })
     }
@@ -657,6 +737,7 @@ impl WgcWindowCapturer {
         Ok(ActiveWindowCapture {
             hwnd,
             pid: win.pid,
+            exe_name: win.exe_name.clone(),
             exe_stem: win.exe_stem(),
             label: win.display_label(),
             item,
@@ -673,14 +754,37 @@ impl WgcWindowCapturer {
     fn target_pid(&mut self) -> Option<u32> {
         if let Some(ref act) = self.active {
             if unsafe { IsWindow(Some(act.hwnd)) }.as_bool() {
-                return Some(act.pid);
+                let mut live_pid: u32 = 0;
+                unsafe {
+                    GetWindowThreadProcessId(act.hwnd, Some(&mut live_pid));
+                }
+                return Some(if live_pid != 0 { live_pid } else { act.pid });
             }
         }
-        if let Some((hwnd, pid, _)) = self.last_known_window {
+        if let Some((hwnd, pid, _, _)) = self.last_known_window {
             if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-                return Some(pid);
+                let mut live_pid: u32 = 0;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut live_pid));
+                }
+                return Some(if live_pid != 0 { live_pid } else { pid });
             }
             self.last_known_window = None;
+        }
+        // Window wasn't attached yet (or was recreated after close/reopen) — resolve live HWND/PID
+        // immediately from the configured query without waiting for the next video frame!
+        if let Some(win) = find_matching_window(&self.target_query) {
+            let hwnd = HWND(win.hwnd as *mut _);
+            let mut live_pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut live_pid));
+            }
+            let pid = if live_pid != 0 { live_pid } else { win.pid };
+            if pid != 0 && pid != std::process::id() {
+                let exe_stem = win.exe_stem();
+                self.last_known_window = Some((hwnd, pid, win.exe_name, exe_stem));
+                return Some(pid);
+            }
         }
         None
     }
@@ -689,7 +793,23 @@ impl WgcWindowCapturer {
         if let Some(ref act) = self.active {
             return Some(act.exe_stem.clone());
         }
-        self.last_known_window.as_ref().map(|(_, _, s)| s.clone())
+        self.last_known_window
+            .as_ref()
+            .map(|(_, _, _, stem)| stem.clone())
+    }
+
+    fn target_exe_name(&self) -> Option<String> {
+        if let Some(ref act) = self.active {
+            if !act.exe_name.is_empty() {
+                return Some(act.exe_name.clone());
+            }
+        }
+        if let Some((_, _, ref exe, _)) = self.last_known_window {
+            if !exe.is_empty() {
+                return Some(exe.clone());
+            }
+        }
+        extract_exe_from_window_query(&self.target_query).map(|s| s.to_string())
     }
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
@@ -728,7 +848,8 @@ impl WgcWindowCapturer {
                 self.last_reconnect_attempt = Some(Instant::now());
                 if let Some(win) = find_matching_window(&self.target_query) {
                     let hwnd = HWND(win.hwnd as *mut _);
-                    self.last_known_window = Some((hwnd, win.pid, win.exe_stem()));
+                    self.last_known_window =
+                        Some((hwnd, win.pid, win.exe_name.clone(), win.exe_stem()));
                     if !unsafe { IsIconic(hwnd) }.as_bool()
                         && unsafe { IsWindowVisible(hwnd) }.as_bool()
                     {
@@ -1442,6 +1563,31 @@ impl DxgiCapturer {
             reinit_attempts: 0,
             access_lost_events: 0,
             awaiting_first_frame_after_reinit: false,
+        })
+    }
+
+    fn new_deferred(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+        let (width, height) = primary_monitor_dimensions();
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let frame_texture = create_frame_texture(&device, width, height, format)?;
+        Ok(Self {
+            device,
+            context,
+            duplication: None,
+            frame_texture,
+            has_frame: false,
+            width,
+            height,
+            format,
+            last_reinit_attempt: None,
+            last_access_lost: None,
+            recent_access_lost: VecDeque::with_capacity(8),
+            in_access_lost_storm: false,
+            storm_suppressed_events: 0,
+            storm_backoff: Duration::from_millis(250),
+            reinit_attempts: 0,
+            access_lost_events: 0,
+            awaiting_first_frame_after_reinit: true,
         })
     }
 

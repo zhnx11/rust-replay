@@ -2,7 +2,7 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_BITS_PER_SAMPLE: u32 = 16;
 pub const AUDIO_BYTES_PER_FRAME: u32 = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8); // 4 bytes
-pub const DEFAULT_AAC_BITRATE_KBPS: u32 = 192;
+pub const DEFAULT_AAC_BITRATE_KBPS: u32 = 256;
 /// One AAC-LC frame represents 1024 PCM stereo frames (~21.333 ms at 48 kHz).
 pub const AAC_FRAME_SAMPLES: usize = 1024;
 pub const AAC_FRAME_DURATION_HNS: i64 =

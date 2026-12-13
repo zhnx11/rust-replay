@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossbeam_channel::{TrySendError, bounded};
 use replay_capture::{
-    AudioCaptureWorker, AudioMode, CaptureOutcome, DesktopCapturer, GpuConverter, GraphicsContext,
-    MicMixerWorker, MicRuntimeControls, RuntimeGuard, SendDxgiManager, SendTexture2D, SharedMicPcm,
-    SystemAudioRuntimeControls, current_foreground_game_process, current_foreground_pid,
-    is_process_alive, process_exe_name_for_pid, spawn_game_audio_worker, spawn_mic_mixer_worker,
-    spawn_mic_separate_worker, spawn_process_loopback_worker,
+    AudioCaptureWorker, AudioMode, CaptureOutcome, DesktopCapturer, ExtraAppLoopbackWorker,
+    ExtraAppsMixer, GpuConverter, GraphicsContext, MicMixerWorker, MicRuntimeControls,
+    RuntimeGuard, SendDxgiManager, SendTexture2D, SharedMicPcm, SystemAudioRuntimeControls,
+    current_foreground_game_process, current_foreground_pid, extract_exe_from_window_query,
+    find_audio_session_pid_for_exe, is_process_alive, process_exe_name_for_pid,
+    resolve_best_audio_pid_for_window, resolve_window_target_pid, spawn_extra_app_loopback_worker,
+    spawn_game_audio_worker, spawn_mic_mixer_worker, spawn_mic_separate_worker,
+    spawn_process_loopback_idle_worker, spawn_process_loopback_worker,
 };
 use replay_core::{
     AppConfig, AudioModeConfig, AudioTrack, CaptureSource, EngineStatus, RingBuffer,
@@ -140,12 +143,14 @@ pub struct ReplayEngine {
     status: Arc<Mutex<EngineStatus>>,
     mic_controls: Arc<MicRuntimeControls>,
     system_audio_controls: Arc<SystemAudioRuntimeControls>,
+    extra_audio_apps: Arc<Mutex<Vec<String>>>,
     save_sound: Arc<Mutex<SaveSoundSettings>>,
     on_saved: Arc<Mutex<Option<SavedCallback>>>,
     pinned_audio_pid: Option<u32>,
 }
 
 impl ReplayEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         pinned_audio_pid: Option<u32>,
         initial_mic_gain: f32,
@@ -154,6 +159,7 @@ impl ReplayEngine {
         initial_noise_suppression_strength: f32,
         initial_system_volume: f32,
         initial_audio_offset_ms: i32,
+        initial_extra_audio_apps: Vec<String>,
         initial_save_sound: SaveSoundSettings,
     ) -> Self {
         Self {
@@ -169,14 +175,23 @@ impl ReplayEngine {
                 initial_system_volume,
                 initial_audio_offset_ms,
             )),
+            extra_audio_apps: Arc::new(Mutex::new(initial_extra_audio_apps)),
             save_sound: Arc::new(Mutex::new(initial_save_sound)),
             on_saved: Arc::new(Mutex::new(None)),
             pinned_audio_pid,
         }
     }
 
+    pub fn set_extra_audio_apps(&self, apps: Vec<String>) {
+        *self.extra_audio_apps.lock().unwrap() = apps;
+    }
+
     pub fn system_audio_peak(&self) -> f32 {
         self.system_audio_controls.peak()
+    }
+
+    pub fn system_audio_session_max_peak(&self) -> f32 {
+        self.system_audio_controls.session_max_peak()
     }
 
     pub fn set_system_volume(&self, volume: f32) {
@@ -246,7 +261,8 @@ impl ReplayEngine {
         self.system_audio_controls.set_volume(config.system_volume);
         self.system_audio_controls
             .set_offset_ms(config.audio_offset_ms);
-        self.system_audio_controls.reset_peak();
+        self.system_audio_controls.reset_session_peaks();
+        self.set_extra_audio_apps(config.extra_audio_apps.clone());
         self.set_save_sound(SaveSoundSettings::from_config(&config));
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
@@ -256,6 +272,7 @@ impl ReplayEngine {
         let status_shared = Arc::clone(&self.status);
         let mic_controls = Arc::clone(&self.mic_controls);
         let system_audio_controls = Arc::clone(&self.system_audio_controls);
+        let extra_audio_apps = Arc::clone(&self.extra_audio_apps);
         let save_sound = Arc::clone(&self.save_sound);
         let on_saved = Arc::clone(&self.on_saved);
         let stop_for_thread = Arc::clone(&stop_flag);
@@ -272,6 +289,7 @@ impl ReplayEngine {
                     status_shared,
                     mic_controls,
                     system_audio_controls,
+                    extra_audio_apps,
                     save_sound,
                     on_saved,
                     init_tx,
@@ -322,9 +340,12 @@ impl ReplayEngine {
         st.direct_recording_secs = 0.0;
         st.buffer_ram_mb = 0.0;
         st.buffered_secs = 0.0;
+        st.encoded_video_bytes = 0;
+        st.capture_warning = None;
         st.process_loopback_pid = None;
         st.process_loopback_name = None;
         st.process_loopback_error = None;
+        st.active_extra_audio_apps.clear();
     }
 
     pub fn restart(&self, new_config: AppConfig) -> Result<()> {
@@ -391,6 +412,53 @@ impl Drop for ReplayEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Resolves the best Process Loopback `(pid, exe_name)` for the current foreground application
+/// in Monitor mode: ignores Windows shell and `rust-replay`, and automatically upgrades to the
+/// sibling `AudioSessionStateActive` PID when the foreground app is multi-process (e.g. Chromium
+/// browsers, Electron apps, Spotify, or games with separate audio/wrapper processes).
+fn resolve_foreground_audio_target() -> Option<(u32, String)> {
+    let (win_pid, exe_name) = current_foreground_game_process()?;
+    let best_pid = resolve_best_audio_pid_for_window(Some(win_pid), Some(&exe_name))?;
+    if best_pid == 0 || best_pid == std::process::id() {
+        return None;
+    }
+    let name = process_exe_name_for_pid(best_pid).unwrap_or(exe_name);
+    Some((best_pid, name))
+}
+
+/// Unified PID resolver for `CaptureSource::Window` + `AudioModeConfig::ProcessLoopback`.
+/// Immediately extracts the target window's PID via `GetWindowThreadProcessId(hwnd)` (or config
+/// query) without waiting for any video frame, and automatically resolves the active audio-session
+/// PID for multi-process apps (Spotify, Discord, browsers, wrappers) when applicable.
+fn resolve_window_audio_target(
+    capturer: &mut DesktopCapturer,
+    window_query: &str,
+) -> Option<(u32, String)> {
+    let mut win_pid = capturer.target_window_pid();
+    let mut exe_name = win_pid
+        .and_then(process_exe_name_for_pid)
+        .or_else(|| capturer.target_window_exe_name())
+        .or_else(|| extract_exe_from_window_query(window_query).map(|s| s.to_string()));
+
+    if win_pid.is_none() {
+        if let Some((pid, exe)) = resolve_window_target_pid(window_query) {
+            win_pid = Some(pid);
+            if !exe.is_empty() {
+                exe_name = Some(exe);
+            }
+        }
+    }
+
+    let best_pid = resolve_best_audio_pid_for_window(win_pid, exe_name.as_deref())?;
+    if best_pid == 0 || best_pid == std::process::id() {
+        return None;
+    }
+    let name = process_exe_name_for_pid(best_pid)
+        .or(exe_name)
+        .unwrap_or_else(|| format!("PID {best_pid}"));
+    Some((best_pid, name))
 }
 
 /// Detects the foreground process name (e.g. `cs2`, `eldenring`) and sanitizes it for filenames.
@@ -647,6 +715,7 @@ struct EncoderThreadInit {
     video_media_type: Arc<SharedVideoMediaType>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_encoder_thread(
     dxgi_manager: SendDxgiManager,
     enc_config: EncoderConfig,
@@ -655,6 +724,8 @@ fn spawn_encoder_thread(
     live_hub: LivePacketHub,
     enc_telemetry: Arc<Mutex<EncoderThreadTelemetry>>,
     total_packets_produced: Arc<AtomicU64>,
+    encoded_video_bytes: Arc<AtomicU64>,
+    last_encode_error: Arc<Mutex<Option<String>>>,
 ) -> Result<(EncoderThreadInit, JoinHandle<()>)> {
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<EncoderThreadInit>>(1);
 
@@ -719,8 +790,13 @@ fn spawn_encoder_thread(
                         enc_telemetry.lock().unwrap().record(enc_ms, count);
                         if count > 0 {
                             total_packets_produced.fetch_add(count, Ordering::Relaxed);
+                            let mut err_guard = last_encode_error.lock().unwrap();
+                            if err_guard.is_some() {
+                                *err_guard = None;
+                            }
                         }
                         for pkt in packets {
+                            encoded_video_bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
                             let pkt = Arc::new(pkt);
                             live_hub.send_video(&pkt);
                             ring_buffer.push_video(pkt);
@@ -728,7 +804,9 @@ fn spawn_encoder_thread(
                     }
                     Err(err) => {
                         enc_telemetry.lock().unwrap().record(enc_ms, 0);
-                        warn!(error = %err, "Hardware MFT transient encode error; skipping frame");
+                        let err_msg = format!("{err:#}");
+                        *last_encode_error.lock().unwrap() = Some(err_msg.clone());
+                        warn!(error = %err_msg, "Hardware MFT transient encode error; skipping frame");
                     }
                 }
             }
@@ -739,6 +817,7 @@ fn spawn_encoder_thread(
                     total_packets_produced.fetch_add(count, Ordering::Relaxed);
                 }
                 for pkt in drained {
+                    encoded_video_bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
                     let pkt = Arc::new(pkt);
                     live_hub.send_video(&pkt);
                     ring_buffer.push_video(pkt);
@@ -773,6 +852,7 @@ fn run_engine_thread(
     status_shared: Arc<Mutex<EngineStatus>>,
     mic_controls: Arc<MicRuntimeControls>,
     system_audio_controls: Arc<SystemAudioRuntimeControls>,
+    extra_audio_apps: Arc<Mutex<Vec<String>>>,
     save_sound: Arc<Mutex<SaveSoundSettings>>,
     on_saved: Arc<Mutex<Option<SavedCallback>>>,
     init_tx: mpsc::SyncSender<Result<()>>,
@@ -801,6 +881,7 @@ fn run_engine_thread(
         status_shared,
         mic_controls,
         system_audio_controls,
+        extra_audio_apps,
         save_sound,
         on_saved,
         init_tx,
@@ -820,6 +901,7 @@ fn run_session_inner(
     status_shared: Arc<Mutex<EngineStatus>>,
     mic_controls: Arc<MicRuntimeControls>,
     system_audio_controls: Arc<SystemAudioRuntimeControls>,
+    extra_audio_apps: Arc<Mutex<Vec<String>>>,
     save_sound: Arc<Mutex<SaveSoundSettings>>,
     on_saved: Arc<Mutex<Option<SavedCallback>>>,
     init_tx: mpsc::SyncSender<Result<()>>,
@@ -832,6 +914,8 @@ fn run_session_inner(
     let live_hub = LivePacketHub::new();
     let enc_telemetry = Arc::new(Mutex::new(EncoderThreadTelemetry::default()));
     let total_video_packets = Arc::new(AtomicU64::new(0));
+    let encoded_video_bytes = Arc::new(AtomicU64::new(0));
+    let last_encode_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (frame_tx, frame_rx) = bounded::<EncodeFrameJob>(2);
 
     let init_res = (|| -> Result<(
@@ -884,6 +968,8 @@ fn run_session_inner(
             live_hub.clone(),
             Arc::clone(&enc_telemetry),
             Arc::clone(&total_video_packets),
+            Arc::clone(&encoded_video_bytes),
+            Arc::clone(&last_encode_error),
         )?;
         let timer = HighResTimer::new()?;
         Ok((gfx, capturer, converter, enc_info, encoder_thread, timer))
@@ -901,7 +987,11 @@ fn run_session_inner(
     let session_start = Instant::now();
     let self_pid = std::process::id();
 
-    let is_window_capture = matches!(config.capture_source, CaptureSource::Window { .. });
+    let window_capture_query: Option<&str> = match &config.capture_source {
+        CaptureSource::Window { title_or_exe } => Some(title_or_exe.as_str()),
+        CaptureSource::Monitor => None,
+    };
+    let is_window_capture = window_capture_query.is_some();
     let dynamic_process_mode =
         config.audio_mode == AudioModeConfig::ProcessLoopback && pinned_audio_pid.is_none();
 
@@ -936,15 +1026,35 @@ fn run_session_inner(
             let pid = if let Some(pinned) = pinned_audio_pid {
                 initial_process_name = process_exe_name_for_pid(pinned);
                 Some(pinned)
-            } else if is_window_capture {
-                // In Window Capture mode, lock Process Loopback strictly to the selected window's PID
-                // (never hijack audio to Discord/browser on Alt-Tab!).
-                let p = capturer.target_window_pid();
-                initial_process_name = p.and_then(process_exe_name_for_pid);
-                p
+            } else if let Some(query) = window_capture_query {
+                // Unified Window Capture PID resolution at startup/restart (before any video frame):
+                // extracts live PID directly via GetWindowThreadProcessId(hwnd) / config query,
+                // and upgrades to the active audio-session PID for multi-process apps.
+                if let Some((p, name)) = resolve_window_audio_target(&mut capturer, query) {
+                    info!(
+                        window_query = %query,
+                        target_pid = p,
+                        process = %name,
+                        "Resolved initial Process Loopback target directly for Window Capture"
+                    );
+                    initial_process_name = Some(name);
+                    Some(p)
+                } else {
+                    info!(
+                        window_query = %query,
+                        "Target window not open yet at startup; Process Loopback will attach automatically once window appears"
+                    );
+                    None
+                }
             } else {
-                // In Monitor mode, attach only to a real application/game (never rust-replay or shell).
-                if let Some((p, name)) = current_foreground_game_process() {
+                // In Monitor mode, attach only to a real application/game (never rust-replay or shell),
+                // resolving the active audio-session PID for multi-process apps (browsers, Electron, games).
+                if let Some((p, name)) = resolve_foreground_audio_target() {
+                    info!(
+                        target_pid = p,
+                        process = %name,
+                        "Resolved initial Process Loopback target for foreground application"
+                    );
                     initial_process_name = Some(name);
                     Some(p)
                 } else {
@@ -957,6 +1067,15 @@ fn run_session_inner(
 
     let mut game_audio_stop = Arc::new(AtomicBool::new(false));
     let mut initial_process_error: Option<String> = None;
+    let extra_apps_mixer = if config.audio_mode == AudioModeConfig::ProcessLoopback {
+        Some(ExtraAppsMixer::new())
+    } else {
+        None
+    };
+    let mut extra_app_workers: Vec<ExtraAppLoopbackWorker> = Vec::new();
+    let mut extra_app_cooldowns: std::collections::HashMap<String, Instant> =
+        std::collections::HashMap::new();
+
     let (mut game_audio_worker, mut current_process_pid, mut current_process_name) =
         match spawn_game_audio_worker(
             initial_audio_mode,
@@ -965,6 +1084,7 @@ fn run_session_inner(
             Arc::clone(&ring_buffer),
             live_hub.clone(),
             shared_mic_pcm.clone(),
+            extra_apps_mixer.clone(),
             Arc::clone(&system_audio_controls),
             Arc::clone(&game_audio_stop),
         ) {
@@ -1030,6 +1150,8 @@ fn run_session_inner(
         st.fps = target_fps;
         st.buffer_ram_mb = 0.0;
         st.buffered_secs = 0.0;
+        st.encoded_video_bytes = 0;
+        st.capture_warning = None;
         st.last_error = None;
         st.audio_track1_active = game_audio_worker.is_some();
         st.mic_active = mic_active;
@@ -1037,6 +1159,7 @@ fn run_session_inner(
         st.process_loopback_pid = current_process_pid;
         st.process_loopback_name = current_process_name.clone();
         st.process_loopback_error = initial_process_error;
+        st.active_extra_audio_apps.clear();
         st.window_capture_waiting = capturer.is_window_waiting();
     }
     let _ = init_tx.send(Ok(()));
@@ -1067,6 +1190,8 @@ fn run_session_inner(
     let mut last_telemetry_update = Instant::now();
     let mut pipeline_telemetry = PipelineTelemetry::new();
     let mut last_fg_check = Instant::now();
+    let mut last_extra_apps_check = Instant::now() - Duration::from_secs(2);
+    let mut total_captured_new_frames: u64 = 0;
     let mut last_capture_err_log: Option<Instant> = None;
     let mut failed_pid_cooldown: Option<(u32, Instant)> = None;
     let mut active_muxers: Vec<JoinHandle<Result<PathBuf>>> = Vec::new();
@@ -1158,23 +1283,23 @@ fn run_session_inner(
 
         if dynamic_process_mode && last_fg_check.elapsed() >= Duration::from_millis(250) {
             last_fg_check = Instant::now();
-            let desired: Option<(u32, String)> = if is_window_capture {
-                // Keep Process Loopback strictly bound to the captured window's PID even across Alt-Tab.
-                capturer.target_window_pid().map(|pid| {
-                    let name =
-                        process_exe_name_for_pid(pid).unwrap_or_else(|| format!("PID {pid}"));
-                    (pid, name)
-                })
+            let desired: Option<(u32, String)> = if let Some(query) = window_capture_query {
+                // Keep Process Loopback strictly bound to the captured window's live PID even
+                // across Alt-Tab, minimize/reopen, or multi-process audio session spawn.
+                resolve_window_audio_target(&mut capturer, query)
             } else {
                 // Monitor mode: ignore shell/system windows and rust-replay itself so Alt-Tab
-                // or opening the overlay never detaches game audio.
-                current_foreground_game_process()
+                // or opening the overlay never detaches game audio, while upgrading to the active
+                // audio-session PID for multi-process apps (browsers, Electron, game wrappers).
+                resolve_foreground_audio_target()
             };
 
             if let Some((target_pid, target_name)) = desired {
                 let on_cooldown = failed_pid_cooldown
                     .is_some_and(|(fp, ts)| fp == target_pid && ts.elapsed() < Duration::from_secs(5));
-                if target_pid != self_pid && Some(target_pid) != current_process_pid && !on_cooldown
+                if target_pid != self_pid
+                    && (Some(target_pid) != current_process_pid || game_audio_worker.is_none())
+                    && !on_cooldown
                 {
                     info!(
                         old_pid = ?current_process_pid,
@@ -1187,6 +1312,23 @@ fn run_session_inner(
                     if let Some(mut old_worker) = game_audio_worker.take() {
                         old_worker.stop_and_join();
                     }
+                    // Prevent double volume if the newly focused game is also in `extra_app_workers`.
+                    if let Some(ref mixer) = extra_apps_mixer {
+                        let mut i = 0;
+                        while i < extra_app_workers.len() {
+                            if extra_app_workers[i].pid == target_pid
+                                || extra_app_workers[i]
+                                    .exe_name
+                                    .eq_ignore_ascii_case(&target_name)
+                            {
+                                let mut dup = extra_app_workers.swap_remove(i);
+                                mixer.unregister_pid(dup.pid);
+                                dup.stop_and_join();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
                     system_audio_controls.reset_peak();
                     game_audio_stop = Arc::new(AtomicBool::new(false));
                     let mut attach_error: Option<String> = None;
@@ -1197,6 +1339,7 @@ fn run_session_inner(
                         Arc::clone(&ring_buffer),
                         live_hub.clone(),
                         shared_mic_pcm.clone(),
+                        extra_apps_mixer.clone(),
                         Arc::clone(&system_audio_controls),
                         Arc::clone(&game_audio_stop),
                     ) {
@@ -1217,6 +1360,19 @@ fn run_session_inner(
                             current_process_name = None;
                             failed_pid_cooldown = Some((target_pid, Instant::now()));
                             attach_error = Some(format!("{target_name}: {err:#}"));
+                            // Keep Track 1 idle AAC mixer alive so extra_audio_apps & mic never drop out.
+                            game_audio_stop = Arc::new(AtomicBool::new(false));
+                            game_audio_worker = spawn_process_loopback_idle_worker(
+                                config.audio_bitrate_kbps,
+                                session_start,
+                                Arc::clone(&ring_buffer),
+                                live_hub.clone(),
+                                shared_mic_pcm.clone(),
+                                extra_apps_mixer.clone(),
+                                Arc::clone(&system_audio_controls),
+                                Arc::clone(&game_audio_stop),
+                            )
+                            .ok();
                         }
                     }
                     let mut st = status_shared.lock().unwrap();
@@ -1226,14 +1382,14 @@ fn run_session_inner(
                     st.process_loopback_error = attach_error;
                 }
             } else if let Some(active_pid) = current_process_pid {
-                // In Window Capture mode detach when target window closes; in Monitor mode keep
-                // capturing across Alt-Tab unless the attached game process itself exited.
-                let should_detach = is_window_capture || !is_process_alive(active_pid);
+                // Keep capturing across Alt-Tab / temporary window minimize or HWND recreation
+                // as long as the attached game process itself is still alive.
+                let should_detach = !is_process_alive(active_pid);
                 if should_detach {
                     info!(
                         old_pid = active_pid,
                         old_process = ?current_process_name,
-                        "Tracked game/window process exited — detaching WASAPI Process Loopback and waiting for next game"
+                        "Tracked game/window process exited — switching Track 1 to idle Process Loopback mixer (keeping extra apps & mic active)"
                     );
                     if let Some(mut old_worker) = game_audio_worker.take() {
                         old_worker.stop_and_join();
@@ -1241,11 +1397,111 @@ fn run_session_inner(
                     system_audio_controls.reset_peak();
                     current_process_pid = None;
                     current_process_name = None;
+                    game_audio_stop = Arc::new(AtomicBool::new(false));
+                    game_audio_worker = spawn_process_loopback_idle_worker(
+                        config.audio_bitrate_kbps,
+                        session_start,
+                        Arc::clone(&ring_buffer),
+                        live_hub.clone(),
+                        shared_mic_pcm.clone(),
+                        extra_apps_mixer.clone(),
+                        Arc::clone(&system_audio_controls),
+                        Arc::clone(&game_audio_stop),
+                    )
+                    .ok();
                     let mut st = status_shared.lock().unwrap();
-                    st.audio_track1_active = false;
+                    st.audio_track1_active = game_audio_worker.is_some();
                     st.process_loopback_pid = None;
                     st.process_loopback_name = None;
                     st.process_loopback_error = None;
+                }
+            }
+        }
+
+        // Reconcile per-app Process Loopback workers for user-selected extra apps
+        // (e.g. Discord.exe, Spotify.exe) every 1 second without restarting video or RingBuffer.
+        if let Some(ref mixer) = extra_apps_mixer {
+            if last_extra_apps_check.elapsed() >= Duration::from_secs(1) {
+                last_extra_apps_check = Instant::now();
+                let desired_exes = extra_audio_apps.lock().unwrap().clone();
+
+                // 1. Stop workers that were unchecked, exited, or match the active game PID.
+                let mut i = 0;
+                while i < extra_app_workers.len() {
+                    let keep = {
+                        let w = &extra_app_workers[i];
+                        let still_wanted = desired_exes
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(&w.exe_name));
+                        let not_game_dup = Some(w.pid) != current_process_pid;
+                        still_wanted && not_game_dup && is_process_alive(w.pid)
+                    };
+                    if !keep {
+                        let mut removed = extra_app_workers.swap_remove(i);
+                        info!(
+                            pid = removed.pid,
+                            exe = %removed.exe_name,
+                            "Stopping extra-app Process Loopback worker"
+                        );
+                        mixer.unregister_pid(removed.pid);
+                        removed.stop_and_join();
+                    } else {
+                        i += 1;
+                    }
+                }
+
+                // 2. Attach workers for newly selected / newly launched apps (resolving the active audio PID).
+                for exe in &desired_exes {
+                    if current_process_name
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(exe))
+                    {
+                        continue;
+                    }
+                    let key = exe.to_ascii_lowercase();
+                    if let Some(active_pid) = find_audio_session_pid_for_exe(exe) {
+                        if active_pid == self_pid || Some(active_pid) == current_process_pid {
+                            continue;
+                        }
+                        // If a worker already exists for this exe on a different (silent) PID, switch to the active one.
+                        if let Some(pos) = extra_app_workers
+                            .iter()
+                            .position(|w| w.exe_name.eq_ignore_ascii_case(exe))
+                        {
+                            if extra_app_workers[pos].pid == active_pid {
+                                continue;
+                            }
+                            let mut old = extra_app_workers.swap_remove(pos);
+                            mixer.unregister_pid(old.pid);
+                            old.stop_and_join();
+                        }
+                        if extra_app_workers.iter().any(|w| w.pid == active_pid) {
+                            continue;
+                        }
+                        if extra_app_cooldowns
+                            .get(&key)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                        {
+                            continue;
+                        }
+                        let pcm_buf = mixer.register_channel(active_pid, exe.clone());
+                        match spawn_extra_app_loopback_worker(active_pid, exe.clone(), pcm_buf) {
+                            Ok(worker) => {
+                                extra_app_cooldowns.remove(&key);
+                                extra_app_workers.push(worker);
+                            }
+                            Err(err) => {
+                                mixer.unregister_pid(active_pid);
+                                extra_app_cooldowns.insert(key, Instant::now());
+                                warn!(
+                                    pid = active_pid,
+                                    exe = %exe,
+                                    error = %err,
+                                    "Failed to start extra-app Process Loopback worker"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1287,6 +1543,7 @@ fn run_session_inner(
                 cursor_only_skipped,
             }) => {
                 pipeline_telemetry.new_dxgi_frames += 1;
+                total_captured_new_frames += 1;
                 pipeline_telemetry.cursor_only_frames += cursor_only_skipped as u64;
 
                 let t_conv = Instant::now();
@@ -1378,12 +1635,44 @@ fn run_session_inner(
         if last_telemetry_update.elapsed() >= Duration::from_millis(300) {
             last_telemetry_update = Instant::now();
             let stats = ring_buffer.stats();
+            let enc_bytes = encoded_video_bytes.load(Ordering::Relaxed);
+            let waiting_window = capturer.is_window_waiting();
+            let capture_warning = if session_start.elapsed() >= Duration::from_secs(5)
+                && !waiting_window
+            {
+                if enc_bytes == 0 {
+                    if let Some(err_msg) = last_encode_error.lock().unwrap().clone() {
+                        Some(format!("Ошибка кодирования видео (0 байт): {err_msg}"))
+                    } else if total_captured_new_frames == 0 {
+                        Some(format!(
+                            "Нет захвата экрана ({}, 0 кадров) — проверьте метод захвата (DXGI/WGC) в настройках",
+                            capturer.backend_name()
+                        ))
+                    } else {
+                        Some(
+                            "Энкодер не выдал ни одного видеокадра (0 байт) — проверьте кодек или разрешение"
+                                .to_string(),
+                        )
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let mut st = status_shared.lock().unwrap();
             st.buffer_ram_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
             st.buffered_secs = stats.duration_secs;
+            st.encoded_video_bytes = enc_bytes;
+            st.capture_warning = capture_warning;
             st.is_direct_recording = live_recorder.is_some();
             st.direct_recording_secs = live_recorder.as_ref().map(|r| r.elapsed_secs()).unwrap_or(0.0);
-            st.window_capture_waiting = capturer.is_window_waiting();
+            st.window_capture_waiting = waiting_window;
+            st.active_extra_audio_apps = extra_app_workers
+                .iter()
+                .map(|w| w.exe_name.clone())
+                .collect();
         }
     }
 
@@ -1404,6 +1693,12 @@ fn run_session_inner(
 
     // 3. Join WASAPI audio workers.
     info!("stop(): stopping audio");
+    for mut w in extra_app_workers.drain(..) {
+        w.stop_and_join();
+    }
+    if let Some(ref mixer) = extra_apps_mixer {
+        mixer.clear();
+    }
     if let Some(ref mut w) = mic_mixer_worker {
         w.stop_and_join();
     }
@@ -1472,6 +1767,7 @@ fn run_session_inner(
         ring_video_packets = final_stats.video_packets,
         ring_track1_audio_packets = final_stats.system_audio_packets,
         ring_track2_mic_packets = final_stats.mic_audio_packets,
+        system_audio_peak_max = format_args!("{:.4}", system_audio_controls.session_max_peak()),
         mic_peak_max = format_args!("{:.4}", mic_controls.session_max_peak()),
         ring_secs = format_args!("{:.2}", final_stats.duration_secs),
         ring_ram_mb = format_args!("{:.2}", final_stats.total_bytes as f64 / (1024.0 * 1024.0)),

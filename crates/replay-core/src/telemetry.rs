@@ -29,6 +29,9 @@ pub struct EngineStatus {
     pub process_loopback_name: Option<String>,
     pub process_loopback_error: Option<String>,
     pub window_capture_waiting: bool,
+    pub encoded_video_bytes: u64,
+    pub capture_warning: Option<String>,
+    pub active_extra_audio_apps: Vec<String>,
 }
 
 /// Aggregated pipeline telemetry snapshot logged periodically to `rust-replay.log`.
