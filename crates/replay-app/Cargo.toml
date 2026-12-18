@@ -13,6 +13,7 @@ chrono.workspace = true
 crossbeam-channel.workspace = true
 eframe.workspace = true
 global-hotkey.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
 replay-capture = { path = "../replay-capture" }
 replay-core = { path = "../replay-core" }
 replay-media = { path = "../replay-media" }
@@ -22,3 +23,6 @@ tray-icon.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

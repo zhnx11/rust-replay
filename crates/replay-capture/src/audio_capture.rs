@@ -1292,10 +1292,16 @@ pub struct ExtraAppLoopbackWorker {
     pub pid: u32,
     pub exe_name: String,
     stop_flag: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl ExtraAppLoopbackWorker {
+    /// Returns `true` while the background WASAPI capture loop is still running.
+    pub fn is_alive(&self) -> bool {
+        !self.exited.load(Ordering::Acquire)
+    }
+
     pub fn stop_and_join(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.join_handle.take() {
@@ -1310,6 +1316,14 @@ impl Drop for ExtraAppLoopbackWorker {
     }
 }
 
+struct AtomicExitFlag(Arc<AtomicBool>);
+
+impl Drop for AtomicExitFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Spawns a lightweight Process Loopback worker for an extra app (Discord, Spotify, etc.) feeding
 /// its dedicated `SharedMicPcm` channel in `ExtraAppsMixer`.
 pub fn spawn_extra_app_loopback_worker(
@@ -1318,13 +1332,16 @@ pub fn spawn_extra_app_loopback_worker(
     pcm_buf: SharedMicPcm,
 ) -> Result<ExtraAppLoopbackWorker> {
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
     let stop_for_worker = Arc::clone(&stop_flag);
+    let exited_for_worker = Arc::clone(&exited);
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let exe_log = exe_name.clone();
 
     let handle = thread::Builder::new()
         .name(format!("audio-extra-{pid}"))
         .spawn(move || {
+            let _exit_guard = AtomicExitFlag(exited_for_worker);
             if let Err(err) =
                 run_extra_app_loopback_thread(pid, &exe_log, pcm_buf, stop_for_worker, init_tx)
             {
@@ -1338,6 +1355,7 @@ pub fn spawn_extra_app_loopback_worker(
             pid,
             exe_name,
             stop_flag,
+            exited,
             join_handle: Some(handle),
         }),
         Ok(Err(err)) => {
@@ -2405,6 +2423,15 @@ fn run_audio_thread(
 
         // Maintain strict timeline continuity during loopback silence (only appends trailing
         // silence when wall-clock lags behind emitted samples; never overwrites captured PCM).
+        // Also cap runaway FIFO bursts (e.g. after Windows Sleep/Resume) to keep long 180s+ buffers
+        // strictly A/V synchronized.
+        let max_fifo_i16 = AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize; // 1.0 s cap
+        if pcm_48k_fifo.len() > max_fifo_i16 {
+            let excess = (pcm_48k_fifo.len() - max_fifo_i16) & !1;
+            pcm_48k_fifo.drain(0..excess);
+            samples_emitted_48k += (excess / 2) as u64;
+        }
+
         let elapsed_ns = session_start.elapsed().as_nanos();
         let target_samples_48k =
             ((elapsed_ns * AUDIO_SAMPLE_RATE as u128) / 1_000_000_000) as u64;
@@ -2413,9 +2440,14 @@ fn run_audio_thread(
         let lag = target_samples_48k.saturating_sub(produced_so_far);
         let silence_threshold = if received_any_wasapi { 1920 } else { 720 };
         if lag >= silence_threshold {
-            let fill = lag as usize;
+            // Cap single fill chunk to 1 second so resume-from-sleep doesn't allocate huge buffers.
+            let fill = (lag as usize).min(AUDIO_SAMPLE_RATE as usize);
             pcm_48k_fifo.resize(pcm_48k_fifo.len() + fill * 2, 0);
-            silent_fill_frames += lag;
+            silent_fill_frames += fill as u64;
+            if lag > AUDIO_SAMPLE_RATE as u64 {
+                samples_emitted_48k =
+                    target_samples_48k.saturating_sub((pcm_48k_fifo.len() / 2) as u64);
+            }
         }
 
         // Feed exact 1024-sample AAC frames into the Media Foundation AAC MFT.

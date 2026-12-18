@@ -50,6 +50,7 @@ pub enum ToastKind {
     Paused,
     Resumed,
     Info,
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,6 +691,11 @@ fn toast_position(corner: OverlayCorner, indicator_visible: bool) -> (i32, i32) 
 
 fn build_toast_bitmap(title: &str, subtitle: &str, kind: ToastKind) -> Vec<u8> {
     let mut buf = vec![0u8; (TOAST_W * TOAST_H * 4) as usize];
+    let border = if kind == ToastKind::Error {
+        Some([220, 68, 68, 235])
+    } else {
+        Some([52, 60, 78, 220])
+    };
     draw_rounded_rect(
         &mut buf,
         TOAST_W,
@@ -700,7 +706,7 @@ fn build_toast_bitmap(title: &str, subtitle: &str, kind: ToastKind) -> Vec<u8> {
         TOAST_H,
         12.0,
         [20, 23, 31, 236],
-        Some([52, 60, 78, 220]),
+        border,
     );
 
     let accent = match kind {
@@ -708,6 +714,7 @@ fn build_toast_bitmap(title: &str, subtitle: &str, kind: ToastKind) -> Vec<u8> {
         ToastKind::Paused => [245, 158, 11, 255],
         ToastKind::Resumed => [59, 130, 246, 255],
         ToastKind::Info => [96, 165, 250, 255],
+        ToastKind::Error => [239, 68, 68, 255],
     };
 
     // Left accent glow pill + circular icon badge.

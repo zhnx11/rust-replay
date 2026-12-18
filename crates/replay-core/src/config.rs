@@ -49,43 +49,119 @@ impl OverlayCorner {
     }
 }
 
-/// GPU output resolution scaling preset (performed in VRAM by `ID3D11VideoProcessor`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Legacy GPU output resolution scaling preset (kept for backwards compatibility with pre-0.3.4
+/// `config.toml`; migrated automatically into `OutputResolution` inside `AppConfig::sanitize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ResolutionPreset {
+    #[default]
     Native,
     P1080,
     P720,
 }
 
-impl ResolutionPreset {
-    pub fn label(self) -> &'static str {
+/// Full output resolution selection for replays and direct recordings (scaled on GPU via D3D11
+/// `ID3D11VideoProcessor` at virtually 0% overhead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OutputResolution {
+    #[default]
+    Native,
+    P720,
+    P1080,
+    P1440,
+    P2160,
+    Custom {
+        width: u32,
+        height: u32,
+    },
+}
+
+impl OutputResolution {
+    pub const MIN_W: u32 = 320;
+    pub const MAX_W: u32 = 7680;
+    pub const MIN_H: u32 = 240;
+    pub const MAX_H: u32 = 4320;
+
+    /// Clamps `width`/`height` into valid encoder bounds and rounds down to even numbers (`& !1`),
+    /// required by NV12 chroma subsampling and hardware H.264 / HEVC / AV1 MFTs.
+    #[inline]
+    pub fn clamp_even(width: u32, height: u32) -> (u32, u32) {
+        let w = width.clamp(Self::MIN_W, Self::MAX_W) & !1;
+        let h = height.clamp(Self::MIN_H, Self::MAX_H) & !1;
+        (w.max(Self::MIN_W), h.max(Self::MIN_H))
+    }
+
+    pub fn sanitized(self) -> Self {
         match self {
-            ResolutionPreset::Native => "Нативное (монитор)",
-            ResolutionPreset::P1080 => "1920x1080 (Full HD)",
-            ResolutionPreset::P720 => "1280x720 (HD)",
+            OutputResolution::Custom { width, height } => {
+                let (w, h) = Self::clamp_even(width, height);
+                OutputResolution::Custom {
+                    width: w,
+                    height: h,
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            OutputResolution::Native => "Как на экране (Native)".to_string(),
+            OutputResolution::P720 => "1280x720 (HD)".to_string(),
+            OutputResolution::P1080 => "1920x1080 (Full HD)".to_string(),
+            OutputResolution::P1440 => "2560x1440 (2K QHD)".to_string(),
+            OutputResolution::P2160 => "3840x2160 (4K UHD)".to_string(),
+            OutputResolution::Custom { width, height } => {
+                let (w, h) = Self::clamp_even(width, height);
+                format!("Своё ({w}x{h})")
+            }
         }
     }
 
     pub fn resolve(self, native_w: u32, native_h: u32) -> (u32, u32) {
         match self {
-            ResolutionPreset::Native => (native_w & !1, native_h & !1),
-            ResolutionPreset::P1080 => (1920, 1080),
-            ResolutionPreset::P720 => (1280, 720),
+            OutputResolution::Native => Self::clamp_even(native_w, native_h),
+            OutputResolution::P720 => (1280, 720),
+            OutputResolution::P1080 => (1920, 1080),
+            OutputResolution::P1440 => (2560, 1440),
+            OutputResolution::P2160 => (3840, 2160),
+            OutputResolution::Custom { width, height } => Self::clamp_even(width, height),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// GPU aspect-ratio scaling mode when input capture aspect ratio differs from `output_resolution`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScaleMode {
+    /// Fill the entire output frame (ideal for 4:3 stretched CS2 / Rust).
+    #[default]
+    Stretch,
+    /// Preserve source aspect ratio with centered black bars (letterbox / pillarbox).
+    Fit,
+}
+
+impl ScaleMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaleMode::Stretch => "Растянуть",
+            ScaleMode::Fit => "С полосами",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RateControlMode {
-    Cbr,
+    #[default]
+    Quality,
     Vbr,
+    Cbr,
 }
 
 impl RateControlMode {
     pub fn label(self) -> &'static str {
         match self {
+            RateControlMode::Quality => "Quality (CQP — оптим. вес)",
+            RateControlMode::Vbr => "VBR (переменный)",
             RateControlMode::Cbr => "CBR (постоянный)",
-            RateControlMode::Vbr => "VBR (переменный, экономит место)",
         }
     }
 }
@@ -174,10 +250,18 @@ pub struct AppConfig {
     pub codec: CodecChoice,
     /// Capture source (entire primary monitor or specific application window via WGC).
     pub capture_source: CaptureSource,
+    /// Full output resolution (`Native`, `720p`, `1080p`, `1440p`, `2160p`, `Custom`).
+    pub output_resolution: OutputResolution,
+    /// GPU aspect-ratio scaling mode (`Stretch` vs `Fit` with black bars).
+    pub scale_mode: ScaleMode,
     /// Pro video settings
     pub capture_backend: CaptureBackendChoice,
+    /// Legacy field migrated automatically into `output_resolution` on load.
     pub resolution_preset: ResolutionPreset,
     pub rate_control: RateControlMode,
+    /// Visual quality target QP (`16..=35`, default `25`): lower = higher quality/size,
+    /// `25` = balanced recommended, `29` = Discord-friendly compact.
+    pub quality_qp: u32,
     pub gop_secs: u32,
     pub color_range: ColorRangeMode,
     pub latency_mode: EncoderLatencyMode,
@@ -209,6 +293,8 @@ pub struct AppConfig {
     /// Hotkeys & storage
     pub hotkey: String,
     pub record_hotkey: String,
+    /// Optional global hotkey to toggle microphone mute (empty string = disabled).
+    pub mic_mute_hotkey: String,
     pub output_dir: PathBuf,
     pub sort_by_game_folder: bool,
     pub max_folder_gb: u32,
@@ -232,20 +318,23 @@ impl Default for AppConfig {
         Self {
             buffer_secs: 30,
             fps: 60,
-            bitrate_mbps: 22,
+            bitrate_mbps: 18,
             codec: CodecChoice::Auto,
             capture_source: CaptureSource::Monitor,
+            output_resolution: OutputResolution::Native,
+            scale_mode: ScaleMode::Stretch,
             capture_backend: CaptureBackendChoice::Dxgi,
             resolution_preset: ResolutionPreset::Native,
-            rate_control: RateControlMode::Cbr,
-            gop_secs: 1,
+            rate_control: RateControlMode::Quality,
+            quality_qp: 25,
+            gop_secs: 2,
             color_range: ColorRangeMode::Limited,
             latency_mode: EncoderLatencyMode::LowLatency,
             audio_mode: AudioModeConfig::SystemLoopback,
             output_device_id: None,
             system_volume: 1.0,
             audio_offset_ms: 0,
-            audio_bitrate_kbps: 256,
+            audio_bitrate_kbps: 192,
             extra_audio_apps: Vec::new(),
             mic_enabled: true,
             mic_device_id: None,
@@ -256,6 +345,7 @@ impl Default for AppConfig {
             mic_separate_track: false,
             hotkey: "Alt+F10".to_string(),
             record_hotkey: "Alt+F9".to_string(),
+            mic_mute_hotkey: String::new(),
             output_dir: PathBuf::from("replays"),
             sort_by_game_folder: false,
             max_folder_gb: 0,
@@ -349,16 +439,30 @@ impl AppConfig {
     }
 
     pub fn sanitize(&mut self) {
+        // Migrate legacy `resolution_preset` into `output_resolution` transparently for old configs.
+        if self.output_resolution == OutputResolution::Native
+            && self.resolution_preset != ResolutionPreset::Native
+        {
+            self.output_resolution = match self.resolution_preset {
+                ResolutionPreset::Native => OutputResolution::Native,
+                ResolutionPreset::P1080 => OutputResolution::P1080,
+                ResolutionPreset::P720 => OutputResolution::P720,
+            };
+            self.resolution_preset = ResolutionPreset::Native;
+        }
+        self.output_resolution = self.output_resolution.sanitized();
+
         self.buffer_secs = self.buffer_secs.clamp(5, 1200);
         if !matches!(self.fps, 30 | 60 | 90 | 120) {
             self.fps = 60;
         }
         self.bitrate_mbps = self.bitrate_mbps.clamp(4, 50);
+        self.quality_qp = self.quality_qp.clamp(16, 35);
         if !matches!(self.gop_secs, 1 | 2 | 3) {
-            self.gop_secs = 1;
+            self.gop_secs = 2;
         }
         if !matches!(self.audio_bitrate_kbps, 128 | 192 | 256 | 320) {
-            self.audio_bitrate_kbps = 256;
+            self.audio_bitrate_kbps = 192;
         }
         // Normalize extra_audio_apps: trim, drop empty, deduplicate case-insensitively.
         let mut deduped: Vec<String> = Vec::with_capacity(self.extra_audio_apps.len());
@@ -403,6 +507,7 @@ impl AppConfig {
         if self.overlay_hotkey.trim().is_empty() {
             self.overlay_hotkey = "Alt+F8".to_string();
         }
+        self.mic_mute_hotkey = self.mic_mute_hotkey.trim().to_string();
         if self.output_dir.as_os_str().is_empty() {
             self.output_dir = PathBuf::from("replays");
         }
@@ -418,11 +523,26 @@ impl AppConfig {
         }
     }
 
-    /// Estimates replay file size and RAM footprint in megabytes for the current video + audio settings.
+    /// Estimates typical replay file size and RAM footprint in megabytes for the current video + audio settings.
     pub fn estimated_size_mb(&self) -> f64 {
+        let codec_efficiency = match self.codec {
+            CodecChoice::Av1 => 0.68,
+            CodecChoice::Auto => 0.72,
+            CodecChoice::Hevc => 0.82,
+            CodecChoice::H264 => 1.0,
+        };
         let mut video_bps = self.bitrate_mbps as f64 * 1_000_000.0;
-        if self.rate_control == RateControlMode::Vbr {
-            video_bps *= 0.85;
+        match self.rate_control {
+            RateControlMode::Quality => {
+                // Quality-based VBR (CQP) drops bitrate sharply in static/moderate scenes while
+                // keeping full sharpness in motion; lower QP scales closer to bitrate ceiling.
+                let qp_scale = ((38.0 - self.quality_qp.clamp(16, 35) as f64) / 20.0).clamp(0.32, 1.0);
+                video_bps *= codec_efficiency * (0.48 + 0.34 * qp_scale);
+            }
+            RateControlMode::Vbr => {
+                video_bps *= codec_efficiency * 0.80;
+            }
+            RateControlMode::Cbr => {}
         }
         let audio_tracks = match (self.audio_mode, self.mic_enabled, self.mic_separate_track) {
             (AudioModeConfig::Off, false, _) => 0,

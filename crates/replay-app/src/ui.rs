@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
@@ -35,10 +36,10 @@ use replay_capture::{
 };
 use replay_core::{
     AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
-    EncoderLatencyMode, OverlayCorner, RateControlMode, ResolutionPreset, SaveSoundPreset,
-    SavedReplayInfo,
+    EncoderLatencyMode, OutputResolution, OverlayCorner, RateControlMode, SaveSoundPreset,
+    SavedReplayInfo, ScaleMode,
 };
-use replay_media::collect_mp4_files;
+use replay_media::{collect_mp4_files, peek_mp4_metadata};
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
 use crate::overlay::{OverlayAction, OverlayManager, ToastKind};
@@ -48,8 +49,14 @@ use crate::platform::{
 };
 
 const HOTKEY_DEBOUNCE: Duration = Duration::from_millis(450);
-const WINDOW_W: f32 = 900.0;
-const WINDOW_H: f32 = 620.0;
+const SAVE_HOTKEY_DEBOUNCE: Duration = Duration::from_secs(1);
+const WINDOW_W: f32 = 916.0;
+const WINDOW_H: f32 = 636.0;
+
+// ── Embedded Brand Assets & Inter Typography (zero external files needed) ────────────────
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon_256.png");
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
 
 // ── Modern Dark Palette (Discord / Linear / Windows 11 Dark) ─────────────────────────────
 const BG_BASE: Color32 = Color32::from_rgb(14, 17, 23); // #0E1117
@@ -58,10 +65,41 @@ const BG_CARD: Color32 = Color32::from_rgb(22, 27, 34); // #161B22
 const BG_ELEVATED: Color32 = Color32::from_rgb(28, 34, 43);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 44, 54); // #262C36
 const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6
+const ACCENT_BRAND: Color32 = Color32::from_rgb(249, 115, 22); // #F97316 (neon orange brand accent)
 const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68); // #EF4444
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 246, 252);
 const TEXT_SECONDARY: Color32 = Color32::from_rgb(139, 148, 158);
 const TEXT_MUTED: Color32 = Color32::from_rgb(110, 118, 129);
+
+type ClipMetaCache = HashMap<(PathBuf, u64, SystemTime), Option<String>>;
+
+fn semibold_family() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+fn load_embedded_brand_icons() -> (egui::IconData, Vec<u8>, u32, u32, egui::ColorImage) {
+    let decoded = image::load_from_memory(APP_ICON_PNG)
+        .expect("Embedded assets/icon_256.png must decode cleanly");
+    let rgba_256 = decoded.to_rgba8();
+    let (w256, h256) = rgba_256.dimensions();
+    let raw_256 = rgba_256.as_raw().clone();
+
+    let window_icon = egui::IconData {
+        rgba: raw_256.clone(),
+        width: w256,
+        height: h256,
+    };
+
+    let tray_img =
+        image::imageops::resize(&rgba_256, 32, 32, image::imageops::FilterType::Lanczos3);
+    let tray_rgba = tray_img.into_raw();
+
+    let ui_img =
+        image::imageops::resize(&rgba_256, 64, 64, image::imageops::FilterType::Lanczos3);
+    let color_image = egui::ColorImage::from_rgba_unmultiplied([64, 64], ui_img.as_raw());
+
+    (window_icon, tray_rgba, 32, 32, color_image)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -76,6 +114,7 @@ enum BindingTarget {
     SaveReplay,
     DirectRecord,
     OverlayPanel,
+    MicMute,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +129,7 @@ struct RecentReplay {
     filename: String,
     timestamp_label: String,
     size_mb: f64,
+    meta_tooltip: Option<String>,
 }
 
 enum UiCommand {
@@ -100,6 +140,7 @@ enum UiCommand {
     ToggleMicMute,
     ToggleOverlayPanel,
     ReplaySaved(SavedReplayInfo),
+    ReplaySaveFailed(String),
     OpenFolder,
     PickedFolder(PathBuf),
     PickedWav(PathBuf),
@@ -112,30 +153,41 @@ enum UiCommand {
     Exit,
 }
 
-/// Manages the dedicated Win32 message-pump thread for all 3 global hotkeys:
-/// Save Replay (`Alt+F10`), Direct Recording (`Alt+F9`), and Quick Overlay (`Alt+F8`).
+/// Manages the dedicated Win32 message-pump thread for all global hotkeys:
+/// Save Replay (`Alt+F10`), Direct Recording (`Alt+F9`), Quick Overlay (`Alt+F8`),
+/// and optional Mic Mute (e.g. `Ctrl+M`). Reports any registration conflicts cleanly.
 struct HotkeyController {
     win32_thread_id: u32,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl HotkeyController {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         save_spec: &str,
         record_spec: &str,
         overlay_spec: &str,
+        mic_mute_spec: &str,
         on_save: Arc<dyn Fn() + Send + Sync>,
         on_record: Arc<dyn Fn() + Send + Sync>,
         on_overlay: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Self> {
+        on_mic_mute: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(Self, Vec<(String, String)>)> {
         let save_hk = parse_hotkey(save_spec).ok();
         let record_hk = parse_hotkey(record_spec).ok();
         let overlay_hk = parse_hotkey(overlay_spec).ok();
+        let mic_mute_trimmed = mic_mute_spec.trim();
+        let mic_mute_hk = if mic_mute_trimmed.is_empty() {
+            None
+        } else {
+            parse_hotkey(mic_mute_trimmed).ok()
+        };
         let save_str = save_spec.to_string();
         let record_str = record_spec.to_string();
         let overlay_str = overlay_spec.to_string();
+        let mic_mute_str = mic_mute_trimmed.to_string();
 
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, Vec<(String, String)>)>>(1);
 
         let handle = thread::Builder::new()
             .name("hotkey-listener".to_string())
@@ -151,9 +203,11 @@ impl HotkeyController {
                 };
 
                 let mut registered_ids = Vec::new();
+                let mut conflicts: Vec<(String, String)> = Vec::new();
                 let mut reg_save = None;
                 let mut reg_record = None;
                 let mut reg_overlay = None;
+                let mut reg_mic_mute = None;
 
                 if let Some(hk) = save_hk {
                     if manager.register(hk).is_ok() {
@@ -161,7 +215,11 @@ impl HotkeyController {
                         registered_ids.push(hk.id());
                         reg_save = Some(hk);
                     } else {
-                        warn!(hotkey = %save_str, "Failed to register save hotkey");
+                        warn!(
+                            hotkey = %save_str,
+                            "Global save hotkey is already occupied by another program (e.g. NVIDIA ShadowPlay / AMD Adrenalin)"
+                        );
+                        conflicts.push(("Сохранить откат".to_string(), save_str.clone()));
                     }
                 }
                 if let Some(hk) = record_hk {
@@ -171,7 +229,11 @@ impl HotkeyController {
                             registered_ids.push(hk.id());
                             reg_record = Some(hk);
                         } else {
-                            warn!(hotkey = %record_str, "Failed to register direct-record hotkey");
+                            warn!(
+                                hotkey = %record_str,
+                                "Global direct-record hotkey is already occupied by another program"
+                            );
+                            conflicts.push(("Прямая запись".to_string(), record_str.clone()));
                         }
                     }
                 }
@@ -182,18 +244,38 @@ impl HotkeyController {
                             registered_ids.push(hk.id());
                             reg_overlay = Some(hk);
                         } else {
-                            warn!(hotkey = %overlay_str, "Failed to register overlay hotkey");
+                            warn!(
+                                hotkey = %overlay_str,
+                                "Global overlay hotkey is already occupied by another program"
+                            );
+                            conflicts.push(("Быстрая панель".to_string(), overlay_str.clone()));
+                        }
+                    }
+                }
+                if let Some(hk) = mic_mute_hk {
+                    if !registered_ids.contains(&hk.id()) {
+                        if manager.register(hk).is_ok() {
+                            info!(hotkey = %mic_mute_str, "Global mic-mute hotkey registered");
+                            registered_ids.push(hk.id());
+                            reg_mic_mute = Some(hk);
+                        } else {
+                            warn!(
+                                hotkey = %mic_mute_str,
+                                "Global mic-mute hotkey is already occupied by another program"
+                            );
+                            conflicts.push(("Микрофон (Mute)".to_string(), mic_mute_str.clone()));
                         }
                     }
                 }
 
                 let tid = unsafe { GetCurrentThreadId() };
-                let _ = ready_tx.send(Ok(tid));
+                let _ = ready_tx.send(Ok((tid, conflicts)));
 
                 let receiver = GlobalHotKeyEvent::receiver();
                 let mut last_save: Option<Instant> = None;
                 let mut last_record: Option<Instant> = None;
                 let mut last_overlay: Option<Instant> = None;
+                let mut last_mic_mute: Option<Instant> = None;
                 let mut msg = MSG::default();
 
                 loop {
@@ -211,7 +293,10 @@ impl HotkeyController {
                             continue;
                         }
                         if Some(event.id) == reg_save.map(|h| h.id()) {
-                            if last_save.map(|t| t.elapsed() >= HOTKEY_DEBOUNCE).unwrap_or(true) {
+                            if last_save
+                                .map(|t| t.elapsed() >= SAVE_HOTKEY_DEBOUNCE)
+                                .unwrap_or(true)
+                            {
                                 last_save = Some(Instant::now());
                                 on_save();
                             }
@@ -226,21 +311,35 @@ impl HotkeyController {
                                 last_overlay = Some(Instant::now());
                                 on_overlay();
                             }
+                        } else if Some(event.id) == reg_mic_mute.map(|h| h.id()) {
+                            if last_mic_mute
+                                .map(|t| t.elapsed() >= HOTKEY_DEBOUNCE)
+                                .unwrap_or(true)
+                            {
+                                last_mic_mute = Some(Instant::now());
+                                on_mic_mute();
+                            }
                         }
                     }
                 }
 
-                for hk in [reg_save, reg_record, reg_overlay].into_iter().flatten() {
+                for hk in [reg_save, reg_record, reg_overlay, reg_mic_mute]
+                    .into_iter()
+                    .flatten()
+                {
                     let _ = manager.unregister(hk);
                 }
             })
             .context("Failed to spawn hotkey listener thread")?;
 
         match ready_rx.recv() {
-            Ok(Ok(tid)) => Ok(Self {
-                win32_thread_id: tid,
-                join_handle: Some(handle),
-            }),
+            Ok(Ok((tid, conflicts))) => Ok((
+                Self {
+                    win32_thread_id: tid,
+                    join_handle: Some(handle),
+                },
+                conflicts,
+            )),
             Ok(Err(err)) => {
                 let _ = handle.join();
                 Err(err)
@@ -269,12 +368,7 @@ pub fn run_tray_ui(
     config_path: PathBuf,
     engine: Arc<ReplayEngine>,
 ) -> Result<()> {
-    let (rgba, icon_w, icon_h) = generate_icon_rgba(32);
-    let window_icon = egui::IconData {
-        rgba: rgba.clone(),
-        width: icon_w,
-        height: icon_h,
-    };
+    let (window_icon, tray_rgba, tray_w, tray_h, brand_logo_image) = load_embedded_brand_icons();
 
     let (scr_w, scr_h) = unsafe {
         (
@@ -303,14 +397,20 @@ pub fn run_tray_ui(
         options,
         Box::new(move |cc| {
             configure_fonts_and_theme(&cc.egui_ctx);
+            let brand_logo_tex = cc.egui_ctx.load_texture(
+                "brand_logo_icon",
+                brand_logo_image,
+                egui::TextureOptions::LINEAR,
+            );
             let app = ReplayApp::new(
                 cc.egui_ctx.clone(),
                 initial_config,
                 config_path,
                 engine,
-                rgba,
-                icon_w,
-                icon_h,
+                tray_rgba,
+                tray_w,
+                tray_h,
+                brand_logo_tex,
             );
             Ok(Box::new(app))
         }),
@@ -326,6 +426,8 @@ struct ReplayApp {
     draft: AppConfig,
     output_dir_text: String,
     custom_sound_path_text: String,
+    custom_res_w: u32,
+    custom_res_h: u32,
     duration_unit: DurationUnit,
     active_tab: NavTab,
     binding_hotkey: Option<BindingTarget>,
@@ -336,9 +438,12 @@ struct ReplayApp {
     default_mic_hands_free: bool,
     available_windows: Vec<WindowInfo>,
     recent_replays: Vec<RecentReplay>,
+    clip_meta_cache: ClipMetaCache,
+    brand_logo_tex: egui::TextureHandle,
     cmd_tx: mpsc::Sender<UiCommand>,
     cmd_rx: mpsc::Receiver<UiCommand>,
     hotkey_controller: Option<HotkeyController>,
+    hotkey_conflicts: Vec<(String, String)>,
     overlay: Option<OverlayManager>,
     _tray_icon: Option<TrayIcon>,
     save_menu_item: Option<MenuItem>,
@@ -353,6 +458,7 @@ struct ReplayApp {
 }
 
 impl ReplayApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: egui::Context,
         config: AppConfig,
@@ -361,6 +467,7 @@ impl ReplayApp {
         icon_rgba: Vec<u8>,
         icon_w: u32,
         icon_h: u32,
+        brand_logo_tex: egui::TextureHandle,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
         let microphones = enumerate_microphones();
@@ -369,7 +476,9 @@ impl ReplayApp {
         let default_output_hands_free = default_device_is_hands_free(false);
         let default_mic_hands_free = default_device_is_hands_free(true);
         let available_windows = enumerate_windows();
-        let recent_replays = scan_recent_replays(&config.resolved_output_dir(), 5);
+        let mut clip_meta_cache = ClipMetaCache::new();
+        let recent_replays =
+            scan_recent_replays(&config.resolved_output_dir(), 5, &mut clip_meta_cache);
 
         let (ov_action_tx, ov_action_rx) = mpsc::channel::<OverlayAction>();
         let overlay = match OverlayManager::start(ov_action_tx) {
@@ -420,6 +529,15 @@ impl ReplayApp {
             }));
         }
 
+        {
+            let tx = cmd_tx.clone();
+            let egui_ctx = ctx.clone();
+            engine.set_on_save_error_callback(Arc::new(move |err_msg| {
+                let _ = tx.send(UiCommand::ReplaySaveFailed(err_msg));
+                egui_ctx.request_repaint();
+            }));
+        }
+
         let (tray_icon, save_menu_item, toggle_menu_item) = setup_tray(
             &ctx,
             &cmd_tx,
@@ -430,7 +548,11 @@ impl ReplayApp {
             icon_h,
         );
 
-        let hotkey_controller = Self::spawn_hotkeys(&config, &cmd_tx, &ctx);
+        let (hotkey_controller, hotkey_conflicts) = Self::spawn_hotkeys(&config, &cmd_tx, &ctx);
+        let (custom_res_w, custom_res_h) = match config.output_resolution {
+            OutputResolution::Custom { width, height } => (width, height),
+            _ => (1280, 960),
+        };
         let output_dir_text = config.output_dir.to_string_lossy().to_string();
         let custom_sound_path_text = config
             .save_sound_custom_path
@@ -451,6 +573,8 @@ impl ReplayApp {
             draft: config,
             output_dir_text,
             custom_sound_path_text,
+            custom_res_w,
+            custom_res_h,
             duration_unit,
             active_tab: NavTab::Home,
             binding_hotkey: None,
@@ -461,9 +585,12 @@ impl ReplayApp {
             default_mic_hands_free,
             available_windows,
             recent_replays,
+            clip_meta_cache,
+            brand_logo_tex,
             cmd_tx,
             cmd_rx,
             hotkey_controller,
+            hotkey_conflicts,
             overlay,
             _tray_icon: tray_icon,
             save_menu_item,
@@ -482,7 +609,7 @@ impl ReplayApp {
         cfg: &AppConfig,
         cmd_tx: &mpsc::Sender<UiCommand>,
         ctx: &egui::Context,
-    ) -> Option<HotkeyController> {
+    ) -> (Option<HotkeyController>, Vec<(String, String)>) {
         let tx_save = cmd_tx.clone();
         let ctx_save = ctx.clone();
         let on_save = Arc::new(move || {
@@ -504,18 +631,27 @@ impl ReplayApp {
             ctx_ov.request_repaint();
         });
 
+        let tx_mic = cmd_tx.clone();
+        let ctx_mic = ctx.clone();
+        let on_mic_mute = Arc::new(move || {
+            let _ = tx_mic.send(UiCommand::ToggleMicMute);
+            ctx_mic.request_repaint();
+        });
+
         match HotkeyController::start(
             &cfg.hotkey,
             &cfg.record_hotkey,
             &cfg.overlay_hotkey,
+            &cfg.mic_mute_hotkey,
             on_save,
             on_record,
             on_overlay,
+            on_mic_mute,
         ) {
-            Ok(ctrl) => Some(ctrl),
+            Ok((ctrl, conflicts)) => (Some(ctrl), conflicts),
             Err(err) => {
                 warn!(error = %err, "Failed to initialize global hotkey listener");
-                None
+                (None, Vec::new())
             }
         }
     }
@@ -547,8 +683,11 @@ impl ReplayApp {
                     self.default_output_hands_free = default_device_is_hands_free(false);
                     self.default_mic_hands_free = default_device_is_hands_free(true);
                     self.available_windows = enumerate_windows();
-                    self.recent_replays =
-                        scan_recent_replays(&self.active_config.resolved_output_dir(), 5);
+                    self.recent_replays = scan_recent_replays(
+                        &self.active_config.resolved_output_dir(),
+                        5,
+                        &mut self.clip_meta_cache,
+                    );
                     self.window_visible = true;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -563,11 +702,30 @@ impl ReplayApp {
                 }
                 UiCommand::ReplaySaved(info) => {
                     info!(path = %info.path.display(), "UI notified of saved clip");
-                    self.recent_replays =
-                        scan_recent_replays(&self.active_config.resolved_output_dir(), 5);
+                    self.recent_replays = scan_recent_replays(
+                        &self.active_config.resolved_output_dir(),
+                        5,
+                        &mut self.clip_meta_cache,
+                    );
+                    self.ui_feedback = Some((
+                        format!(
+                            "{} ({:.1} МБ)",
+                            if info.is_direct_recording {
+                                "Запись сохранена"
+                            } else {
+                                "Откат сохранён"
+                            },
+                            info.size_mb
+                        ),
+                        false,
+                    ));
                     if let Some(ref ov) = self.overlay {
                         let st = self.engine.status();
-                        ov.update_state(st.is_recording, st.is_direct_recording, self.engine.is_mic_muted());
+                        ov.update_state(
+                            st.is_recording,
+                            st.is_direct_recording,
+                            self.engine.is_mic_muted(),
+                        );
                         let title = if info.is_direct_recording {
                             "Запись сохранена"
                         } else {
@@ -579,6 +737,14 @@ impl ReplayApp {
                             format!("{dur_label} • {:.1} МБ", info.size_mb),
                             ToastKind::Saved,
                         );
+                    }
+                }
+                UiCommand::ReplaySaveFailed(reason) => {
+                    warn!(reason = %reason, "UI notified of replay save failure");
+                    self.ui_feedback = Some((format!("Ошибка сохранения: {reason}"), true));
+                    if let Some(ref ov) = self.overlay {
+                        let short_reason: String = reason.chars().take(48).collect();
+                        ov.show_toast("Ошибка сохранения", short_reason, ToastKind::Error);
                     }
                 }
                 UiCommand::ToggleRecording => {
@@ -796,6 +962,12 @@ impl ReplayApp {
             self.ui_feedback = Some((format!("Некорректный хоткей оверлея: {err}"), true));
             return;
         }
+        if !new_cfg.mic_mute_hotkey.is_empty() {
+            if let Err(err) = parse_hotkey(&new_cfg.mic_mute_hotkey) {
+                self.ui_feedback = Some((format!("Некорректный хоткей микрофона: {err}"), true));
+                return;
+            }
+        }
 
         if let Err(err) = new_cfg.save_to(&self.config_path) {
             self.ui_feedback = Some((format!("Ошибка сохранения config.toml: {err}"), true));
@@ -813,9 +985,12 @@ impl ReplayApp {
         if new_cfg.hotkey != self.active_config.hotkey
             || new_cfg.record_hotkey != self.active_config.record_hotkey
             || new_cfg.overlay_hotkey != self.active_config.overlay_hotkey
+            || new_cfg.mic_mute_hotkey != self.active_config.mic_mute_hotkey
         {
             self.hotkey_controller.take();
-            self.hotkey_controller = Self::spawn_hotkeys(&new_cfg, &self.cmd_tx, &self.ctx);
+            let (ctrl, conflicts) = Self::spawn_hotkeys(&new_cfg, &self.cmd_tx, &self.ctx);
+            self.hotkey_controller = ctrl;
+            self.hotkey_conflicts = conflicts;
             if let Some(ref item) = self.save_menu_item {
                 item.set_text(format!("Сохранить откат ({})", new_cfg.hotkey));
             }
@@ -834,9 +1009,11 @@ impl ReplayApp {
             || new_cfg.bitrate_mbps != self.active_config.bitrate_mbps
             || new_cfg.codec != self.active_config.codec
             || new_cfg.capture_source != self.active_config.capture_source
+            || new_cfg.output_resolution != self.active_config.output_resolution
+            || new_cfg.scale_mode != self.active_config.scale_mode
             || new_cfg.capture_backend != self.active_config.capture_backend
-            || new_cfg.resolution_preset != self.active_config.resolution_preset
             || new_cfg.rate_control != self.active_config.rate_control
+            || new_cfg.quality_qp != self.active_config.quality_qp
             || new_cfg.gop_secs != self.active_config.gop_secs
             || new_cfg.color_range != self.active_config.color_range
             || new_cfg.latency_mode != self.active_config.latency_mode
@@ -870,7 +1047,11 @@ impl ReplayApp {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        self.recent_replays = scan_recent_replays(&new_cfg.resolved_output_dir(), 5);
+        self.recent_replays = scan_recent_replays(
+            &new_cfg.resolved_output_dir(),
+            5,
+            &mut self.clip_meta_cache,
+        );
 
         if needs_engine_restart && self.engine.is_running() {
             // Run engine.restart() on a dedicated short-lived background thread so the eframe/egui
@@ -932,6 +1113,7 @@ impl ReplayApp {
                         BindingTarget::SaveReplay => self.draft.hotkey = combo,
                         BindingTarget::DirectRecord => self.draft.record_hotkey = combo,
                         BindingTarget::OverlayPanel => self.draft.overlay_hotkey = combo,
+                        BindingTarget::MicMute => self.draft.mic_mute_hotkey = combo,
                     }
                     self.binding_hotkey = None;
                     return;
@@ -959,10 +1141,16 @@ impl eframe::App for ReplayApp {
         }
 
         // Never schedule periodic repaints when hidden in tray or minimized (0% CPU/GPU).
-        // When open, cap background refresh to 100 ms (10 FPS) for minimal GPU usage.
+        // When open, refresh at 50 ms ONLY on the Audio tab (live VU-meters), and 250 ms on
+        // Home / Video / Overlay tabs for minimal idle CPU/GPU usage.
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if self.window_visible && !is_minimized && !self.exiting {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            let interval = if self.active_tab == NavTab::Audio {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            ctx.request_repaint_after(interval);
         }
     }
 
@@ -994,17 +1182,16 @@ impl eframe::App for ReplayApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
-                    let p = ui.painter();
-                    p.circle_filled(rect.center(), 11.0, BG_ELEVATED);
-                    p.circle_stroke(rect.center(), 10.5, Stroke::new(1.4, BORDER_SUBTLE));
-                    p.circle_filled(rect.center(), 4.6, ACCENT_RED);
+                    let logo_img = egui::Image::new(&self.brand_logo_tex)
+                        .fit_to_exact_size(Vec2::splat(26.0))
+                        .corner_radius(CornerRadius::same(6));
+                    ui.add(logo_img);
 
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new("rust-replay")
+                            .family(semibold_family())
                             .size(16.0)
-                            .strong()
                             .color(TEXT_PRIMARY),
                     );
                 });
@@ -1015,7 +1202,7 @@ impl eframe::App for ReplayApp {
                     .fill(BG_CARD)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(10, 8))
+                    .inner_margin(Margin::symmetric(10, 9))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -1029,14 +1216,21 @@ impl eframe::App for ReplayApp {
                             let (r, _) =
                                 ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 4.0, dot);
-                            ui.label(RichText::new(txt).size(12.0).strong().color(dot));
+                            ui.label(
+                                RichText::new(txt)
+                                    .family(semibold_family())
+                                    .size(12.0)
+                                    .color(dot),
+                            );
                         });
+                        ui.add_space(2.0);
                         if status.is_recording && !status.active_codec.is_empty() {
                             ui.label(
                                 RichText::new(format!(
                                     "{} • {} FPS • ~{:.0} МБ",
                                     status.active_codec, status.fps, status.buffer_ram_mb
                                 ))
+                                .monospace()
                                 .size(11.0)
                                 .color(TEXT_SECONDARY),
                             );
@@ -1072,13 +1266,13 @@ impl eframe::App for ReplayApp {
 
         // ── 2. Anchored Bottom Footer Bar (never clips on right or bottom!) ──
         egui::Panel::bottom("footer_bar")
-            .exact_size(58.0)
+            .exact_size(60.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(BG_SIDEBAR)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(18, 10)),
+                    .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -1092,6 +1286,7 @@ impl eframe::App for ReplayApp {
                     } else if dirty {
                         ui.label(
                             RichText::new("Есть несохранённые изменения")
+                                .family(semibold_family())
                                 .size(12.0)
                                 .color(Color32::from_rgb(251, 191, 36)),
                         );
@@ -1103,6 +1298,7 @@ impl eframe::App for ReplayApp {
                                 self.active_config.record_hotkey,
                                 self.active_config.overlay_hotkey
                             ))
+                            .monospace()
                             .size(11.5)
                             .color(TEXT_MUTED),
                         );
@@ -1124,13 +1320,13 @@ impl eframe::App for ReplayApp {
 
                         let btn = egui::Button::new(
                             RichText::new(label)
-                                .size(13.0)
-                                .strong()
+                                .family(semibold_family())
+                                .size(12.5)
                                 .color(text_col),
                         )
                         .fill(fill)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(178.0, 34.0));
+                        .min_size(Vec2::new(182.0, 34.0));
 
                         if ui.add_enabled(can_apply, btn).clicked() {
                             self.apply_settings();
@@ -1180,6 +1376,30 @@ impl ReplayApp {
             "Мгновенные откаты, прямая запись и последние сохранённые клипы",
         );
 
+        if !self.hotkey_conflicts.is_empty() {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 105),
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for (action_name, hk) in &self.hotkey_conflicts {
+                        ui.label(
+                            RichText::new(format!(
+                                "Горячая клавиша {hk} ({action_name}) занята другой программой (например, ShadowPlay / Adrenalin) — переназначьте в разделе «Оверлей и Общие»"
+                            ))
+                            .size(12.0)
+                            .color(Color32::from_rgb(252, 211, 77)),
+                        );
+                    }
+                });
+            ui.add_space(10.0);
+        }
+
         card(ui, |ui| {
             let max_secs = self.active_config.buffer_secs.max(1) as f64;
             let fill_ratio = if status.is_recording {
@@ -1201,21 +1421,21 @@ impl ReplayApp {
                 };
                 ui.label(
                     RichText::new(headline)
+                        .family(semibold_family())
                         .size(15.5)
-                        .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if status.is_recording {
                         ui.label(
                             RichText::new(format!(
-                                "{:.1} с / {} с  •  {:.1} МБ RAM",
+                                "{:5.1} с / {} с  •  {:5.1} МБ RAM",
                                 status.buffered_secs,
                                 self.active_config.buffer_secs,
                                 status.buffer_ram_mb
                             ))
-                            .size(12.5)
-                            .strong()
+                            .monospace()
+                            .size(12.0)
                             .color(if status.is_direct_recording {
                                 ACCENT_RED
                             } else {
@@ -1226,17 +1446,9 @@ impl ReplayApp {
                 });
             });
 
-            ui.add_space(7.0);
-            draw_buffer_progress_bar(
-                ui,
-                fill_ratio,
-                if status.is_direct_recording {
-                    ACCENT_RED
-                } else {
-                    ACCENT_BLUE
-                },
-            );
-            ui.add_space(7.0);
+            ui.add_space(8.0);
+            draw_buffer_progress_bar(ui, fill_ratio, status.is_direct_recording);
+            ui.add_space(8.0);
 
             let detail = if status.is_recording {
                 let mic_desc = if !status.mic_active {
@@ -1265,7 +1477,34 @@ impl ReplayApp {
             } else {
                 "Нажмите «Возобновить», чтобы снова писать буфер в RAM".to_string()
             };
-            ui.label(RichText::new(detail).size(12.0).color(TEXT_SECONDARY));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(detail).size(12.0).color(TEXT_SECONDARY));
+                if status.is_recording && status.mic_active {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let muted = self.engine.is_mic_muted();
+                        let (lbl, fill, col) = if muted {
+                            (
+                                "Микрофон: Выкл",
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 28),
+                                Color32::from_rgb(248, 113, 113),
+                            )
+                        } else {
+                            (
+                                "Микрофон: Вкл",
+                                Color32::from_rgba_unmultiplied(34, 197, 94, 24),
+                                Color32::from_rgb(74, 222, 128),
+                            )
+                        };
+                        let btn = egui::Button::new(RichText::new(lbl).size(11.5).strong().color(col))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, col.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            let _ = self.cmd_tx.send(UiCommand::ToggleMicMute);
+                        }
+                    });
+                }
+            });
 
             ui.add_space(13.0);
 
@@ -1278,12 +1517,12 @@ impl ReplayApp {
                     &format!("Сохранить откат ({})", self.active_config.hotkey),
                     ACCENT_RED,
                     Color32::WHITE,
-                    status.is_recording,
+                    status.is_recording && !self.engine.is_saving(),
                     196.0,
                 )
                 .clicked()
                 {
-                    self.engine.save_replay();
+                    let _ = self.engine.save_replay();
                 }
 
                 let (rec_icon, rec_label, rec_fill) = if status.is_direct_recording {
@@ -1384,21 +1623,60 @@ impl ReplayApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Последние откаты и записи")
-                    .size(14.5)
-                    .strong()
+                    .family(semibold_family())
+                    .size(15.0)
                     .color(TEXT_PRIMARY),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Обновить").clicked() {
-                    self.recent_replays =
-                        scan_recent_replays(&self.active_config.resolved_output_dir(), 5);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let refresh_btn = egui::Button::new(
+                    RichText::new("Обновить").size(12.0).color(TEXT_SECONDARY),
+                )
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(Vec2::new(78.0, 28.0));
+                if ui.add(refresh_btn).clicked() {
+                    self.recent_replays = scan_recent_replays(
+                        &self.active_config.resolved_output_dir(),
+                        5,
+                        &mut self.clip_meta_cache,
+                    );
+                }
+
+                if let Some(latest) = self.recent_replays.first() {
+                    let latest_path = latest.path.clone();
+                    let latest_tip = match &latest.meta_tooltip {
+                        Some(m) => format!("{} ({m})", latest.filename),
+                        None => latest.filename.clone(),
+                    };
+                    let open_latest_btn = egui::Button::new(
+                        RichText::new("Открыть последний клип")
+                            .family(semibold_family())
+                            .size(12.0)
+                            .color(Color32::from_rgb(219, 234, 254)),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(59, 130, 246, 36))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(59, 130, 246, 130),
+                    ))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(172.0, 28.0));
+                    if ui
+                        .add(open_latest_btn)
+                        .on_hover_text(latest_tip)
+                        .clicked()
+                    {
+                        open_file_with_default_app(&latest_path);
+                    }
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
-        card(ui, |ui| {
-            if self.recent_replays.is_empty() {
+        if self.recent_replays.is_empty() {
+            card(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
                         "Клипов пока нет. Нажмите {} (откат) или {} (запись) во время игры.",
@@ -1407,100 +1685,153 @@ impl ReplayApp {
                     .size(12.5)
                     .color(TEXT_SECONDARY),
                 );
-            } else {
-                let items = self.recent_replays.clone();
-                for (idx, clip) in items.iter().enumerate() {
-                    if idx > 0 {
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                    }
-                    let game_tag = extract_game_badge(&clip.filename);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                draw_game_badge(ui, game_tag);
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(&clip.filename)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
+            });
+        } else {
+            let items = self.recent_replays.clone();
+            for (idx, clip) in items.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(6.0);
+                }
+                let game_tag = extract_game_badge(&clip.filename);
+                let row_id = ui.make_persistent_id(("clip_row", &clip.path));
+                let row_hovered = ui.ctx().data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
+                let row_fill = if row_hovered { BG_ELEVATED } else { BG_CARD };
+                let row_stroke = if row_hovered {
+                    Stroke::new(1.0, Color32::from_rgb(56, 66, 82))
+                } else {
+                    Stroke::new(1.0, BORDER_SUBTLE)
+                };
+
+                let frame_resp = Frame::new()
+                    .fill(row_fill)
+                    .stroke(row_stroke)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(13, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    draw_game_badge(ui, game_tag);
+                                    ui.add_space(5.0);
+                                    ui.label(
+                                        RichText::new(&clip.filename)
+                                            .family(semibold_family())
+                                            .size(13.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                let sub_text = if let Some(ref meta) = clip.meta_tooltip {
+                                    format!(
+                                        "{}  •  {:.1} МБ  •  {}",
+                                        clip.timestamp_label, clip.size_mb, meta
+                                    )
+                                } else {
+                                    format!(
+                                        "{}  •  {:.1} МБ",
+                                        clip.timestamp_label, clip.size_mb
+                                    )
+                                };
+                                let lbl_resp = ui.label(
+                                    RichText::new(sub_text)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(TEXT_SECONDARY),
                                 );
+                                if let Some(ref meta) = clip.meta_tooltip {
+                                    lbl_resp.on_hover_text(meta);
+                                }
                             });
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  •  {:.1} МБ",
-                                    clip.timestamp_label, clip.size_mb
-                                ))
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
-                            );
-                        });
 
-                        let is_copied = self
-                            .copied_clip_feedback
-                            .as_ref()
-                            .is_some_and(|(p, t)| p == &clip.path && t.elapsed() < Duration::from_secs(2));
+                            let is_copied = self
+                                .copied_clip_feedback
+                                .as_ref()
+                                .is_some_and(|(p, t)| {
+                                    p == &clip.path && t.elapsed() < Duration::from_secs(2)
+                                });
 
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
 
-                            if clip_trash_button(ui)
-                                .on_hover_text("Удалить в корзину Windows")
-                                .clicked()
-                            {
-                                match delete_file_to_recycle_bin(&clip.path) {
-                                    Ok(()) => {
-                                        self.recent_replays = scan_recent_replays(
-                                            &self.active_config.resolved_output_dir(),
-                                            5,
-                                        );
-                                        self.ui_feedback =
-                                            Some(("Клип перемещён в корзину".to_string(), false));
-                                    }
-                                    Err(err) => {
-                                        warn!(error = %err, "Failed to move clip to Recycle Bin");
-                                        self.ui_feedback =
-                                            Some((format!("Ошибка удаления: {err}"), true));
-                                    }
-                                }
-                            }
-
-                            if clip_copy_button(ui, is_copied)
-                                .on_hover_text("Копировать файл в буфер (Ctrl+V в Discord / Telegram)")
-                                .clicked()
-                            {
-                                match copy_file_to_clipboard(&clip.path) {
-                                    Ok(()) => {
-                                        self.copied_clip_feedback =
-                                            Some((clip.path.clone(), Instant::now()));
-                                        self.ui_feedback = Some((
-                                            "Скопировано! Нажмите Ctrl+V в Discord или Telegram"
-                                                .to_string(),
-                                            false,
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        warn!(error = %err, "Failed to copy clip file to clipboard");
-                                        self.ui_feedback =
-                                            Some((format!("Ошибка копирования: {err}"), true));
+                                if clip_trash_button(ui)
+                                    .on_hover_text("Удалить в корзину Windows")
+                                    .clicked()
+                                {
+                                    match delete_file_to_recycle_bin(&clip.path) {
+                                        Ok(()) => {
+                                            self.recent_replays = scan_recent_replays(
+                                                &self.active_config.resolved_output_dir(),
+                                                5,
+                                                &mut self.clip_meta_cache,
+                                            );
+                                            self.ui_feedback = Some((
+                                                "Клип перемещён в корзину".to_string(),
+                                                false,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                "Failed to move clip to Recycle Bin"
+                                            );
+                                            self.ui_feedback = Some((
+                                                format!("Ошибка удаления: {err}"),
+                                                true,
+                                            ));
+                                        }
                                     }
                                 }
-                            }
 
-                            if ui.button("Папка").on_hover_text("Показать файл в проводнике").clicked() {
-                                reveal_file_in_explorer(&clip.path);
-                            }
-                            if ui.button("Открыть").clicked() {
-                                open_file_with_default_app(&clip.path);
-                            }
+                                if clip_copy_button(ui, is_copied)
+                                    .on_hover_text(
+                                        "Копировать файл в буфер (Ctrl+V в Discord / Telegram)",
+                                    )
+                                    .clicked()
+                                {
+                                    match copy_file_to_clipboard(&clip.path) {
+                                        Ok(()) => {
+                                            self.copied_clip_feedback =
+                                                Some((clip.path.clone(), Instant::now()));
+                                            self.ui_feedback = Some((
+                                                "Скопировано! Нажмите Ctrl+V в Discord или Telegram"
+                                                    .to_string(),
+                                                false,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                "Failed to copy clip file to clipboard"
+                                            );
+                                            self.ui_feedback = Some((
+                                                format!("Ошибка копирования: {err}"),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+
+                                if clip_subtle_button(ui, "Папка", 58.0)
+                                    .on_hover_text("Показать файл в проводнике")
+                                    .clicked()
+                                {
+                                    reveal_file_in_explorer(&clip.path);
+                                }
+                                if clip_subtle_button(ui, "Открыть", 68.0).clicked() {
+                                    open_file_with_default_app(&clip.path);
+                                }
+                            });
                         });
-                    });
+                    })
+                    .response;
+
+                let is_now_hovered = ui.rect_contains_pointer(frame_resp.rect);
+                if is_now_hovered != row_hovered {
+                    ui.ctx().data_mut(|d| d.insert_temp(row_id, is_now_hovered));
                 }
             }
-        });
+        }
     }
 
     fn render_video_tab(&mut self, ui: &mut egui::Ui) {
@@ -1517,34 +1848,60 @@ impl ReplayApp {
             ui.add_space(6.0);
 
             ui.columns(3, |cols| {
+                let is_compact = self.draft.rate_control == RateControlMode::Quality
+                    && self.draft.quality_qp >= 28
+                    && self.draft.fps == 60
+                    && self.draft.output_resolution == OutputResolution::P1080;
                 preset_chip(
                     &mut cols[0],
-                    "Лёгкий",
-                    "60 FPS • 12 Мбит/с",
-                    self.draft.fps == 60 && self.draft.bitrate_mbps == 12,
+                    "Компактный",
+                    "Discord • 1080p • 60 FPS • QP 29",
+                    is_compact,
                     || {
+                        self.draft.output_resolution = OutputResolution::P1080;
                         self.draft.fps = 60;
-                        self.draft.bitrate_mbps = 12;
+                        self.draft.rate_control = RateControlMode::Quality;
+                        self.draft.quality_qp = 29;
+                        self.draft.bitrate_mbps = 10;
+                        self.draft.gop_secs = 2;
+                        self.draft.audio_bitrate_kbps = 192;
                     },
                 );
+
+                let is_balanced = self.draft.rate_control == RateControlMode::Quality
+                    && (23..=27).contains(&self.draft.quality_qp)
+                    && self.draft.fps == 60
+                    && !is_compact;
                 preset_chip(
                     &mut cols[1],
-                    "Сбалансированный",
-                    "60 FPS • 22 Мбит/с",
-                    self.draft.fps == 60 && self.draft.bitrate_mbps == 22,
+                    "Баланс (рекомендуется)",
+                    "60 FPS • QP 25 • оптим. вес",
+                    is_balanced,
                     || {
                         self.draft.fps = 60;
-                        self.draft.bitrate_mbps = 22;
+                        self.draft.rate_control = RateControlMode::Quality;
+                        self.draft.quality_qp = 25;
+                        self.draft.bitrate_mbps = 18;
+                        self.draft.gop_secs = 2;
+                        self.draft.audio_bitrate_kbps = 192;
                     },
                 );
+
+                let is_max = self.draft.fps == 120
+                    && self.draft.quality_qp <= 21
+                    && self.draft.bitrate_mbps >= 32;
                 preset_chip(
                     &mut cols[2],
-                    "Максимальный",
-                    "120 FPS • 38 Мбит/с",
-                    self.draft.fps == 120 && self.draft.bitrate_mbps == 38,
+                    "Максимум",
+                    "120 FPS • QP 20 • 256 кбит/с",
+                    is_max,
                     || {
                         self.draft.fps = 120;
-                        self.draft.bitrate_mbps = 38;
+                        self.draft.rate_control = RateControlMode::Quality;
+                        self.draft.quality_qp = 20;
+                        self.draft.bitrate_mbps = 36;
+                        self.draft.gop_secs = 2;
+                        self.draft.audio_bitrate_kbps = 256;
                     },
                 );
             });
@@ -1718,6 +2075,131 @@ impl ReplayApp {
                     });
                     ui.end_row();
 
+                    ui.label("Разрешение записи");
+                    ui.vertical(|ui| {
+                        let current_label = self.draft.output_resolution.label();
+                        let custom_selected =
+                            matches!(self.draft.output_resolution, OutputResolution::Custom { .. });
+
+                        egui::ComboBox::from_id_salt("video_output_res_combo")
+                            .selected_text(current_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for preset in [
+                                    OutputResolution::Native,
+                                    OutputResolution::P720,
+                                    OutputResolution::P1080,
+                                    OutputResolution::P1440,
+                                    OutputResolution::P2160,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.draft.output_resolution,
+                                        preset,
+                                        preset.label(),
+                                    );
+                                }
+                                let (cw, ch) = OutputResolution::clamp_even(
+                                    self.custom_res_w,
+                                    self.custom_res_h,
+                                );
+                                if ui
+                                    .selectable_label(custom_selected, format!("Своё (Custom — {cw}x{ch})"))
+                                    .clicked()
+                                {
+                                    self.custom_res_w = cw;
+                                    self.custom_res_h = ch;
+                                    self.draft.output_resolution = OutputResolution::Custom {
+                                        width: cw,
+                                        height: ch,
+                                    };
+                                }
+                            });
+
+                        if let OutputResolution::Custom {
+                            ref mut width,
+                            ref mut height,
+                        } = self.draft.output_resolution
+                        {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Ширина:").size(12.0).color(TEXT_SECONDARY));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(width)
+                                            .range(OutputResolution::MIN_W..=OutputResolution::MAX_W)
+                                            .speed(2.0),
+                                    )
+                                    .changed()
+                                {
+                                    let (w, h) = OutputResolution::clamp_even(*width, *height);
+                                    *width = w;
+                                    *height = h;
+                                    self.custom_res_w = w;
+                                    self.custom_res_h = h;
+                                }
+                                ui.label(RichText::new("×  Высота:").size(12.0).color(TEXT_SECONDARY));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(height)
+                                            .range(OutputResolution::MIN_H..=OutputResolution::MAX_H)
+                                            .speed(2.0),
+                                    )
+                                    .changed()
+                                {
+                                    let (w, h) = OutputResolution::clamp_even(*width, *height);
+                                    *width = w;
+                                    *height = h;
+                                    self.custom_res_w = w;
+                                    self.custom_res_h = h;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("4:3 / пресеты:").size(11.0).color(TEXT_MUTED));
+                                for (pw, ph) in [(1280u32, 960u32), (1440, 1080), (1720, 1080)] {
+                                    let active = *width == pw && *height == ph;
+                                    if segment_pill(ui, active, &format!("{pw}x{ph}")).clicked() {
+                                        *width = pw;
+                                        *height = ph;
+                                        self.custom_res_w = pw;
+                                        self.custom_res_h = ph;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Масштабирование");
+                    ui.horizontal(|ui| {
+                        segmented_container(ui, |ui| {
+                            if segment_pill(
+                                ui,
+                                self.draft.scale_mode == ScaleMode::Stretch,
+                                ScaleMode::Stretch.label(),
+                            )
+                            .clicked()
+                            {
+                                self.draft.scale_mode = ScaleMode::Stretch;
+                            }
+                            if segment_pill(
+                                ui,
+                                self.draft.scale_mode == ScaleMode::Fit,
+                                ScaleMode::Fit.label(),
+                            )
+                            .clicked()
+                            {
+                                self.draft.scale_mode = ScaleMode::Fit;
+                            }
+                        });
+                        let mode_hint = match self.draft.scale_mode {
+                            ScaleMode::Stretch => "для 4:3 stretched (CS2 / Rust)",
+                            ScaleMode::Fit => "сохранять пропорции (чёрные полосы)",
+                        };
+                        ui.label(RichText::new(mode_hint).size(11.0).color(TEXT_MUTED));
+                    });
+                    ui.end_row();
+
                     ui.label("Частота кадров");
                     segmented_container(ui, |ui| {
                         for fps in [30u32, 60, 90, 120] {
@@ -1730,7 +2212,29 @@ impl ReplayApp {
                     });
                     ui.end_row();
 
-                    ui.label("Битрейт видео");
+                    if self.draft.rate_control == RateControlMode::Quality {
+                        ui.label("Качество сжатия (QP)");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.draft.quality_qp, 16..=35)
+                                    .prefix("QP "),
+                            );
+                            let qp_hint = match self.draft.quality_qp {
+                                16..=21 => "Максимум чёткости",
+                                22..=26 => "Баланс (рекомендуется)",
+                                _ => "Компактный (малый вес)",
+                            };
+                            ui.label(RichText::new(qp_hint).size(11.5).color(TEXT_MUTED));
+                        });
+                        ui.end_row();
+                    }
+
+                    let br_label = if self.draft.rate_control == RateControlMode::Quality {
+                        "Потолок битрейта"
+                    } else {
+                        "Битрейт видео"
+                    };
+                    ui.label(br_label);
                     ui.add(
                         egui::Slider::new(&mut self.draft.bitrate_mbps, 4..=50)
                             .suffix(" Мбит/с"),
@@ -1839,44 +2343,34 @@ impl ReplayApp {
                         });
                         ui.end_row();
 
-                        ui.label("Разрешение записи (GPU)");
-                        egui::ComboBox::from_id_salt("pro_res_combo")
-                            .selected_text(self.draft.resolution_preset.label())
-                            .width(230.0)
-                            .show_ui(ui, |ui| {
-                                for preset in [
-                                    ResolutionPreset::Native,
-                                    ResolutionPreset::P1080,
-                                    ResolutionPreset::P720,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.draft.resolution_preset,
-                                        preset,
-                                        preset.label(),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-
                         ui.label("Управление битрейтом");
                         segmented_container(ui, |ui| {
                             if segment_pill(
                                 ui,
-                                self.draft.rate_control == RateControlMode::Cbr,
-                                RateControlMode::Cbr.label(),
+                                self.draft.rate_control == RateControlMode::Quality,
+                                "Quality (CQP)",
                             )
                             .clicked()
                             {
-                                self.draft.rate_control = RateControlMode::Cbr;
+                                self.draft.rate_control = RateControlMode::Quality;
                             }
                             if segment_pill(
                                 ui,
                                 self.draft.rate_control == RateControlMode::Vbr,
-                                RateControlMode::Vbr.label(),
+                                "VBR",
                             )
                             .clicked()
                             {
                                 self.draft.rate_control = RateControlMode::Vbr;
+                            }
+                            if segment_pill(
+                                ui,
+                                self.draft.rate_control == RateControlMode::Cbr,
+                                "CBR",
+                            )
+                            .clicked()
+                            {
+                                self.draft.rate_control = RateControlMode::Cbr;
                             }
                         });
                         ui.end_row();
@@ -2611,6 +3105,27 @@ impl ReplayApp {
                     );
                     ui.end_row();
 
+                    ui.label("Микрофон (Вкл/Выкл)");
+                    ui.horizontal(|ui| {
+                        let label = if self.draft.mic_mute_hotkey.trim().is_empty() {
+                            "Не назначен (напр. Ctrl+M)"
+                        } else {
+                            self.draft.mic_mute_hotkey.as_str()
+                        };
+                        hotkey_bind_button(
+                            ui,
+                            label,
+                            self.binding_hotkey == Some(BindingTarget::MicMute),
+                            || self.binding_hotkey = Some(BindingTarget::MicMute),
+                        );
+                        if !self.draft.mic_mute_hotkey.trim().is_empty()
+                            && ui.small_button("Сброс").clicked()
+                        {
+                            self.draft.mic_mute_hotkey.clear();
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Папка для откатов");
                     ui.horizontal(|ui| {
                         ui.add(
@@ -2774,7 +3289,7 @@ impl ReplayApp {
             ui.separator();
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!("Версия rust-replay: v{}", env!("CARGO_PKG_VERSION")))
                         .size(12.5)
@@ -2805,6 +3320,44 @@ impl ReplayApp {
                         });
                 }
 
+                if ui
+                    .button("Скопировать лог")
+                    .on_hover_text("Копировать rust-replay.log в буфер (Ctrl+V в Discord / Telegram)")
+                    .clicked()
+                {
+                    let log_path = current_log_path();
+                    if log_path.exists() {
+                        match copy_file_to_clipboard(&log_path) {
+                            Ok(()) => {
+                                self.ui_feedback = Some((
+                                    "rust-replay.log скопирован! Нажмите Ctrl+V в Discord или Telegram"
+                                        .to_string(),
+                                    false,
+                                ));
+                            }
+                            Err(err) => {
+                                self.ui_feedback =
+                                    Some((format!("Ошибка копирования лога: {err}"), true));
+                            }
+                        }
+                    } else {
+                        self.ui_feedback = Some(("Файл rust-replay.log не найден".to_string(), true));
+                    }
+                }
+
+                if ui
+                    .button("Папка лога")
+                    .on_hover_text("Показать rust-replay.log в проводнике")
+                    .clicked()
+                {
+                    let log_path = current_log_path();
+                    if log_path.exists() {
+                        reveal_file_in_explorer(&log_path);
+                    } else if let Some(parent) = log_path.parent() {
+                        open_folder_in_explorer(parent);
+                    }
+                }
+
                 if let Some((ref msg, is_err)) = self.update_status {
                     ui.add_space(6.0);
                     let col = if is_err {
@@ -2821,28 +3374,69 @@ impl ReplayApp {
 
 // ── UI Building Blocks ──────────────────────────────────────────────────────────────────
 
+/// Muted-by-default compact action button for recent clip cards (brightens cleanly on hover).
+fn clip_subtle_button(ui: &mut egui::Ui, label: &str, min_w: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(min_w, 24.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if hovered {
+            Color32::from_rgb(40, 48, 62)
+        } else {
+            Color32::from_rgba_unmultiplied(28, 34, 43, 175)
+        };
+        let border = if hovered {
+            Color32::from_rgb(71, 85, 105)
+        } else {
+            Color32::from_rgba_unmultiplied(56, 65, 80, 120)
+        };
+        let text_col = if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY };
+
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            text_col,
+        );
+    }
+    resp
+}
+
 /// Compact vector-icon button for copying a clip file (`CF_HDROP`) directly into Discord/Telegram.
 fn clip_copy_button(ui: &mut egui::Ui, copied: bool) -> egui::Response {
     let label = if copied { "Скопировано!" } else { "Копировать" };
     let desired = Vec2::new(if copied { 108.0 } else { 98.0 }, 24.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
         let fill = if copied {
             Color32::from_rgb(22, 68, 44)
-        } else if resp.hovered() {
+        } else if hovered {
             Color32::from_rgb(40, 48, 62)
         } else {
-            BG_ELEVATED
+            Color32::from_rgba_unmultiplied(28, 34, 43, 175)
         };
         let stroke_col = if copied {
             Color32::from_rgb(74, 222, 128)
+        } else if hovered {
+            Color32::from_rgb(71, 85, 105)
         } else {
-            BORDER_SUBTLE
+            Color32::from_rgba_unmultiplied(56, 65, 80, 120)
         };
         let text_col = if copied {
             Color32::from_rgb(134, 239, 172)
-        } else {
+        } else if hovered {
             TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
         };
 
         let p = ui.painter();
@@ -2886,13 +3480,17 @@ fn clip_trash_button(ui: &mut egui::Ui) -> egui::Response {
         let fill = if hovered {
             Color32::from_rgb(76, 29, 36)
         } else {
-            BG_BASE
+            Color32::from_rgba_unmultiplied(28, 34, 43, 140)
         };
-        let border = if hovered { ACCENT_RED } else { BORDER_SUBTLE };
+        let border = if hovered {
+            ACCENT_RED
+        } else {
+            Color32::from_rgba_unmultiplied(56, 65, 80, 110)
+        };
         let icon_col = if hovered {
             Color32::from_rgb(252, 165, 165)
         } else {
-            TEXT_SECONDARY
+            TEXT_MUTED
         };
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(6), fill);
@@ -2938,16 +3536,17 @@ fn format_mm_ss(total_secs: u32) -> String {
 fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.label(
         RichText::new(title)
-            .size(19.0)
-            .strong()
+            .family(semibold_family())
+            .size(20.0)
             .color(Color32::from_rgb(241, 245, 249)),
     );
+    ui.add_space(2.0);
     ui.label(
         RichText::new(subtitle)
-            .size(12.0)
+            .size(12.5)
             .color(Color32::from_rgb(136, 148, 168)),
     );
-    ui.add_space(12.0);
+    ui.add_space(14.0);
 }
 
 fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -3060,21 +3659,50 @@ fn segment_pill(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Respons
     ui.add(btn)
 }
 
-fn draw_buffer_progress_bar(ui: &mut egui::Ui, ratio: f32, fill_color: Color32) {
+fn draw_buffer_progress_bar(ui: &mut egui::Ui, ratio: f32, is_live_recording: bool) {
     let width = ui.available_width().max(120.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(4), BG_BASE);
+    painter.rect_filled(rect, CornerRadius::same(5), BG_BASE);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(4),
+        CornerRadius::same(5),
         Stroke::new(1.0, BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
-    let filled_w = (rect.width() * ratio.clamp(0.0, 1.0)).max(0.0);
-    if filled_w >= 2.0 {
-        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(filled_w, rect.height()));
-        painter.rect_filled(fill_rect, CornerRadius::same(4), fill_color);
+    let inner = rect.shrink(1.0);
+    let filled_w = (inner.width() * ratio.clamp(0.0, 1.0)).max(0.0);
+    if filled_w >= 3.0 {
+        // Render a smooth horizontal gradient pill via layered slices (zero texture overhead).
+        let (c_start, c_end) = if is_live_recording {
+            (ACCENT_BRAND, ACCENT_RED)
+        } else {
+            (Color32::from_rgb(37, 99, 235), Color32::from_rgb(96, 165, 250))
+        };
+        let steps = 20usize;
+        let slice_w = filled_w / steps as f32;
+        for i in 0..steps {
+            let t = i as f32 / (steps - 1) as f32;
+            let col = Color32::from_rgb(
+                (c_start.r() as f32 + (c_end.r() as f32 - c_start.r() as f32) * t).round() as u8,
+                (c_start.g() as f32 + (c_end.g() as f32 - c_start.g() as f32) * t).round() as u8,
+                (c_start.b() as f32 + (c_end.b() as f32 - c_start.b() as f32) * t).round() as u8,
+            );
+            let x0 = inner.left() + i as f32 * slice_w;
+            let x1 = if i + 1 == steps {
+                inner.left() + filled_w
+            } else {
+                x0 + slice_w + 0.7
+            };
+            let seg = Rect::from_min_max(Pos2::new(x0, inner.top()), Pos2::new(x1, inner.bottom()));
+            let cr = CornerRadius {
+                nw: if i == 0 { 4 } else { 0 },
+                sw: if i == 0 { 4 } else { 0 },
+                ne: if i + 1 == steps { 4 } else { 0 },
+                se: if i + 1 == steps { 4 } else { 0 },
+            };
+            painter.rect_filled(seg, cr, col);
+        }
     }
 }
 
@@ -3297,9 +3925,9 @@ fn nav_item(ui: &mut egui::Ui, current: &mut NavTab, tab: NavTab, label: &str) {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
 
     let fill = if selected {
-        Color32::from_rgba_unmultiplied(59, 130, 246, 36)
+        Color32::from_rgb(27, 34, 52) // #1b2234 soft modern active fill
     } else if resp.hovered() {
-        Color32::from_rgb(20, 25, 34)
+        Color32::from_rgb(20, 25, 35)
     } else {
         Color32::TRANSPARENT
     };
@@ -3310,31 +3938,32 @@ fn nav_item(ui: &mut egui::Ui, current: &mut NavTab, tab: NavTab, label: &str) {
     } else {
         TEXT_SECONDARY
     };
-    let icon_col = if selected { ACCENT_BLUE } else { text_col };
+    let icon_col = if selected { ACCENT_BRAND } else { text_col };
 
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), fill);
     if selected {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(59, 130, 246, 120)),
-            egui::StrokeKind::Inside,
+        // Sleek 3 px vertical neon-orange accent indicator bar on the left edge (Win11 / Linear style)
+        let accent_bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 3.0, rect.top() + 7.0),
+            Pos2::new(rect.left() + 6.0, rect.bottom() - 7.0),
         );
+        painter.rect_filled(accent_bar, CornerRadius::same(2), ACCENT_BRAND);
     }
 
     let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 19.0, rect.center().y),
+        Pos2::new(rect.left() + 21.0, rect.center().y),
         Vec2::splat(15.0),
     );
     draw_nav_icon(painter, icon_rect, tab, icon_col);
 
-    let galley = painter.layout_no_wrap(
-        label.to_string(),
-        egui::FontId::proportional(13.0),
-        text_col,
-    );
-    let text_pos = Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5);
+    let font_id = if selected {
+        egui::FontId::new(13.0, semibold_family())
+    } else {
+        egui::FontId::proportional(13.0)
+    };
+    let galley = painter.layout_no_wrap(label.to_string(), font_id, text_col);
+    let text_pos = Pos2::new(rect.left() + 36.0, rect.center().y - galley.size().y * 0.5);
     painter.galley(text_pos, galley, text_col);
 
     if resp.clicked() {
@@ -3645,10 +4274,21 @@ fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {
     })
 }
 
-fn scan_recent_replays(dir: &Path, limit: usize) -> Vec<RecentReplay> {
+fn current_log_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("rust-replay.log")))
+        .unwrap_or_else(|| PathBuf::from("rust-replay.log"))
+}
+
+fn scan_recent_replays(
+    dir: &Path,
+    limit: usize,
+    meta_cache: &mut ClipMetaCache,
+) -> Vec<RecentReplay> {
     let mut files = collect_mp4_files(dir);
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    files
+    let recent: Vec<RecentReplay> = files
         .into_iter()
         .take(limit)
         .map(|(modified, size, path)| {
@@ -3657,28 +4297,96 @@ fn scan_recent_replays(dir: &Path, limit: usize) -> Vec<RecentReplay> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            let cache_key = (path.clone(), size, modified);
+            let meta_tooltip = if let Some(cached) = meta_cache.get(&cache_key) {
+                cached.clone()
+            } else {
+                let parsed = peek_mp4_metadata(&path)
+                    .map(|m| m.summary_label())
+                    .filter(|s| !s.is_empty());
+                if meta_cache.len() > 128 {
+                    meta_cache.clear();
+                }
+                meta_cache.insert(cache_key, parsed.clone());
+                parsed
+            };
             RecentReplay {
                 path,
                 filename,
                 timestamp_label: dt.format("%d.%m.%Y %H:%M:%S").to_string(),
                 size_mb: size as f64 / (1024.0 * 1024.0),
+                meta_tooltip,
             }
         })
-        .collect()
+        .collect();
+    recent
 }
 
 fn configure_fonts_and_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    if let Ok(segoe_bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert(
-            "segoe_ui".to_string(),
-            Arc::new(FontData::from_owned(segoe_bytes)),
-        );
-        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-            prop.insert(0, "segoe_ui".to_string());
-        }
+
+    // Embed Inter Regular & SemiBold (full Latin + Cyrillic) directly into the binary.
+    fonts.font_data.insert(
+        "inter_regular".to_string(),
+        Arc::new(FontData::from_static(INTER_REGULAR_TTF)),
+    );
+    fonts.font_data.insert(
+        "inter_semibold".to_string(),
+        Arc::new(FontData::from_static(INTER_SEMIBOLD_TTF)),
+    );
+
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.insert(0, "inter_regular".to_string());
     }
+
+    // Dedicated SemiBold family for crisp headings, brand title, and primary controls.
+    fonts.families.insert(
+        semibold_family(),
+        vec![
+            "inter_semibold".to_string(),
+            "inter_regular".to_string(),
+        ],
+    );
+
+    // Monospace font with Cyrillic + crisp fixed-width tabular digits for live counters/timers.
+    let mono_bytes = std::fs::read(r"C:\Windows\Fonts\CascadiaMono.ttf")
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\consola.ttf"))
+        .ok();
+    if let Some(bytes) = mono_bytes {
+        fonts.font_data.insert(
+            "system_mono".to_string(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+            mono.insert(0, "system_mono".to_string());
+            mono.push("inter_regular".to_string());
+        }
+    } else if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+        mono.insert(0, "inter_regular".to_string());
+    }
+
     ctx.set_fonts(fonts);
+
+    // Clean typographic scale & comfortable spacing.
+    ctx.all_styles_mut(|style| {
+        use egui::{FontId, TextStyle};
+        style
+            .text_styles
+            .insert(TextStyle::Heading, FontId::new(20.0, semibold_family()));
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::proportional(11.5));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.0));
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    });
 
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = BG_BASE;
@@ -3800,61 +4508,6 @@ fn setup_tray(
             (None, None, None)
         }
     }
-}
-
-fn generate_icon_rgba(size: u32) -> (Vec<u8>, u32, u32) {
-    let mut data = vec![0u8; (size * size * 4) as usize];
-    let center = (size as f32 - 1.0) * 0.5;
-    let outer_r = size as f32 * 0.47;
-
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let angle = dy.atan2(dx);
-
-            let idx = ((y * size + x) * 4) as usize;
-            if dist > outer_r + 0.8 {
-                continue;
-            }
-
-            let edge_alpha = ((outer_r + 0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
-            let mut r = 22.0f32;
-            let mut g = 25.0f32;
-            let mut b = 34.0f32;
-
-            if dist > outer_r - 1.6 {
-                r = 66.0;
-                g = 76.0;
-                b = 98.0;
-            }
-
-            let arc_mid = size as f32 * 0.31;
-            let arc_half_w = 1.45;
-            if (dist - arc_mid).abs() <= arc_half_w && !(angle > -0.95 && angle < -0.15) {
-                let t = (1.0 - ((dist - arc_mid).abs() / arc_half_w)).clamp(0.0, 1.0);
-                r = r + (226.0 - r) * t;
-                g = g + (236.0 - g) * t;
-                b = b + (248.0 - b) * t;
-            }
-
-            let dot_r = size as f32 * 0.165;
-            if dist <= dot_r + 0.6 {
-                let t = (dot_r + 0.5 - dist).clamp(0.0, 1.0);
-                r = r + (239.0 - r) * t;
-                g = g + (54.0 - g) * t;
-                b = b + (68.0 - b) * t;
-            }
-
-            data[idx] = r.round() as u8;
-            data[idx + 1] = g.round() as u8;
-            data[idx + 2] = b.round() as u8;
-            data[idx + 3] = edge_alpha;
-        }
-    }
-
-    (data, size, size)
 }
 
 fn open_folder_in_explorer(dir: &Path) {

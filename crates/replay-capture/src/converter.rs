@@ -3,7 +3,8 @@ use tracing::{debug, info};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
@@ -18,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-use replay_core::ColorRangeMode;
+use replay_core::{ColorRangeMode, OutputResolution, ScaleMode};
 
 /// Thread-safe wrapper for sending a GPU-resident VRAM `ID3D11Texture2D` from the capture/convert
 /// thread to the dedicated hardware encoder thread over a bounded channel.
@@ -61,6 +62,7 @@ pub struct GpuConverter {
     output_height: u32,
     fps: u32,
     color_range: ColorRangeMode,
+    scale_mode: ScaleMode,
 }
 
 impl GpuConverter {
@@ -74,9 +76,9 @@ impl GpuConverter {
         output_height: u32,
         fps: u32,
         color_range: ColorRangeMode,
+        scale_mode: ScaleMode,
     ) -> Result<Self> {
-        let out_w = (output_width.max(2)) & !1;
-        let out_h = (output_height.max(2)) & !1;
+        let (out_w, out_h) = OutputResolution::clamp_even(output_width, output_height);
         let in_w = input_width.max(2);
         let in_h = input_height.max(2);
 
@@ -96,6 +98,7 @@ impl GpuConverter {
             out_h,
             fps,
             color_range,
+            scale_mode,
         )?;
 
         // Pre-allocate ring pool of VRAM-only NV12 textures and their output views.
@@ -114,6 +117,7 @@ impl GpuConverter {
             input_height = in_h,
             output_width = out_w,
             output_height = out_h,
+            scale_mode = ?scale_mode,
             pool_size = NV12_POOL_SIZE,
             "D3D11 VideoProcessor BGRA -> NV12 converter initialized (zero-copy VRAM)"
         );
@@ -136,6 +140,7 @@ impl GpuConverter {
             output_height: out_h,
             fps,
             color_range,
+            scale_mode,
         })
     }
 
@@ -275,6 +280,7 @@ impl GpuConverter {
             self.output_height,
             self.fps,
             self.color_range,
+            self.scale_mode,
         )?;
 
         // Recreate output views against the new enumerator (reusing existing NV12 VRAM textures!).
@@ -300,6 +306,7 @@ impl GpuConverter {
         out_h: u32,
         fps: u32,
         color_range: ColorRangeMode,
+        scale_mode: ScaleMode,
     ) -> Result<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)> {
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -329,7 +336,16 @@ impl GpuConverter {
                 .context("CreateVideoProcessor failed")?
         };
 
-        Self::configure_processor(video_context, &processor, in_w, in_h, out_w, out_h, color_range);
+        Self::configure_processor(
+            video_context,
+            &processor,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            color_range,
+            scale_mode,
+        );
         Ok((enumerator, processor))
     }
 
@@ -358,6 +374,7 @@ impl GpuConverter {
         output_view.context("CreateVideoProcessorOutputView returned null")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn configure_processor(
         video_context: &ID3D11VideoContext,
         processor: &ID3D11VideoProcessor,
@@ -366,6 +383,7 @@ impl GpuConverter {
         out_w: u32,
         out_h: u32,
         color_range: ColorRangeMode,
+        scale_mode: ScaleMode,
     ) {
         let src_rect = RECT {
             left: 0,
@@ -373,11 +391,28 @@ impl GpuConverter {
             right: in_w as i32,
             bottom: in_h as i32,
         };
-        let dst_rect = RECT {
+        let target_rect = RECT {
             left: 0,
             top: 0,
             right: out_w as i32,
             bottom: out_h as i32,
+        };
+        let stream_dest_rect = match scale_mode {
+            ScaleMode::Stretch => target_rect,
+            ScaleMode::Fit => {
+                let scale = (out_w as f64 / in_w.max(1) as f64)
+                    .min(out_h as f64 / in_h.max(1) as f64);
+                let fit_w = (((in_w as f64 * scale).round() as u32).clamp(2, out_w) & !1).max(2);
+                let fit_h = (((in_h as f64 * scale).round() as u32).clamp(2, out_h) & !1).max(2);
+                let left = ((out_w - fit_w) / 2) as i32;
+                let top = ((out_h - fit_h) / 2) as i32;
+                RECT {
+                    left,
+                    top,
+                    right: left + fit_w as i32,
+                    bottom: top + fit_h as i32,
+                }
+            }
         };
 
         let out_dxgi_cs = match color_range {
@@ -385,11 +420,28 @@ impl GpuConverter {
             ColorRangeMode::Full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
         };
 
+        let black_bg = D3D11_VIDEO_COLOR {
+            Anonymous: D3D11_VIDEO_COLOR_0 {
+                RGBA: D3D11_VIDEO_COLOR_RGBA {
+                    R: 0.0,
+                    G: 0.0,
+                    B: 0.0,
+                    A: 1.0,
+                },
+            },
+        };
+
         unsafe {
             video_context.VideoProcessorSetStreamAutoProcessingMode(processor, 0, false);
+            video_context.VideoProcessorSetOutputBackgroundColor(processor, false, &black_bg);
             video_context.VideoProcessorSetStreamSourceRect(processor, 0, true, Some(&src_rect));
-            video_context.VideoProcessorSetStreamDestRect(processor, 0, true, Some(&dst_rect));
-            video_context.VideoProcessorSetOutputTargetRect(processor, true, Some(&dst_rect));
+            video_context.VideoProcessorSetStreamDestRect(
+                processor,
+                0,
+                true,
+                Some(&stream_dest_rect),
+            );
+            video_context.VideoProcessorSetOutputTargetRect(processor, true, Some(&target_rect));
 
             if let Ok(video_ctx1) = video_context.cast::<ID3D11VideoContext1>() {
                 video_ctx1.VideoProcessorSetStreamColorSpace1(

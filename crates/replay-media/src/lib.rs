@@ -11,6 +11,6 @@ pub use audio_encoder::AacEncoder;
 pub use encoder::{EncoderConfig, HardwareEncoder, SendMediaType, VideoCodec};
 #[cfg(target_os = "windows")]
 pub use muxer::{
-    LiveMp4Recorder, LiveMuxPacket, LivePacketHub, MuxMediaTypes, SaveOptions, collect_mp4_files,
-    spawn_save_replay,
+    LiveMp4Recorder, LiveMuxPacket, LivePacketHub, Mp4ClipMeta, MuxMediaTypes, SaveOptions,
+    collect_mp4_files, peek_mp4_metadata, spawn_save_replay,
 };

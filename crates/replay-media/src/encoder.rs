@@ -7,9 +7,10 @@ use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformDrainComplete, METransformHaveOutput,
     METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -29,15 +30,16 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
-    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
-    eAVEncH265VProfile_Main_420_8,
+    eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
+    eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
 use replay_core::{
-    CodecChoice, ColorRangeMode, EncodedPacket, EncoderLatencyMode, RateControlMode,
+    CodecChoice, ColorRangeMode, EncodedPacket, EncoderLatencyMode, OutputResolution,
+    RateControlMode,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +83,7 @@ pub struct EncoderConfig {
     pub bitrate: u32,
     pub gop_size: u32,
     pub rate_control: RateControlMode,
+    pub quality_qp: u32,
     pub color_range: ColorRangeMode,
     pub latency_mode: EncoderLatencyMode,
     pub codec_choice: CodecChoice,
@@ -95,21 +98,52 @@ impl EncoderConfig {
         bitrate_mbps: u32,
         gop_secs: u32,
         rate_control: RateControlMode,
+        quality_qp: u32,
         color_range: ColorRangeMode,
         latency_mode: EncoderLatencyMode,
         codec_choice: CodecChoice,
     ) -> Self {
+        let (even_w, even_h) = OutputResolution::clamp_even(width, height);
+        let safe_fps = fps.max(1);
+        // Use `fps * gop_secs` capped at 180 frames (e.g. 120 frames for 60 FPS @ 2 s, 180 frames
+        // for 90 FPS @ 2 s) to avoid bloated I-frame spam while keeping replay trimming crisp.
+        let gop_size = safe_fps
+            .saturating_mul(gop_secs.clamp(1, 3))
+            .clamp(safe_fps, 180);
         Self {
-            width,
-            height,
-            fps,
+            width: even_w,
+            height: even_h,
+            fps: safe_fps,
             bitrate: bitrate_mbps.saturating_mul(1_000_000),
-            gop_size: fps.saturating_mul(gop_secs.clamp(1, 3)),
+            gop_size,
             rate_control,
+            quality_qp: quality_qp.clamp(16, 35),
             color_range,
             latency_mode,
             codec_choice,
         }
+    }
+
+    /// Computes codec-adjusted target bitrate in bps: AV1 needs ~30% less bitrate than H.264
+    /// and HEVC needs ~18% less for equivalent visual sharpness in VBR/Quality modes.
+    pub fn effective_bitrate_for_codec(&self, codec: VideoCodec) -> u32 {
+        let base = self.bitrate.max(1_000_000) as u64;
+        let scaled = match self.rate_control {
+            RateControlMode::Cbr => base,
+            RateControlMode::Vbr | RateControlMode::Quality => match codec {
+                VideoCodec::Av1 => base * 70 / 100,
+                VideoCodec::Hevc => base * 82 / 100,
+                VideoCodec::H264 => base,
+            },
+        };
+        scaled.clamp(2_000_000, 60_000_000) as u32
+    }
+
+    /// Maps visual QP (`16..=35`) onto Media Foundation's `CODECAPI_AVEncCommonQuality` (`0..=100`,
+    /// where higher = sharper video): QP 20 -> 84, QP 25 -> 72, QP 29 -> 62.
+    pub fn mf_common_quality(&self) -> u32 {
+        let qp = self.quality_qp.clamp(16, 35);
+        134u32.saturating_sub(qp * 25 / 10).clamp(45, 95)
     }
 
     pub fn mf_nominal_range(&self) -> u32 {
@@ -479,7 +513,7 @@ impl HardwareEncoder {
                 };
 
             // 4. Configure ICodecAPI before setting media types (preferred by AMD AMF / Intel QSV).
-            Self::configure_codec_api(&mft, config, "pre-type");
+            Self::configure_codec_api(&mft, config, codec, "pre-type");
 
             // 5. Set compressed OUTPUT media type first (required order for video encoder MFTs).
             // If an older GPU driver (e.g. GTX 1650/1660, RX 580/5700) rejects strict profile or
@@ -527,7 +561,7 @@ impl HardwareEncoder {
 
             // Re-apply ICodecAPI after media types in case the MFT only accepts certain properties
             // once resolution/framerate are established.
-            Self::configure_codec_api(&mft, config, "post-type");
+            Self::configure_codec_api(&mft, config, codec, "post-type");
 
             // 7. Query output stream allocation flags.
             let out_info = unsafe {
@@ -819,7 +853,12 @@ impl HardwareEncoder {
         })
     }
 
-    fn configure_codec_api(mft: &IMFTransform, config: &EncoderConfig, stage: &str) {
+    fn configure_codec_api(
+        mft: &IMFTransform,
+        config: &EncoderConfig,
+        codec: VideoCodec,
+        stage: &str,
+    ) {
         let Ok(codec_api) = mft.cast::<ICodecAPI>() else {
             if stage == "post-type" {
                 warn!("Hardware MFT does not expose ICodecAPI");
@@ -827,12 +866,100 @@ impl HardwareEncoder {
             return;
         };
 
-        let peak_bitrate = config.bitrate.saturating_mul(3) / 2;
+        let target_bitrate = config.effective_bitrate_for_codec(codec);
+        let peak_bitrate = target_bitrate.saturating_mul(3) / 2;
         // 2-second VBV buffer in bytes (`bitrate_bps * 2 / 8`) so rapid flicks and explosions
         // don't collapse sharpness under rate control without adding extra GPU load.
-        let vbv_buffer_bytes = ((config.bitrate as u64).saturating_mul(2) / 8).min(u32::MAX as u64) as u32;
+        let vbv_buffer_bytes =
+            ((target_bitrate as u64).saturating_mul(2) / 8).min(u32::MAX as u64) as u32;
 
         match config.rate_control {
+            RateControlMode::Quality => {
+                let mf_quality = config.mf_common_quality();
+                let rc_quality = VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32);
+                let quality_ok = unsafe {
+                    codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_quality)
+                }
+                .is_ok();
+
+                if quality_ok {
+                    set_codec_u32(
+                        &codec_api,
+                        &CODECAPI_AVEncCommonQuality,
+                        mf_quality,
+                        "CommonQuality(CQP)",
+                        stage,
+                    );
+                    set_codec_u32(
+                        &codec_api,
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        peak_bitrate,
+                        "MaxBitRate(QualityCap)",
+                        stage,
+                    );
+                    if stage == "post-type" {
+                        info!(
+                            codec = codec.short_name(),
+                            qp = config.quality_qp,
+                            mf_quality,
+                            peak_mbps = format_args!("{:.1}", peak_bitrate as f64 / 1_000_000.0),
+                            gop = config.gop_size,
+                            "Rate control active: Quality (CQP)"
+                        );
+                    }
+                } else {
+                    // Driver rejected Quality mode: fall back transparently to PeakConstrainedVBR
+                    // with a QP-tuned codec-efficient mean bitrate so files stay small and crisp.
+                    let qp_factor = ((42u64.saturating_sub(config.quality_qp as u64)) * 100 / 22)
+                        .clamp(45, 100);
+                    let vbr_mean = ((target_bitrate as u64) * qp_factor / 100)
+                        .clamp(2_000_000, target_bitrate as u64) as u32;
+                    let vbr_peak = vbr_mean.saturating_mul(3) / 2;
+                    let vbr_rc = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+                    if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr_rc) }
+                        .is_err()
+                    {
+                        set_codec_u32(
+                            &codec_api,
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                            "RateControlMode=UnconstrainedVBR(Fallback)",
+                            stage,
+                        );
+                    }
+                    set_codec_u32(
+                        &codec_api,
+                        &CODECAPI_AVEncCommonMeanBitRate,
+                        vbr_mean,
+                        "MeanBitRate(VBRFallback)",
+                        stage,
+                    );
+                    set_codec_u32(
+                        &codec_api,
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        vbr_peak,
+                        "MaxBitRate(VBRFallback)",
+                        stage,
+                    );
+                    set_codec_u32(
+                        &codec_api,
+                        &CODECAPI_AVEncCommonBufferSize,
+                        vbv_buffer_bytes,
+                        "BufferSize(2sVBV)",
+                        stage,
+                    );
+                    if stage == "post-type" {
+                        info!(
+                            codec = codec.short_name(),
+                            qp = config.quality_qp,
+                            mean_mbps = format_args!("{:.1}", vbr_mean as f64 / 1_000_000.0),
+                            peak_mbps = format_args!("{:.1}", vbr_peak as f64 / 1_000_000.0),
+                            gop = config.gop_size,
+                            "Driver does not support Quality mode; using PeakConstrainedVBR fallback"
+                        );
+                    }
+                }
+            }
             RateControlMode::Cbr => {
                 set_codec_u32(
                     &codec_api,
@@ -841,10 +968,33 @@ impl HardwareEncoder {
                     "RateControlMode=CBR",
                     stage,
                 );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    target_bitrate,
+                    "MeanBitRate",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    peak_bitrate,
+                    "MaxBitRate(1.5x)",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    vbv_buffer_bytes,
+                    "BufferSize(2sVBV)",
+                    stage,
+                );
             }
             RateControlMode::Vbr => {
                 let vbr_peak = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
-                if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr_peak) }.is_err() {
+                if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr_peak) }
+                    .is_err()
+                {
                     set_codec_u32(
                         &codec_api,
                         &CODECAPI_AVEncCommonRateControlMode,
@@ -853,30 +1003,30 @@ impl HardwareEncoder {
                         stage,
                     );
                 }
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    target_bitrate,
+                    "MeanBitRate",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    peak_bitrate,
+                    "MaxBitRate(1.5x)",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    vbv_buffer_bytes,
+                    "BufferSize(2sVBV)",
+                    stage,
+                );
             }
         }
 
-        set_codec_u32(
-            &codec_api,
-            &CODECAPI_AVEncCommonMeanBitRate,
-            config.bitrate,
-            "MeanBitRate",
-            stage,
-        );
-        set_codec_u32(
-            &codec_api,
-            &CODECAPI_AVEncCommonMaxBitRate,
-            peak_bitrate,
-            "MaxBitRate(1.5x)",
-            stage,
-        );
-        set_codec_u32(
-            &codec_api,
-            &CODECAPI_AVEncCommonBufferSize,
-            vbv_buffer_bytes,
-            "BufferSize(2sVBV)",
-            stage,
-        );
         set_codec_u32(
             &codec_api,
             &CODECAPI_AVEncMPVGOPSize,
@@ -941,7 +1091,7 @@ fn build_output_media_type(
     unsafe {
         media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         media_type.SetGUID(&MF_MT_SUBTYPE, &codec.mf_subtype())?;
-        media_type.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)?;
+        media_type.SetUINT32(&MF_MT_AVG_BITRATE, config.effective_bitrate_for_codec(codec))?;
         media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         media_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(config.width, config.height))?;
         media_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(config.fps, 1))?;

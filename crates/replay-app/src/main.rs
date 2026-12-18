@@ -29,7 +29,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::core::{BOOL, HSTRING};
 
-use replay_core::{AppConfig, AudioModeConfig, CaptureSource};
+use replay_core::{
+    AppConfig, AudioModeConfig, CaptureSource, OutputResolution, RateControlMode, ScaleMode,
+};
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
 use crate::platform::apply_autostart;
@@ -48,11 +50,16 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 
 struct CliArgs {
     test_save_after: Option<Duration>,
+    test_double_save: bool,
     buffer_secs_override: Option<u32>,
     capture_window_override: Option<String>,
+    resolution_override: Option<OutputResolution>,
+    scale_mode_override: Option<ScaleMode>,
     audio_mode_override: Option<AudioModeConfig>,
     audio_pid_override: Option<u32>,
     audio_bitrate_override: Option<u32>,
+    rate_control_override: Option<RateControlMode>,
+    qp_override: Option<u32>,
     mic_override: Option<bool>,
     mic_separate_override: Option<bool>,
 }
@@ -61,11 +68,16 @@ impl CliArgs {
     fn parse() -> Result<Self> {
         let mut args = std::env::args().skip(1);
         let mut test_save_after: Option<Duration> = None;
+        let mut test_double_save = false;
         let mut buffer_secs_override: Option<u32> = None;
         let mut capture_window_override: Option<String> = None;
+        let mut resolution_override: Option<OutputResolution> = None;
+        let mut scale_mode_override: Option<ScaleMode> = None;
         let mut audio_mode_override: Option<AudioModeConfig> = None;
         let mut audio_pid_override: Option<u32> = None;
         let mut audio_bitrate_override: Option<u32> = None;
+        let mut rate_control_override: Option<RateControlMode> = None;
+        let mut qp_override: Option<u32> = None;
         let mut mic_override: Option<bool> = None;
         let mut mic_separate_override: Option<bool> = None;
 
@@ -100,6 +112,45 @@ impl CliArgs {
                         .next()
                         .context("--capture-window requires a window title or exe query")?;
                     capture_window_override = Some(query);
+                }
+                "--resolution" => {
+                    let raw = args
+                        .next()
+                        .context("--resolution requires native, 720p, 1080p, 1440p, 2160p, or WxH")?
+                        .to_lowercase();
+                    resolution_override = Some(match raw.as_str() {
+                        "native" => OutputResolution::Native,
+                        "720p" | "1280x720" => OutputResolution::P720,
+                        "1080p" | "1920x1080" => OutputResolution::P1080,
+                        "1440p" | "2560x1440" => OutputResolution::P1440,
+                        "2160p" | "4k" | "3840x2160" => OutputResolution::P2160,
+                        other => {
+                            let (w_str, h_str) = other.split_once('x').with_context(|| {
+                                format!("Invalid --resolution '{other}'; expected e.g. 1280x720 or 1280x960")
+                            })?;
+                            let w: u32 = w_str.parse().context("Invalid width in --resolution")?;
+                            let h: u32 = h_str.parse().context("Invalid height in --resolution")?;
+                            OutputResolution::Custom {
+                                width: w,
+                                height: h,
+                            }
+                            .sanitized()
+                        }
+                    });
+                }
+                "--scale-mode" => {
+                    let raw = args
+                        .next()
+                        .context("--scale-mode requires stretch or fit")?
+                        .to_lowercase();
+                    scale_mode_override = Some(match raw.as_str() {
+                        "stretch" => ScaleMode::Stretch,
+                        "fit" => ScaleMode::Fit,
+                        other => bail!("Invalid --scale-mode '{other}'; expected stretch or fit"),
+                    });
+                }
+                "--test-double-save" => {
+                    test_double_save = true;
                 }
                 "--audio-mode" => {
                     let mode = args
@@ -136,6 +187,27 @@ impl CliArgs {
                         .with_context(|| format!("Invalid kbps for --audio-bitrate: {val}"))?;
                     audio_bitrate_override = Some(kbps);
                 }
+                "--rate-control" => {
+                    let raw = args
+                        .next()
+                        .context("--rate-control requires quality, vbr, or cbr")?
+                        .to_lowercase();
+                    rate_control_override = Some(match raw.as_str() {
+                        "quality" | "cqp" => RateControlMode::Quality,
+                        "vbr" => RateControlMode::Vbr,
+                        "cbr" => RateControlMode::Cbr,
+                        other => bail!("Invalid --rate-control '{other}'; expected quality, vbr, or cbr"),
+                    });
+                }
+                "--qp" => {
+                    let val = args
+                        .next()
+                        .context("--qp requires an integer in 16..=35")?;
+                    let qp: u32 = val
+                        .parse()
+                        .with_context(|| format!("Invalid value for --qp: {val}"))?;
+                    qp_override = Some(qp);
+                }
                 "--mic" => mic_override = Some(true),
                 "--no-mic" => mic_override = Some(false),
                 "--mic-separate" => mic_separate_override = Some(true),
@@ -166,11 +238,16 @@ impl CliArgs {
 
         Ok(Self {
             test_save_after,
+            test_double_save,
             buffer_secs_override,
             capture_window_override,
+            resolution_override,
+            scale_mode_override,
             audio_mode_override,
             audio_pid_override,
             audio_bitrate_override,
+            rate_control_override,
+            qp_override,
             mic_override,
             mic_separate_override,
         })
@@ -344,6 +421,12 @@ fn main() -> Result<()> {
             title_or_exe: query,
         };
     }
+    if let Some(res) = cli.resolution_override {
+        config.output_resolution = res;
+    }
+    if let Some(sm) = cli.scale_mode_override {
+        config.scale_mode = sm;
+    }
     if let Some(mode) = cli.audio_mode_override {
         config.audio_mode = mode;
     }
@@ -355,6 +438,12 @@ fn main() -> Result<()> {
     }
     if let Some(kbps) = cli.audio_bitrate_override {
         config.audio_bitrate_kbps = kbps;
+    }
+    if let Some(rc) = cli.rate_control_override {
+        config.rate_control = rc;
+    }
+    if let Some(qp) = cli.qp_override {
+        config.quality_qp = qp;
     }
     config.sanitize();
 
@@ -377,7 +466,7 @@ fn main() -> Result<()> {
     ));
 
     if let Some(test_duration) = cli.test_save_after {
-        return run_headless_regression_test(engine, config, test_duration);
+        return run_headless_regression_test(engine, config, test_duration, cli.test_double_save);
     }
 
     if let Err(err) = engine.start(config.clone()) {
@@ -391,16 +480,20 @@ fn run_headless_regression_test(
     engine: Arc<ReplayEngine>,
     config: AppConfig,
     duration: Duration,
+    test_double_save: bool,
 ) -> Result<()> {
     info!(
         duration_secs = duration.as_secs_f64(),
         codec = ?config.codec,
+        output_resolution = ?config.output_resolution,
+        scale_mode = ?config.scale_mode,
         fps = config.fps,
         bitrate_mbps = config.bitrate_mbps,
         audio_mode = ?config.audio_mode,
         mic_enabled = config.mic_enabled,
         mic_gain = config.mic_gain,
         mic_separate_track = config.mic_separate_track,
+        test_double_save,
         "Running headless regression test (--test-save-after)"
     );
 
@@ -411,25 +504,49 @@ fn run_headless_regression_test(
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    let saved_path = engine.save_replay_blocking()?;
-    let st = engine.status();
-    let sys_peak_max = engine.system_audio_session_max_peak();
-    let mic_peak_max = engine.mic_session_max_peak();
-    info!(
-        path = %saved_path.display(),
-        codec = %st.active_codec,
-        resolution = format_args!("{}x{}", st.resolution.0, st.resolution.1),
-        fps = st.fps,
-        buffer_ram_mb = format_args!("{:.2}", st.buffer_ram_mb),
-        buffered_secs = format_args!("{:.2}", st.buffered_secs),
-        system_audio_peak_max = format_args!("{:.4}", sys_peak_max),
-        system_audio_signal_detected = sys_peak_max > 0.0005,
-        mic_active = st.mic_active,
-        mic_mixed_into_track1 = st.mic_mixed_into_track1,
-        mic_peak_max = format_args!("{:.4}", mic_peak_max),
-        mic_signal_detected = mic_peak_max > 0.0005,
-        "Headless regression test saved replay successfully"
-    );
+    if test_double_save {
+        let first = engine.save_replay();
+        std::thread::sleep(Duration::from_millis(100));
+        let second = engine.save_replay();
+        info!(
+            first_queued = first,
+            second_queued = second,
+            "Double rapid save_replay() debounce check completed"
+        );
+        // Wait briefly for the first background save to finalize before clean shutdown.
+        let wait_start = Instant::now();
+        while engine.is_saving() && wait_start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let st = engine.status();
+        info!(
+            last_saved_path = ?st.last_saved_path,
+            is_saving_after = engine.is_saving(),
+            last_error = ?st.last_error,
+            "Double-save test finished cleanly"
+        );
+    } else {
+        let saved_path = engine.save_replay_blocking()?;
+        let st = engine.status();
+        let sys_peak_max = engine.system_audio_session_max_peak();
+        let mic_peak_max = engine.mic_session_max_peak();
+        info!(
+            path = %saved_path.display(),
+            codec = %st.active_codec,
+            resolution = format_args!("{}x{}", st.resolution.0, st.resolution.1),
+            fps = st.fps,
+            buffer_ram_mb = format_args!("{:.2}", st.buffer_ram_mb),
+            buffered_secs = format_args!("{:.2}", st.buffered_secs),
+            system_audio_peak_max = format_args!("{:.4}", sys_peak_max),
+            system_audio_signal_detected = sys_peak_max > 0.0005,
+            mic_active = st.mic_active,
+            mic_mixed_into_track1 = st.mic_mixed_into_track1,
+            mic_peak_max = format_args!("{:.4}", mic_peak_max),
+            mic_signal_detected = mic_peak_max > 0.0005,
+            "Headless regression test saved replay successfully"
+        );
+    }
 
     engine.stop();
     info!("Headless regression test completed cleanly.");

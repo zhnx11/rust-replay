@@ -7,7 +7,8 @@ pub mod telemetry;
 
 pub use config::{
     AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
-    EncoderLatencyMode, OverlayCorner, RateControlMode, ResolutionPreset, SaveSoundPreset,
+    EncoderLatencyMode, OutputResolution, OverlayCorner, RateControlMode, ResolutionPreset,
+    SaveSoundPreset, ScaleMode,
 };
 pub use packet::{
     AAC_FRAME_DURATION_HNS, AAC_FRAME_SAMPLES, AUDIO_BITS_PER_SAMPLE, AUDIO_BYTES_PER_FRAME,
