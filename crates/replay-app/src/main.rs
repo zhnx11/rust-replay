@@ -21,6 +21,7 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
     SetConsoleCtrlHandler,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, SetPriorityClass,
 };
@@ -49,6 +50,7 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 }
 
 struct CliArgs {
+    autostart_launch: bool,
     test_save_after: Option<Duration>,
     test_double_save: bool,
     buffer_secs_override: Option<u32>,
@@ -58,6 +60,9 @@ struct CliArgs {
     audio_mode_override: Option<AudioModeConfig>,
     audio_pid_override: Option<u32>,
     audio_bitrate_override: Option<u32>,
+    output_device_override: Option<String>,
+    mic_device_override: Option<String>,
+    extra_apps_override: Vec<String>,
     rate_control_override: Option<RateControlMode>,
     qp_override: Option<u32>,
     mic_override: Option<bool>,
@@ -67,6 +72,7 @@ struct CliArgs {
 impl CliArgs {
     fn parse() -> Result<Self> {
         let mut args = std::env::args().skip(1);
+        let mut autostart_launch = false;
         let mut test_save_after: Option<Duration> = None;
         let mut test_double_save = false;
         let mut buffer_secs_override: Option<u32> = None;
@@ -76,6 +82,9 @@ impl CliArgs {
         let mut audio_mode_override: Option<AudioModeConfig> = None;
         let mut audio_pid_override: Option<u32> = None;
         let mut audio_bitrate_override: Option<u32> = None;
+        let mut output_device_override: Option<String> = None;
+        let mut mic_device_override: Option<String> = None;
+        let mut extra_apps_override: Vec<String> = Vec::new();
         let mut rate_control_override: Option<RateControlMode> = None;
         let mut qp_override: Option<u32> = None;
         let mut mic_override: Option<bool> = None;
@@ -83,6 +92,9 @@ impl CliArgs {
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--autostart" => {
+                    autostart_launch = true;
+                }
                 "--test-save-after" => {
                     let val = args
                         .next()
@@ -187,6 +199,24 @@ impl CliArgs {
                         .with_context(|| format!("Invalid kbps for --audio-bitrate: {val}"))?;
                     audio_bitrate_override = Some(kbps);
                 }
+                "--output-device" => {
+                    let val = args
+                        .next()
+                        .context("--output-device requires an endpoint ID or friendly name")?;
+                    output_device_override = Some(val);
+                }
+                "--mic-device" => {
+                    let val = args
+                        .next()
+                        .context("--mic-device requires an endpoint ID or friendly name")?;
+                    mic_device_override = Some(val);
+                }
+                "--extra-app" => {
+                    let val = args
+                        .next()
+                        .context("--extra-app requires an executable name (e.g. Spotify.exe)")?;
+                    extra_apps_override.push(val);
+                }
                 "--rate-control" => {
                     let raw = args
                         .next()
@@ -237,6 +267,7 @@ impl CliArgs {
         }
 
         Ok(Self {
+            autostart_launch,
             test_save_after,
             test_double_save,
             buffer_secs_override,
@@ -246,6 +277,9 @@ impl CliArgs {
             audio_mode_override,
             audio_pid_override,
             audio_bitrate_override,
+            output_device_override,
+            mic_device_override,
+            extra_apps_override,
             rate_control_override,
             qp_override,
             mic_override,
@@ -439,6 +473,15 @@ fn main() -> Result<()> {
     if let Some(kbps) = cli.audio_bitrate_override {
         config.audio_bitrate_kbps = kbps;
     }
+    if let Some(dev) = cli.output_device_override {
+        config.output_device_id = Some(dev);
+    }
+    if let Some(dev) = cli.mic_device_override {
+        config.mic_device_id = Some(dev);
+    }
+    if !cli.extra_apps_override.is_empty() {
+        config.extra_audio_apps = cli.extra_apps_override;
+    }
     if let Some(rc) = cli.rate_control_override {
         config.rate_control = rc;
     }
@@ -451,6 +494,20 @@ fn main() -> Result<()> {
         if let Err(err) = apply_autostart(true) {
             warn!(error = %err, "Could not sync Windows autostart entry");
         }
+    }
+
+    // Defer initial engine startup slightly on Windows cold boot (uptime < 30 s) or `--autostart`
+    // launch so `Audiosrv`, USB/Bluetooth audio drivers, and GPU desktop services finish starting.
+    let system_uptime_ms = unsafe { GetTickCount64() };
+    let is_cold_boot_launch = !headless_test && (cli.autostart_launch || system_uptime_ms < 30_000);
+    if is_cold_boot_launch {
+        info!(
+            autostart_flag = cli.autostart_launch,
+            uptime_secs = format_args!("{:.1}", system_uptime_ms as f64 / 1000.0),
+            delay_ms = 2500,
+            "Cold boot / Windows autostart detected; waiting 2.5s for Audiosrv and audio/GPU drivers to initialize"
+        );
+        std::thread::sleep(Duration::from_millis(2500));
     }
 
     let engine = Arc::new(ReplayEngine::new(
@@ -469,8 +526,31 @@ fn main() -> Result<()> {
         return run_headless_regression_test(engine, config, test_duration, cli.test_double_save);
     }
 
-    if let Err(err) = engine.start(config.clone()) {
-        error!(error = %err, "Initial ReplayEngine start failed (user can adjust settings in UI)");
+    let max_attempts = if is_cold_boot_launch { 3 } else { 1 };
+    for attempt in 1..=max_attempts {
+        match engine.start(config.clone()) {
+            Ok(()) => {
+                if attempt > 1 {
+                    info!(attempt, "ReplayEngine started cleanly on cold-boot retry");
+                }
+                break;
+            }
+            Err(err) if attempt < max_attempts => {
+                warn!(
+                    attempt,
+                    max_attempts,
+                    error = %err,
+                    "Initial ReplayEngine start deferred during cold boot; retrying in 2s..."
+                );
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(err) => {
+                error!(
+                    error = %err,
+                    "Initial ReplayEngine start failed (user can adjust settings in UI)"
+                );
+            }
+        }
     }
 
     ui::run_tray_ui(config, config_path, engine)

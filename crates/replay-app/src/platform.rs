@@ -318,7 +318,7 @@ pub fn apply_autostart(enabled: bool) -> Result<()> {
 
     let op_res = if enabled {
         let exe_path = std::env::current_exe().context("Failed to determine current exe path")?;
-        let quoted = format!("\"{}\"", exe_path.display());
+        let quoted = format!("\"{}\" --autostart", exe_path.display());
         let wide: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = unsafe {
             std::slice::from_raw_parts(

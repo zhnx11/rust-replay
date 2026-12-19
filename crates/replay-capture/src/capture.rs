@@ -56,7 +56,7 @@ const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(2);
 /// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` that triggers storm mode.
 const ACCESS_LOST_STORM_THRESHOLD: usize = 3;
 /// Reconnect polling interval for WGC Window Capture when the target window is minimized or closed.
-const WINDOW_RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
+const WINDOW_RECONNECT_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Number of frame buffers in the WGC `Direct3D11CaptureFramePool`.
 /// 3 buffers + asynchronous `FrameArrived` draining ensures DWM never throttles delivery
@@ -666,7 +666,8 @@ impl WgcWindowCapturer {
         let frame_texture = create_frame_texture(&device, width, height, format)?;
         clear_texture_black(&device, &context, &frame_texture);
 
-        let last_reconnect_attempt = active.as_ref().map(|_| Instant::now());
+        let last_reconnect_attempt = Some(Instant::now());
+        let waiting_logged = active.is_none();
 
         Ok(Self {
             device,
@@ -681,7 +682,7 @@ impl WgcWindowCapturer {
             height,
             format,
             last_reconnect_attempt,
-            waiting_logged: false,
+            waiting_logged,
         })
     }
 

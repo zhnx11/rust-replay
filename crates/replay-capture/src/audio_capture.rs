@@ -970,6 +970,91 @@ fn get_default_render_endpoint_id() -> Option<String> {
     get_device_id(&device)
 }
 
+fn get_default_capture_endpoint_id() -> Option<String> {
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+    let device = unsafe {
+        enumerator
+            .GetDefaultAudioEndpoint(eCapture, eCommunications)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+    }
+    .ok()?;
+    get_device_id(&device)
+}
+
+/// Checks whether a configured audio endpoint (matched by WASAPI endpoint ID or friendly name)
+/// is currently `DEVICE_STATE_ACTIVE` in Windows. Used to upgrade cleanly from a temporary
+/// cold-boot fallback device back to the user's preferred USB/Bluetooth headset or microphone.
+fn is_preferred_endpoint_active(data_flow: EDataFlow, preferred: &str) -> bool {
+    let target = preferred.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let Ok(enumerator) = (unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+    }) else {
+        return false;
+    };
+    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE) })
+    else {
+        return false;
+    };
+    let count = unsafe { collection.GetCount().unwrap_or(0) };
+    for i in 0..count {
+        let Ok(dev) = (unsafe { collection.Item(i) }) else {
+            continue;
+        };
+        if let Some(id) = get_device_id(&dev) {
+            if id.eq_ignore_ascii_case(target) {
+                return true;
+            }
+        }
+        if let Some(name) = get_device_friendly_name(&dev) {
+            if name.eq_ignore_ascii_case(target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Finds an active `IMMDevice` matching `preferred` either by exact WASAPI endpoint ID
+/// (`GetDevice` when active) or by case-insensitive `friendly_name` (survives USB port / driver
+/// GUID reassignment after Windows boot).
+fn find_active_endpoint_by_id_or_name(
+    enumerator: &IMMDeviceEnumerator,
+    data_flow: EDataFlow,
+    preferred: &str,
+) -> Option<IMMDevice> {
+    let target = preferred.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let collection =
+        unsafe { enumerator.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE) }.ok()?;
+    let count = unsafe { collection.GetCount().unwrap_or(0) };
+    let mut name_match: Option<IMMDevice> = None;
+
+    for i in 0..count {
+        let Ok(dev) = (unsafe { collection.Item(i) }) else {
+            continue;
+        };
+        if let Some(id) = get_device_id(&dev) {
+            if id.eq_ignore_ascii_case(target) {
+                return Some(dev);
+            }
+        }
+        if name_match.is_none() {
+            if let Some(name) = get_device_friendly_name(&dev) {
+                if name.eq_ignore_ascii_case(target) {
+                    name_match = Some(dev);
+                }
+            }
+        }
+    }
+    name_match
+}
+
 fn get_device_id(device: &IMMDevice) -> Option<String> {
     let pwstr = unsafe { device.GetId().ok()? };
     let text = unsafe { pwstr.to_string().ok() };
@@ -1824,33 +1909,53 @@ fn is_wasapi_device_lost(hr: HRESULT) -> bool {
 
 fn open_worker_source(
     source: &WorkerSource,
+    quiet_log: bool,
 ) -> Result<(
     IAudioClient,
     IAudioCaptureClient,
     SourceFormat,
     String,
     Option<String>,
+    bool,
 )> {
-    let (audio_client, capture_client, src_fmt, dev_name, endpoint_id) = match source {
-        WorkerSource::SystemLoopback(device_id) => init_system_loopback(device_id.as_deref())?,
-        WorkerSource::ProcessLoopback(pid) => {
-            let (c, cap, fmt) = init_process_loopback(*pid)?;
-            (c, cap, fmt, format!("Process PID {pid}"), None)
-        }
-        WorkerSource::ProcessLoopbackIdle => {
-            bail!("ProcessLoopbackIdle has no primary WASAPI stream");
-        }
-        WorkerSource::Microphone(device_id) => {
-            let (c, cap, fmt, name) = init_microphone(device_id.as_deref())?;
-            (c, cap, fmt, name, None)
-        }
-    };
+    let (audio_client, capture_client, src_fmt, dev_name, endpoint_id, matched_preferred) =
+        match source {
+            WorkerSource::SystemLoopback(device_id) => {
+                init_system_loopback(device_id.as_deref(), quiet_log)?
+            }
+            WorkerSource::ProcessLoopback(pid) => {
+                let (c, cap, fmt) = init_process_loopback(*pid)?;
+                (c, cap, fmt, format!("Process PID {pid}"), None, true)
+            }
+            WorkerSource::ProcessLoopbackIdle => {
+                bail!("ProcessLoopbackIdle has no primary WASAPI stream");
+            }
+            WorkerSource::Microphone(device_id) => {
+                let (c, cap, fmt, name, ep_id, matched) =
+                    init_microphone(device_id.as_deref(), quiet_log)?;
+                (c, cap, fmt, name, ep_id, matched)
+            }
+        };
     unsafe {
         audio_client
             .Start()
             .context("IAudioClient::Start failed")?;
     }
-    Ok((audio_client, capture_client, src_fmt, dev_name, endpoint_id))
+    Ok((
+        audio_client,
+        capture_client,
+        src_fmt,
+        dev_name,
+        endpoint_id,
+        matched_preferred,
+    ))
+}
+
+fn describe_device_target(device_id: Option<&str>, default_label: &str) -> String {
+    match device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => id.to_string(),
+        None => default_label.to_string(),
+    }
 }
 
 fn run_mic_mixer_thread(
@@ -1868,8 +1973,18 @@ fn run_mic_mixer_thread(
         }
     };
 
-    let (mut active_stream, mut src_fmt, mut dev_name) = match init_microphone(device_id) {
-        Ok((client, cap, fmt, name)) => match unsafe { client.Start() } {
+    let target_label = describe_device_target(device_id, "Default Microphone");
+    let track_default_mic = device_id.map(str::trim).is_none_or(|s| s.is_empty());
+    let mut waiting_logged = false;
+
+    let (
+        mut active_stream,
+        mut src_fmt,
+        mut dev_name,
+        mut active_endpoint_id,
+        mut matched_preferred,
+    ) = match init_microphone(device_id, false) {
+        Ok((client, cap, fmt, name, ep_id, matched)) => match unsafe { client.Start() } {
             Ok(()) => {
                 info!(
                     device = %name,
@@ -1877,23 +1992,37 @@ fn run_mic_mixer_thread(
                     src_channels = fmt.channels,
                     src_encoding = ?fmt.encoding,
                     mode = "mixed-into-track-1",
+                    matched_preferred = matched,
                     "WASAPI microphone capture started"
                 );
-                (Some((client, cap)), fmt, name)
+                if !matched {
+                    waiting_logged = true;
+                    info!(
+                        target = %target_label,
+                        fallback_device = %name,
+                        "Waiting for audio device \"{}\" after boot (temporarily using fallback; will switch automatically)...",
+                        target_label
+                    );
+                }
+                (Some((client, cap)), fmt, name, ep_id, matched)
             }
             Err(err) => {
+                waiting_logged = true;
                 warn!(
                     device = %name,
                     error = ?err,
-                    "Mic IAudioClient::Start failed at startup; starting in auto-reconnect mode"
+                    "Waiting for audio device \"{}\" after boot (IAudioClient::Start failed; retrying every 1.5s)...",
+                    target_label
                 );
-                (None, fmt, name)
+                (None, fmt, name, None, false)
             }
         },
         Err(err) => {
-            warn!(
+            waiting_logged = true;
+            info!(
                 error = %err,
-                "Microphone unavailable at startup (e.g. Windows logon / headset off); waiting to auto-connect every 500ms"
+                "Waiting for audio device \"{}\" after boot...",
+                target_label
             );
             (
                 None,
@@ -1904,12 +2033,16 @@ fn run_mic_mixer_thread(
                     encoding: SampleEncoding::Int16,
                 },
                 "Waiting for microphone".to_string(),
+                None,
+                false,
             )
         }
     };
     let _ = init_tx.send(Ok(()));
 
+    const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
     let mut last_reconnect_attempt = Instant::now();
+    let mut last_default_check = Instant::now();
     let mut resampler = StereoCubicResampler::new(src_fmt.sample_rate);
     let mut denoiser = MicDenoiser::new();
     let mut gate_state = NoiseGateState::new();
@@ -1919,28 +2052,111 @@ fn run_mic_mixer_thread(
     let mut total_frames_captured: u64 = 0;
 
     while !stop_flag.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(6));
-
-        // Attempt automatic hot-plug reconnect every 500 ms if the microphone was unplugged.
         if active_stream.is_none() {
+            thread::sleep(Duration::from_millis(25));
             mic_controls.update_peak(0.0);
-            if last_reconnect_attempt.elapsed() >= Duration::from_millis(500) {
+            if last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL {
                 last_reconnect_attempt = Instant::now();
-                if let Ok((new_client, new_cap, new_fmt, new_name)) = init_microphone(device_id) {
+                if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id, new_matched)) =
+                    init_microphone(device_id, true)
+                {
                     if unsafe { new_client.Start() }.is_ok() {
                         src_fmt = new_fmt;
                         dev_name = new_name;
+                        active_endpoint_id = new_ep_id;
+                        matched_preferred = new_matched;
                         resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                         active_stream = Some((new_client, new_cap));
-                        info!(
-                            device = %dev_name,
-                            src_rate = src_fmt.sample_rate,
-                            "WASAPI microphone reconnected after hot-plug / device change"
-                        );
+                        if new_matched {
+                            waiting_logged = false;
+                            info!(
+                                device = %dev_name,
+                                src_rate = src_fmt.sample_rate,
+                                "Audio device reconnected automatically!"
+                            );
+                        } else {
+                            info!(
+                                device = %dev_name,
+                                target = %target_label,
+                                src_rate = src_fmt.sample_rate,
+                                "Microphone fallback active while waiting for preferred device..."
+                            );
+                        }
                     }
                 }
             }
             continue;
+        }
+
+        thread::sleep(Duration::from_millis(6));
+
+        // 1. If a specific microphone was configured in config.toml but we started on a temporary
+        //    fallback device during cold boot, automatically upgrade once the preferred mic is ready!
+        if !track_default_mic
+            && !matched_preferred
+            && last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL
+        {
+            last_reconnect_attempt = Instant::now();
+            if let Some(target_id) = device_id.filter(|s| !s.trim().is_empty()) {
+                if is_preferred_endpoint_active(eCapture, target_id) {
+                    if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id, true)) =
+                        init_microphone(Some(target_id), true)
+                    {
+                        if unsafe { new_client.Start() }.is_ok() {
+                            if let Some((old_client, _)) = active_stream.take() {
+                                unsafe {
+                                    let _ = old_client.Stop();
+                                }
+                            }
+                            src_fmt = new_fmt;
+                            dev_name = new_name;
+                            active_endpoint_id = new_ep_id;
+                            matched_preferred = true;
+                            waiting_logged = false;
+                            resampler = StereoCubicResampler::new(src_fmt.sample_rate);
+                            active_stream = Some((new_client, new_cap));
+                            info!(
+                                device = %dev_name,
+                                src_rate = src_fmt.sample_rate,
+                                "Audio device reconnected automatically!"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. When set to "По умолчанию (Windows)", track changes to the default capture endpoint
+        //    (e.g. USB/Bluetooth mic finishes initializing 3–5 seconds after Windows boot).
+        if track_default_mic && last_default_check.elapsed() >= RECONNECT_INTERVAL {
+            last_default_check = Instant::now();
+            if let Some(current_default_id) = get_default_capture_endpoint_id() {
+                if active_endpoint_id.as_deref() != Some(current_default_id.as_str()) {
+                    if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id, _)) =
+                        init_microphone(None, true)
+                    {
+                        if unsafe { new_client.Start() }.is_ok() {
+                            if let Some((old_client, _)) = active_stream.take() {
+                                unsafe {
+                                    let _ = old_client.Stop();
+                                }
+                            }
+                            src_fmt = new_fmt;
+                            dev_name = new_name;
+                            active_endpoint_id = new_ep_id;
+                            matched_preferred = true;
+                            waiting_logged = false;
+                            resampler = StereoCubicResampler::new(src_fmt.sample_rate);
+                            active_stream = Some((new_client, new_cap));
+                            info!(
+                                device = %dev_name,
+                                src_rate = src_fmt.sample_rate,
+                                "Audio device reconnected automatically! (default Windows microphone changed)"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let mut device_lost = false;
@@ -1949,11 +2165,15 @@ fn run_mic_mixer_thread(
                 let next_frames = match unsafe { capture_client.GetNextPacketSize() } {
                     Ok(n) => n,
                     Err(err) if is_wasapi_device_lost(err.code()) => {
-                        warn!(
-                            device = %dev_name,
-                            error = ?err,
-                            "WASAPI microphone invalidated/unplugged; waiting to reconnect automatically"
-                        );
+                        if !waiting_logged {
+                            waiting_logged = true;
+                            warn!(
+                                device = %dev_name,
+                                error = ?err,
+                                "Waiting for audio device \"{}\" after disconnect...",
+                                target_label
+                            );
+                        }
                         device_lost = true;
                         break;
                     }
@@ -1972,11 +2192,15 @@ fn run_mic_mixer_thread(
                 };
                 if let Err(err) = get_res {
                     if is_wasapi_device_lost(err.code()) {
-                        warn!(
-                            device = %dev_name,
-                            error = ?err,
-                            "WASAPI microphone invalidated during GetBuffer; waiting to reconnect automatically"
-                        );
+                        if !waiting_logged {
+                            waiting_logged = true;
+                            warn!(
+                                device = %dev_name,
+                                error = ?err,
+                                "Waiting for audio device \"{}\" after disconnect...",
+                                target_label
+                            );
+                        }
                         device_lost = true;
                     } else {
                         warn!(error = ?err, "Mic IAudioCaptureClient::GetBuffer failed");
@@ -2038,6 +2262,8 @@ fn run_mic_mixer_thread(
                     let _ = old_client.Stop();
                 }
             }
+            active_endpoint_id = None;
+            matched_preferred = false;
             mic_controls.update_peak(0.0);
             last_reconnect_attempt = Instant::now();
         }
@@ -2084,6 +2310,15 @@ fn run_audio_thread(
         }
     };
 
+    let source_target_label = match &source {
+        WorkerSource::SystemLoopback(id) => {
+            describe_device_target(id.as_deref(), "Default Windows Output")
+        }
+        WorkerSource::Microphone(id) => describe_device_target(id.as_deref(), "Default Microphone"),
+        WorkerSource::ProcessLoopback(pid) => format!("Process PID {pid}"),
+        WorkerSource::ProcessLoopbackIdle => "Process Loopback (Idle)".to_string(),
+    };
+
     let init_res = (|| -> Result<(
         Option<(IAudioClient, IAudioCaptureClient)>,
         SourceFormat,
@@ -2091,6 +2326,7 @@ fn run_audio_thread(
         SendMediaType,
         String,
         Option<String>,
+        bool,
     )> {
         let encoder = AacEncoder::new(label, audio_bitrate_kbps)?;
         let out_media_type = encoder.clone_output_media_type()?;
@@ -2113,11 +2349,12 @@ fn run_audio_thread(
                 out_media_type,
                 "Process Loopback (Idle)".to_string(),
                 None,
+                true,
             ));
         }
 
-        match open_worker_source(&source) {
-            Ok((audio_client, capture_client, src_fmt, dev_name, endpoint_id)) => {
+        match open_worker_source(&source, false) {
+            Ok((audio_client, capture_client, src_fmt, dev_name, endpoint_id, matched)) => {
                 info!(
                     track = label,
                     device = %dev_name,
@@ -2125,8 +2362,18 @@ fn run_audio_thread(
                     src_channels = src_fmt.channels,
                     src_encoding = ?src_fmt.encoding,
                     mic_mixed_in = mic_mixer.is_some(),
+                    matched_preferred = matched,
                     "WASAPI audio stream started"
                 );
+                if !matched {
+                    info!(
+                        track = label,
+                        target = %source_target_label,
+                        fallback_device = %dev_name,
+                        "Waiting for audio device \"{}\" after boot (temporarily using fallback; will switch automatically)...",
+                        source_target_label
+                    );
+                }
                 Ok((
                     Some((audio_client, capture_client)),
                     src_fmt,
@@ -2134,19 +2381,21 @@ fn run_audio_thread(
                     out_media_type,
                     dev_name,
                     endpoint_id,
+                    matched,
                 ))
             }
             Err(err) => {
                 // For SystemLoopback / Microphone, never terminate permanently on boot (e.g.
                 // 0x88890004 before Bluetooth headset / Windows Audio service is ready): start in
-                // silence-fill + 500 ms auto-reconnect mode so audio comes online automatically!
+                // silence-fill + 1.5s auto-reconnect mode so audio comes online automatically!
                 if matches!(source, WorkerSource::ProcessLoopback(_)) {
                     return Err(err);
                 }
-                warn!(
+                info!(
                     track = label,
                     error = %err,
-                    "WASAPI audio endpoint unavailable at startup; starting in silence-fill + 500ms auto-reconnect mode"
+                    "Waiting for audio device \"{}\" after boot...",
+                    source_target_label
                 );
                 Ok((
                     None,
@@ -2160,29 +2409,48 @@ fn run_audio_thread(
                     out_media_type,
                     "Waiting for audio device".to_string(),
                     None,
+                    false,
                 ))
             }
         }
     })();
 
-    let (mut active_stream, mut src_fmt, mut encoder, mut dev_name, mut active_endpoint_id) =
-        match init_res {
-            Ok(v) => {
-                let _ = init_tx.send(Ok(v.3));
-                (v.0, v.1, v.2, v.4, v.5)
-            }
-            Err(err) => {
-                let _ = init_tx.send(Err(anyhow::anyhow!("{err:#}")));
-                return Err(err);
-            }
-        };
+    let (
+        mut active_stream,
+        mut src_fmt,
+        mut encoder,
+        mut dev_name,
+        mut active_endpoint_id,
+        mut matched_preferred,
+    ) = match init_res {
+        Ok(v) => {
+            let _ = init_tx.send(Ok(v.3));
+            (v.0, v.1, v.2, v.4, v.5, v.6)
+        }
+        Err(err) => {
+            let _ = init_tx.send(Err(anyhow::anyhow!("{err:#}")));
+            return Err(err);
+        }
+    };
 
+    let mut waiting_logged = active_stream.is_none() || !matched_preferred;
     let track_default_output = matches!(source, WorkerSource::SystemLoopback(None));
+    let track_default_mic = matches!(source, WorkerSource::Microphone(None));
+    let preferred_endpoint_query: Option<(EDataFlow, &str)> = match &source {
+        WorkerSource::SystemLoopback(Some(id)) if !id.trim().is_empty() => {
+            Some((eRender, id.as_str()))
+        }
+        WorkerSource::Microphone(Some(id)) if !id.trim().is_empty() => {
+            Some((eCapture, id.as_str()))
+        }
+        _ => None,
+    };
     let is_idle_mixer = matches!(source, WorkerSource::ProcessLoopbackIdle);
     let process_loopback_pid = match source {
         WorkerSource::ProcessLoopback(pid) => Some(pid),
         _ => None,
     };
+    const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
     let mut last_reconnect_attempt = Instant::now();
     let mut last_default_dev_check = Instant::now();
     let mut resampler = StereoCubicResampler::new(src_fmt.sample_rate);
@@ -2209,65 +2477,122 @@ fn run_audio_thread(
 
         let mut received_any_wasapi = false;
 
-        // When SystemLoopback is set to "По умолчанию (Windows)", track changes to the default
-        // render endpoint every ~1 s (e.g. switching between speakers and Bluetooth headphones).
-        if track_default_output
-            && active_stream.is_some()
-            && last_default_dev_check.elapsed() >= Duration::from_secs(1)
-        {
-            last_default_dev_check = Instant::now();
-            if let Some(current_default_id) = get_default_render_endpoint_id() {
-                if active_endpoint_id.as_deref() != Some(current_default_id.as_str()) {
-                    info!(
-                        track = label,
-                        old_device = %dev_name,
-                        "Windows default audio output changed; re-attaching System Loopback automatically"
-                    );
-                    if let Some((old_client, _)) = active_stream.take() {
-                        unsafe {
-                            let _ = old_client.Stop();
-                        }
-                    }
-                    if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id)) =
-                        open_worker_source(&source)
+        // 1. When a specific output/mic device was configured in config.toml but we started on a
+        //    temporary fallback after Windows boot, automatically upgrade once the preferred
+        //    endpoint becomes DEVICE_STATE_ACTIVE!
+        if let Some((flow, target_id)) = preferred_endpoint_query {
+            if active_stream.is_some()
+                && !matched_preferred
+                && last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL
+            {
+                last_reconnect_attempt = Instant::now();
+                if is_preferred_endpoint_active(flow, target_id) {
+                    if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id, true)) =
+                        open_worker_source(&source, true)
                     {
+                        if let Some((old_client, _)) = active_stream.take() {
+                            unsafe {
+                                let _ = old_client.Stop();
+                            }
+                        }
                         src_fmt = new_fmt;
                         dev_name = new_name;
                         active_endpoint_id = new_ep_id;
+                        matched_preferred = true;
+                        waiting_logged = false;
                         resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                         active_stream = Some((new_client, new_cap));
                         info!(
                             track = label,
                             device = %dev_name,
                             src_rate = src_fmt.sample_rate,
-                            "System Loopback switched to new default Windows output device"
+                            "Audio device reconnected automatically!"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. When set to "По умолчанию (Windows)", track changes to the default render/capture
+        //    endpoint every ~1.5 s (e.g. USB/Bluetooth device finishing initialization after boot).
+        if (track_default_output || track_default_mic)
+            && active_stream.is_some()
+            && last_default_dev_check.elapsed() >= RECONNECT_INTERVAL
+        {
+            last_default_dev_check = Instant::now();
+            let current_default_id = if track_default_output {
+                get_default_render_endpoint_id()
+            } else {
+                get_default_capture_endpoint_id()
+            };
+            if let Some(current_default_id) = current_default_id {
+                if active_endpoint_id.as_deref() != Some(current_default_id.as_str()) {
+                    info!(
+                        track = label,
+                        old_device = %dev_name,
+                        "Windows default audio endpoint changed; re-attaching automatically"
+                    );
+                    if let Some((old_client, _)) = active_stream.take() {
+                        unsafe {
+                            let _ = old_client.Stop();
+                        }
+                    }
+                    if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id, _)) =
+                        open_worker_source(&source, true)
+                    {
+                        src_fmt = new_fmt;
+                        dev_name = new_name;
+                        active_endpoint_id = new_ep_id;
+                        matched_preferred = true;
+                        waiting_logged = false;
+                        resampler = StereoCubicResampler::new(src_fmt.sample_rate);
+                        active_stream = Some((new_client, new_cap));
+                        info!(
+                            track = label,
+                            device = %dev_name,
+                            src_rate = src_fmt.sample_rate,
+                            "Audio device reconnected automatically!"
                         );
                     } else {
+                        active_endpoint_id = None;
+                        matched_preferred = false;
                         last_reconnect_attempt = Instant::now();
                     }
                 }
             }
         }
 
-        // If the audio endpoint was unplugged/invalidated, keep filling silence on timeline below
-        // and try reconnecting cleanly every 500 ms (skipped in ProcessLoopbackIdle mode).
+        // 3. If the audio endpoint was unavailable at boot or unplugged, keep filling silence on
+        //    timeline below and try reconnecting cleanly every 1.5 s (skipped in ProcessLoopbackIdle).
         if active_stream.is_none() && !is_idle_mixer {
-            if last_reconnect_attempt.elapsed() >= Duration::from_millis(500) {
+            if last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL {
                 last_reconnect_attempt = Instant::now();
-                if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id)) =
-                    open_worker_source(&source)
+                if let Ok((new_client, new_cap, new_fmt, new_name, new_ep_id, new_matched)) =
+                    open_worker_source(&source, true)
                 {
                     src_fmt = new_fmt;
                     dev_name = new_name;
                     active_endpoint_id = new_ep_id;
+                    matched_preferred = new_matched;
                     resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                     active_stream = Some((new_client, new_cap));
-                    info!(
-                        track = label,
-                        device = %dev_name,
-                        src_rate = src_fmt.sample_rate,
-                        "WASAPI audio stream reconnected cleanly after device change"
-                    );
+                    if new_matched {
+                        waiting_logged = false;
+                        info!(
+                            track = label,
+                            device = %dev_name,
+                            src_rate = src_fmt.sample_rate,
+                            "Audio device reconnected automatically!"
+                        );
+                    } else {
+                        info!(
+                            track = label,
+                            device = %dev_name,
+                            target = %source_target_label,
+                            src_rate = src_fmt.sample_rate,
+                            "Audio fallback stream active while waiting for preferred device..."
+                        );
+                    }
                 }
             }
         }
@@ -2278,12 +2603,16 @@ fn run_audio_thread(
                 let next_packet_frames = match unsafe { capture_client.GetNextPacketSize() } {
                     Ok(n) => n,
                     Err(e) if is_wasapi_device_lost(e.code()) => {
-                        warn!(
-                            track = label,
-                            device = %dev_name,
-                            error = ?e,
-                            "WASAPI audio device invalidated/disconnected; switching to silence-fill and auto-reconnecting"
-                        );
+                        if !waiting_logged {
+                            waiting_logged = true;
+                            warn!(
+                                track = label,
+                                device = %dev_name,
+                                error = ?e,
+                                "Waiting for audio device \"{}\" after disconnect...",
+                                source_target_label
+                            );
+                        }
                         device_lost = true;
                         break;
                     }
@@ -2305,12 +2634,16 @@ fn run_audio_thread(
                 };
                 if let Err(err) = get_res {
                     if is_wasapi_device_lost(err.code()) {
-                        warn!(
-                            track = label,
-                            device = %dev_name,
-                            error = ?err,
-                            "WASAPI audio device invalidated during GetBuffer; switching to silence-fill and auto-reconnecting"
-                        );
+                        if !waiting_logged {
+                            waiting_logged = true;
+                            warn!(
+                                track = label,
+                                device = %dev_name,
+                                error = ?err,
+                                "Waiting for audio device \"{}\" after disconnect...",
+                                source_target_label
+                            );
+                        }
                         device_lost = true;
                     } else {
                         warn!(track = label, error = ?err, "IAudioCaptureClient::GetBuffer failed");
@@ -2413,6 +2746,8 @@ fn run_audio_thread(
                     let _ = old_client.Stop();
                 }
             }
+            active_endpoint_id = None;
+            matched_preferred = false;
             if let Some(ref ctrl) = mic_controls {
                 ctrl.update_peak(0.0);
             } else if let Some(ref sys_ctrl) = system_controls {
@@ -2572,12 +2907,14 @@ fn run_audio_thread(
 
 fn init_system_loopback(
     device_id: Option<&str>,
+    quiet_log: bool,
 ) -> Result<(
     IAudioClient,
     IAudioCaptureClient,
     SourceFormat,
     String,
     Option<String>,
+    bool,
 )> {
     let enumerator: IMMDeviceEnumerator = unsafe {
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -2592,18 +2929,21 @@ fn init_system_loopback(
         }
     };
 
-    let mut used_fallback = false;
-    let mut device = if let Some(id) = device_id.filter(|s| !s.trim().is_empty()) {
+    let requested = device_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut matched_preferred = true;
+    let mut device = if let Some(id) = requested {
         let wide_id = HSTRING::from(id);
-        match unsafe { enumerator.GetDevice(&wide_id) } {
-            Ok(dev) => dev,
-            Err(err) => {
-                warn!(
-                    device_id = id,
-                    error = ?err,
-                    "Configured output device unavailable; falling back to default render endpoint"
-                );
-                used_fallback = true;
+        let direct = unsafe { enumerator.GetDevice(&wide_id) }.ok();
+        match direct.or_else(|| find_active_endpoint_by_id_or_name(&enumerator, eRender, id)) {
+            Some(dev) => dev,
+            None => {
+                if !quiet_log {
+                    warn!(
+                        device_id = id,
+                        "Configured output device unavailable; temporarily falling back to default render endpoint"
+                    );
+                }
+                matched_preferred = false;
                 open_default()?
             }
         }
@@ -2612,15 +2952,19 @@ fn init_system_loopback(
     };
 
     // If Activate fails on a saved device_id (e.g. Bluetooth headset turned off at Windows logon
-    // returning 0x88890004 AUDCLNT_E_DEVICE_INVALIDATED), fall back cleanly to the default device!
+    // returning 0x88890004 AUDCLNT_E_DEVICE_INVALIDATED), fall back cleanly to the default device
+    // while flagging `matched_preferred = false` so the worker upgrades automatically once ready!
     let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
         Ok(client) => client,
-        Err(err) if device_id.is_some() && !used_fallback => {
-            warn!(
-                device_id = ?device_id,
-                error = ?err,
-                "Configured output device failed to activate (likely powered off/unplugged); falling back to default Windows output"
-            );
+        Err(err) if requested.is_some() && matched_preferred => {
+            if !quiet_log {
+                warn!(
+                    device_id = ?requested,
+                    error = ?err,
+                    "Configured output device failed to activate (likely initializing/unplugged); temporarily falling back to default Windows output"
+                );
+            }
+            matched_preferred = false;
             device = open_default()?;
             unsafe {
                 device
@@ -2665,7 +3009,14 @@ fn init_system_loopback(
             .GetService()
             .context("IAudioClient::GetService(IAudioCaptureClient) failed")?
     };
-    Ok((audio_client, capture_client, src_fmt?, dev_name, endpoint_id))
+    Ok((
+        audio_client,
+        capture_client,
+        src_fmt?,
+        dev_name,
+        endpoint_id,
+        matched_preferred,
+    ))
 }
 
 fn init_process_loopback(target_pid: u32) -> Result<(IAudioClient, IAudioCaptureClient, SourceFormat)> {
@@ -2829,9 +3180,18 @@ fn init_process_loopback(target_pid: u32) -> Result<(IAudioClient, IAudioCapture
 
 /// Initializes a WASAPI microphone endpoint (`eCapture`).
 /// When `device_id` is `None`, prefers `eCommunications` (headset/voice mic) first and falls back to `eConsole`.
+/// Returns `(client, capture_client, format, friendly_name, endpoint_id, matched_preferred)`.
 fn init_microphone(
     device_id: Option<&str>,
-) -> Result<(IAudioClient, IAudioCaptureClient, SourceFormat, String)> {
+    quiet_log: bool,
+) -> Result<(
+    IAudioClient,
+    IAudioCaptureClient,
+    SourceFormat,
+    String,
+    Option<String>,
+    bool,
+)> {
     let enumerator: IMMDeviceEnumerator = unsafe {
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .context("CoCreateInstance(MMDeviceEnumerator) failed")?
@@ -2846,18 +3206,21 @@ fn init_microphone(
         }
     };
 
-    let mut used_fallback = false;
-    let mut device = if let Some(id) = device_id.filter(|s| !s.is_empty()) {
+    let requested = device_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut matched_preferred = true;
+    let mut device = if let Some(id) = requested {
         let wide_id = HSTRING::from(id);
-        match unsafe { enumerator.GetDevice(&wide_id) } {
-            Ok(dev) => dev,
-            Err(err) => {
-                warn!(
-                    device_id = id,
-                    ?err,
-                    "Selected microphone not found; falling back to default communications/console microphone"
-                );
-                used_fallback = true;
+        let direct = unsafe { enumerator.GetDevice(&wide_id) }.ok();
+        match direct.or_else(|| find_active_endpoint_by_id_or_name(&enumerator, eCapture, id)) {
+            Some(dev) => dev,
+            None => {
+                if !quiet_log {
+                    warn!(
+                        device_id = id,
+                        "Selected microphone not found; temporarily falling back to default microphone"
+                    );
+                }
+                matched_preferred = false;
                 open_default()?
             }
         }
@@ -2867,12 +3230,15 @@ fn init_microphone(
 
     let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
         Ok(client) => client,
-        Err(err) if device_id.is_some() && !used_fallback => {
-            warn!(
-                device_id = ?device_id,
-                ?err,
-                "Selected microphone failed to activate (likely unplugged at startup); falling back to default microphone"
-            );
+        Err(err) if requested.is_some() && matched_preferred => {
+            if !quiet_log {
+                warn!(
+                    device_id = ?requested,
+                    ?err,
+                    "Selected microphone failed to activate (likely initializing/unplugged); temporarily falling back to default microphone"
+                );
+            }
+            matched_preferred = false;
             device = open_default()?;
             unsafe {
                 device
@@ -2887,6 +3253,7 @@ fn init_microphone(
 
     let friendly_name =
         get_device_friendly_name(&device).unwrap_or_else(|| "Default Microphone".to_string());
+    let endpoint_id = get_device_id(&device);
 
     let mix_fmt_ptr = unsafe {
         audio_client
@@ -2908,7 +3275,14 @@ fn init_microphone(
             .GetService()
             .context("Microphone IAudioClient::GetService(IAudioCaptureClient) failed")?
     };
-    Ok((audio_client, capture_client, src_fmt?, friendly_name))
+    Ok((
+        audio_client,
+        capture_client,
+        src_fmt?,
+        friendly_name,
+        endpoint_id,
+        matched_preferred,
+    ))
 }
 
 fn parse_wave_format(wfx_ptr: *const WAVEFORMATEX) -> Result<SourceFormat> {

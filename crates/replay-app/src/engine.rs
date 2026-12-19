@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -10,8 +11,8 @@ use replay_capture::{
     AudioCaptureWorker, AudioMode, CaptureOutcome, DesktopCapturer, ExtraAppLoopbackWorker,
     ExtraAppsMixer, GpuConverter, GraphicsContext, MicMixerWorker, MicRuntimeControls,
     RuntimeGuard, SendDxgiManager, SendTexture2D, SharedMicPcm, SystemAudioRuntimeControls,
-    current_foreground_game_process, current_foreground_pid, extract_exe_from_window_query,
-    find_audio_session_pid_for_exe, is_process_alive, process_exe_name_for_pid,
+    current_foreground_game_process, current_foreground_pid, enumerate_audio_session_apps,
+    extract_exe_from_window_query, is_process_alive, process_exe_name_for_pid,
     resolve_best_audio_pid_for_window, resolve_window_target_pid, spawn_extra_app_loopback_worker,
     spawn_game_audio_worker, spawn_mic_mixer_worker, spawn_mic_separate_worker,
     spawn_process_loopback_idle_worker, spawn_process_loopback_worker,
@@ -1141,8 +1142,8 @@ fn run_session_inner(
         None
     };
     let mut extra_app_workers: Vec<ExtraAppLoopbackWorker> = Vec::new();
-    let mut extra_app_cooldowns: std::collections::HashMap<String, Instant> =
-        std::collections::HashMap::new();
+    let mut extra_app_cooldowns: HashMap<String, Instant> = HashMap::new();
+    let mut extra_app_waiting_logged: HashSet<String> = HashSet::new();
 
     let (mut game_audio_worker, mut current_process_pid, mut current_process_name) =
         match spawn_game_audio_worker(
@@ -1169,12 +1170,26 @@ fn run_session_inner(
                 warn!(
                     error = %err,
                     process = ?initial_process_name,
-                    "Audio Track 1 initial Process Loopback activation failed (virtual mixers like Sonar/Equalizer APO may interfere — switch to System Loopback if silent)"
+                    "Audio Track 1 initial Process Loopback activation failed (e.g. Audiosrv initializing after boot or virtual mixer); keeping idle Track 1 AAC mixer active and retrying automatically"
                 );
                 if config.audio_mode == AudioModeConfig::ProcessLoopback {
                     initial_process_error = Some(format!("{err:#}"));
+                    game_audio_stop = Arc::new(AtomicBool::new(false));
+                    let idle_worker = spawn_process_loopback_idle_worker(
+                        config.audio_bitrate_kbps,
+                        session_start,
+                        Arc::clone(&ring_buffer),
+                        live_hub.clone(),
+                        shared_mic_pcm.clone(),
+                        extra_apps_mixer.clone(),
+                        Arc::clone(&system_audio_controls),
+                        Arc::clone(&game_audio_stop),
+                    )
+                    .ok();
+                    (idle_worker, None, None)
+                } else {
+                    (None, None, None)
                 }
-                (None, None, None)
             }
         };
 
@@ -1259,6 +1274,7 @@ fn run_session_inner(
     let mut pipeline_telemetry = PipelineTelemetry::new();
     let mut last_fg_check = Instant::now();
     let mut last_extra_apps_check = Instant::now() - Duration::from_secs(2);
+    let mut was_window_waiting = capturer.is_window_waiting();
     let mut total_captured_new_frames: u64 = 0;
     let mut last_capture_err_log: Option<Instant> = None;
     let mut failed_pid_cooldown: Option<(u32, Instant)> = None;
@@ -1358,11 +1374,28 @@ fn run_session_inner(
 
         reap_finished_muxers(&mut active_muxers);
 
-        if dynamic_process_mode && last_fg_check.elapsed() >= Duration::from_millis(250) {
+        let window_just_appeared = if is_window_capture {
+            let now_waiting = capturer.is_window_waiting();
+            let appeared = was_window_waiting && !now_waiting;
+            was_window_waiting = now_waiting;
+            appeared
+        } else {
+            false
+        };
+
+        let fg_poll_interval = if is_window_capture && capturer.is_window_waiting() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        if dynamic_process_mode
+            && (window_just_appeared || last_fg_check.elapsed() >= fg_poll_interval)
+        {
             last_fg_check = Instant::now();
             let desired: Option<(u32, String)> = if let Some(query) = window_capture_query {
                 // Keep Process Loopback strictly bound to the captured window's live PID even
-                // across Alt-Tab, minimize/reopen, or multi-process audio session spawn.
+                // across Alt-Tab, cold boot deferred launch, minimize/reopen, or multi-process audio spawn.
                 resolve_window_audio_target(&mut capturer, query)
             } else {
                 // Monitor mode: ignore shell/system windows and rust-replay itself so Alt-Tab
@@ -1373,7 +1406,7 @@ fn run_session_inner(
 
             if let Some((target_pid, target_name)) = desired {
                 let on_cooldown = failed_pid_cooldown
-                    .is_some_and(|(fp, ts)| fp == target_pid && ts.elapsed() < Duration::from_secs(5));
+                    .is_some_and(|(fp, ts)| fp == target_pid && ts.elapsed() < Duration::from_secs(2));
                 if target_pid != self_pid
                     && (Some(target_pid) != current_process_pid || game_audio_worker.is_none())
                     && !on_cooldown
@@ -1496,11 +1529,19 @@ fn run_session_inner(
         }
 
         // Reconcile per-app Process Loopback workers for user-selected extra apps
-        // (e.g. Discord.exe, Spotify.exe) every 1 second without restarting video or RingBuffer.
+        // (e.g. Discord.exe, Spotify.exe, serein.exe) every 1.5 seconds via a single batched
+        // `IAudioSessionManager2` scan so apps launched after Windows boot attach automatically!
         if let Some(ref mixer) = extra_apps_mixer {
-            if last_extra_apps_check.elapsed() >= Duration::from_secs(1) {
+            if last_extra_apps_check.elapsed() >= Duration::from_millis(1500) {
                 last_extra_apps_check = Instant::now();
                 let desired_exes = extra_audio_apps.lock().unwrap().clone();
+
+                // Drop waiting-log entries for apps the user unchecked.
+                extra_app_waiting_logged.retain(|k| {
+                    desired_exes
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(k))
+                });
 
                 // 1. Stop workers that were unchecked, exited, or match the active game PID.
                 let mut i = 0;
@@ -1527,16 +1568,34 @@ fn run_session_inner(
                     }
                 }
 
-                // 2. Attach workers for newly selected / newly launched apps (resolving the active audio PID).
-                for exe in &desired_exes {
-                    if current_process_name
-                        .as_deref()
-                        .is_some_and(|cur| cur.eq_ignore_ascii_case(exe))
-                    {
-                        continue;
-                    }
-                    let key = exe.to_ascii_lowercase();
-                    if let Some(active_pid) = find_audio_session_pid_for_exe(exe) {
+                // 2. Scan active WASAPI audio sessions once and attach any newly launched / ready
+                //    extra applications automatically without requiring manual UI refresh.
+                if !desired_exes.is_empty() {
+                    let active_sessions = enumerate_audio_session_apps();
+                    for exe in &desired_exes {
+                        if current_process_name
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(exe))
+                        {
+                            continue;
+                        }
+                        let key = exe.to_ascii_lowercase();
+                        let found_pid = active_sessions
+                            .iter()
+                            .find(|app| app.exe_name.eq_ignore_ascii_case(exe))
+                            .map(|app| app.pid);
+
+                        let Some(active_pid) = found_pid else {
+                            if extra_app_waiting_logged.insert(key) {
+                                info!(
+                                    app = %exe,
+                                    "Waiting for extra audio app \"{}\" to open an audio session after boot...",
+                                    exe
+                                );
+                            }
+                            continue;
+                        };
+
                         if active_pid == self_pid || Some(active_pid) == current_process_pid {
                             continue;
                         }
@@ -1557,14 +1616,22 @@ fn run_session_inner(
                         }
                         if extra_app_cooldowns
                             .get(&key)
-                            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
                         {
                             continue;
                         }
                         let pcm_buf = mixer.register_channel(active_pid, exe.clone());
                         match spawn_extra_app_loopback_worker(active_pid, exe.clone(), pcm_buf) {
                             Ok(worker) => {
+                                let was_waiting = extra_app_waiting_logged.remove(&key);
                                 extra_app_cooldowns.remove(&key);
+                                if was_waiting {
+                                    info!(
+                                        pid = active_pid,
+                                        app = %exe,
+                                        "Audio device/app reconnected automatically!"
+                                    );
+                                }
                                 extra_app_workers.push(worker);
                             }
                             Err(err) => {
@@ -1574,7 +1641,7 @@ fn run_session_inner(
                                     pid = active_pid,
                                     exe = %exe,
                                     error = %err,
-                                    "Failed to start extra-app Process Loopback worker"
+                                    "Failed to start extra-app Process Loopback worker; will retry in 2s"
                                 );
                             }
                         }
