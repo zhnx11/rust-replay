@@ -53,6 +53,7 @@ struct CliArgs {
     autostart_launch: bool,
     test_save_after: Option<Duration>,
     test_double_save: bool,
+    test_simulate_reinit_secs: Option<f64>,
     buffer_secs_override: Option<u32>,
     capture_window_override: Option<String>,
     resolution_override: Option<OutputResolution>,
@@ -75,6 +76,7 @@ impl CliArgs {
         let mut autostart_launch = false;
         let mut test_save_after: Option<Duration> = None;
         let mut test_double_save = false;
+        let mut test_simulate_reinit_secs: Option<f64> = None;
         let mut buffer_secs_override: Option<u32> = None;
         let mut capture_window_override: Option<String> = None;
         let mut resolution_override: Option<OutputResolution> = None;
@@ -163,6 +165,18 @@ impl CliArgs {
                 }
                 "--test-double-save" => {
                     test_double_save = true;
+                }
+                "--test-simulate-reinit" => {
+                    let val = args
+                        .next()
+                        .context("--test-simulate-reinit requires a number of seconds")?;
+                    let secs: f64 = val.parse().with_context(|| {
+                        format!("Invalid seconds value for --test-simulate-reinit: {val}")
+                    })?;
+                    if secs <= 0.0 || !secs.is_finite() {
+                        bail!("--test-simulate-reinit must be a positive number");
+                    }
+                    test_simulate_reinit_secs = Some(secs);
                 }
                 "--audio-mode" => {
                     let mode = args
@@ -270,6 +284,7 @@ impl CliArgs {
             autostart_launch,
             test_save_after,
             test_double_save,
+            test_simulate_reinit_secs,
             buffer_secs_override,
             capture_window_override,
             resolution_override,
@@ -512,6 +527,7 @@ fn main() -> Result<()> {
 
     let engine = Arc::new(ReplayEngine::new(
         cli.audio_pid_override,
+        cli.test_simulate_reinit_secs,
         config.mic_gain,
         config.mic_noise_gate,
         config.mic_noise_suppression,

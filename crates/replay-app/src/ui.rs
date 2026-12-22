@@ -1053,9 +1053,12 @@ impl ReplayApp {
             &mut self.clip_meta_cache,
         );
 
-        if needs_engine_restart && self.engine.is_running() {
-            // Run engine.restart() on a dedicated short-lived background thread so the eframe/egui
-            // UI thread NEVER blocks on thread `.join()` or Win32 message pumps!
+        let engine_running = self.engine.is_running();
+        let failed_initial_start = !engine_running && self.engine.status().last_error.is_some();
+
+        if (needs_engine_restart && engine_running) || failed_initial_start {
+            // Run engine.restart() / engine.start() on a dedicated short-lived background thread so
+            // the eframe/egui UI thread NEVER blocks on thread `.join()` or Win32 message pumps!
             self.is_restarting = true;
             self.ui_feedback = Some(("Применение изменений...".to_string(), false));
             let engine = Arc::clone(&self.engine);
@@ -1064,7 +1067,12 @@ impl ReplayApp {
             if let Err(err) = thread::Builder::new()
                 .name("engine-restart".to_string())
                 .spawn(move || {
-                    let res = engine.restart(new_cfg).map_err(|e| format!("{e:#}"));
+                    let res = if engine_running {
+                        engine.restart(new_cfg)
+                    } else {
+                        engine.start(new_cfg)
+                    }
+                    .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(UiCommand::EngineRestartFinished(res));
                     ctx.request_repaint();
                 })

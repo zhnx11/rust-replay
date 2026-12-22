@@ -163,12 +163,14 @@ pub struct ReplayEngine {
     is_saving: Arc<AtomicBool>,
     last_save_request: Arc<Mutex<Option<Instant>>>,
     pinned_audio_pid: Option<u32>,
+    simulate_reinit_secs: Option<f64>,
 }
 
 impl ReplayEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         pinned_audio_pid: Option<u32>,
+        simulate_reinit_secs: Option<f64>,
         initial_mic_gain: f32,
         initial_noise_gate: f32,
         initial_noise_suppression: bool,
@@ -198,6 +200,7 @@ impl ReplayEngine {
             is_saving: Arc::new(AtomicBool::new(false)),
             last_save_request: Arc::new(Mutex::new(None)),
             pinned_audio_pid,
+            simulate_reinit_secs,
         }
     }
 
@@ -306,6 +309,7 @@ impl ReplayEngine {
         let is_saving = Arc::clone(&self.is_saving);
         let stop_for_thread = Arc::clone(&stop_flag);
         let pinned_pid = self.pinned_audio_pid;
+        let simulate_reinit_secs = self.simulate_reinit_secs;
 
         let thread = thread::Builder::new()
             .name("replay-engine".to_string())
@@ -313,6 +317,7 @@ impl ReplayEngine {
                 run_engine_thread(
                     config,
                     pinned_pid,
+                    simulate_reinit_secs,
                     cmd_rx,
                     stop_for_thread,
                     status_shared,
@@ -908,6 +913,7 @@ fn spawn_encoder_thread(
 fn run_engine_thread(
     config: AppConfig,
     pinned_audio_pid: Option<u32>,
+    simulate_reinit_secs: Option<f64>,
     cmd_rx: mpsc::Receiver<EngineCmd>,
     stop_flag: Arc<AtomicBool>,
     status_shared: Arc<Mutex<EngineStatus>>,
@@ -939,6 +945,7 @@ fn run_engine_thread(
     if let Err(err) = run_session_inner(
         config,
         pinned_audio_pid,
+        simulate_reinit_secs,
         cmd_rx,
         stop_flag,
         status_shared,
@@ -961,6 +968,7 @@ fn run_engine_thread(
 fn run_session_inner(
     config: AppConfig,
     pinned_audio_pid: Option<u32>,
+    simulate_reinit_secs: Option<f64>,
     cmd_rx: mpsc::Receiver<EngineCmd>,
     stop_flag: Arc<AtomicBool>,
     status_shared: Arc<Mutex<EngineStatus>>,
@@ -1145,18 +1153,43 @@ fn run_session_inner(
     let mut extra_app_cooldowns: HashMap<String, Instant> = HashMap::new();
     let mut extra_app_waiting_logged: HashSet<String> = HashSet::new();
 
-    let (mut game_audio_worker, mut current_process_pid, mut current_process_name) =
-        match spawn_game_audio_worker(
-            initial_audio_mode,
-            config.audio_bitrate_kbps,
-            session_start,
-            Arc::clone(&ring_buffer),
-            live_hub.clone(),
-            shared_mic_pcm.clone(),
-            extra_apps_mixer.clone(),
-            Arc::clone(&system_audio_controls),
-            Arc::clone(&game_audio_stop),
-        ) {
+    // Retry Track 1 audio startup briefly on transient cold-boot errors so neither game audio nor
+    // mixed-in microphone ever stay permanently dead.
+    let (mut game_audio_worker, mut current_process_pid, mut current_process_name) = {
+        let mut spawn_result = None;
+        for attempt in 1..=3 {
+            game_audio_stop = Arc::new(AtomicBool::new(false));
+            match spawn_game_audio_worker(
+                initial_audio_mode.clone(),
+                config.audio_bitrate_kbps,
+                session_start,
+                Arc::clone(&ring_buffer),
+                live_hub.clone(),
+                shared_mic_pcm.clone(),
+                extra_apps_mixer.clone(),
+                Arc::clone(&system_audio_controls),
+                Arc::clone(&game_audio_stop),
+            ) {
+                Ok(ok) => {
+                    spawn_result = Some(Ok(ok));
+                    break;
+                }
+                Err(err) => {
+                    if attempt < 3 && config.audio_mode != AudioModeConfig::ProcessLoopback {
+                        warn!(
+                            attempt,
+                            error = %err,
+                            "Audio Track 1 startup transient failure; retrying in 300ms..."
+                        );
+                        thread::sleep(Duration::from_millis(300));
+                    } else {
+                        spawn_result = Some(Err(err));
+                        break;
+                    }
+                }
+            }
+        }
+        match spawn_result.unwrap() {
             Ok(Some((w, pid))) => {
                 let name = pid.and_then(|p| {
                     initial_process_name
@@ -1170,7 +1203,7 @@ fn run_session_inner(
                 warn!(
                     error = %err,
                     process = ?initial_process_name,
-                    "Audio Track 1 initial Process Loopback activation failed (e.g. Audiosrv initializing after boot or virtual mixer); keeping idle Track 1 AAC mixer active and retrying automatically"
+                    "Audio Track 1 initial startup failed (e.g. Audiosrv initializing after boot or virtual mixer); keeping fallback mixer active"
                 );
                 if config.audio_mode == AudioModeConfig::ProcessLoopback {
                     initial_process_error = Some(format!("{err:#}"));
@@ -1191,7 +1224,32 @@ fn run_session_inner(
                     (None, None, None)
                 }
             }
-        };
+        }
+    };
+
+    // If Track 1 failed to spawn in mixed-mic mode, rescue the microphone by promoting it to a
+    // standalone AAC Track 1 worker instead of letting `mic_mixer_worker` feed a dead queue!
+    if config.mic_enabled && mix_mic_into_track1 && game_audio_worker.is_none() {
+        warn!(
+            "Track 1 system audio worker failed to start; promoting microphone to standalone Track 1 AAC worker so voice still records"
+        );
+        if let Some(mut old_mix) = mic_mixer_worker.take() {
+            old_mix.stop_and_join();
+        }
+        shared_mic_pcm = None;
+        mic_audio_stop.store(false, Ordering::SeqCst);
+        game_audio_worker = spawn_mic_separate_worker(
+            AudioTrack::GameSystem,
+            config.mic_device_id.clone(),
+            config.audio_bitrate_kbps,
+            Arc::clone(&mic_controls),
+            Arc::clone(&system_audio_controls),
+            session_start,
+            Arc::clone(&ring_buffer),
+            live_hub.clone(),
+            Arc::clone(&mic_audio_stop),
+        );
+    }
 
     if config.mic_enabled && !mix_mic_into_track1 {
         // Keep microphone on Track 2 whenever Track 1 audio is enabled (even if Process Loopback
@@ -1675,8 +1733,19 @@ fn run_session_inner(
         } else {
             50
         };
+        // Optional headless test hook: simulate a `CaptureOutcome::Reinitializing` pause starting
+        // at t = 1.5 s so we can verify CFR PTS resync and A/V synchronization in `--test-save-after`.
+        let simulated_reinit_active = simulate_reinit_secs.is_some_and(|gap_secs| {
+            let elapsed = session_start.elapsed().as_secs_f64();
+            elapsed >= 1.5 && elapsed < (1.5 + gap_secs)
+        });
+
         let t_cap = Instant::now();
-        let acquire_res = capturer.acquire_frame(acquire_timeout_ms);
+        let acquire_res = if simulated_reinit_active {
+            Ok(CaptureOutcome::Reinitializing)
+        } else {
+            capturer.acquire_frame(acquire_timeout_ms)
+        };
         pipeline_telemetry.record_capture(t_cap.elapsed().as_secs_f64() * 1000.0);
 
         // Capture a fresh frame or reuse the already-converted NV12 VRAM texture on static frames
@@ -1750,8 +1819,31 @@ fn run_session_inner(
         if let Some(nv12_tex) = nv12_opt {
             // Anchor frame 0 to the shared `session_start` clock (same epoch as WASAPI audio),
             // then step strictly by rational CFR `frame_index * 10_000_000 / target_fps`.
-            let origin_hns = *video_origin_hns
-                .get_or_insert_with(|| (session_start.elapsed().as_nanos() / 100) as i64);
+            // CRITICAL: If capture paused (`Reinitializing` during Windows logon / UAC / lock
+            // screen / fullscreen switch / display sleep), advance `frame_index` to the current
+            // wall-clock slot so video PTS never permanently falls behind WASAPI audio PTS and
+            // `RingBuffer::snapshot()` never drops audio tracks!
+            let wall_hns = (session_start.elapsed().as_nanos() / 100) as i64;
+            let origin_hns = *video_origin_hns.get_or_insert(wall_hns);
+            let cfr_pts = origin_hns + cfr_offset_100ns(frame_index, target_fps);
+            if wall_hns.saturating_sub(cfr_pts) > frame_duration_hns.saturating_mul(2) {
+                let delta_hns = wall_hns.saturating_sub(origin_hns).max(0) as u128;
+                let wall_slot = ((delta_hns * target_fps.max(1) as u128 + 5_000_000u128)
+                    / 10_000_000u128) as u64;
+                if wall_slot > frame_index {
+                    let skipped_slots = wall_slot - frame_index;
+                    if skipped_slots >= (target_fps as u64 / 2).max(1) {
+                        info!(
+                            old_frame_index = frame_index,
+                            new_frame_index = wall_slot,
+                            skipped_slots,
+                            gap_ms = format_args!("{:.1}", (wall_hns - cfr_pts) as f64 / 10_000.0),
+                            "Resynced video CFR frame_index to wall-clock after capture pause/reinit (preserving A/V sync)"
+                        );
+                    }
+                    frame_index = wall_slot;
+                }
+            }
             let pts_hns = origin_hns + cfr_offset_100ns(frame_index, target_fps);
             frame_index += 1;
 
