@@ -51,10 +51,13 @@ use windows::core::{BOOL, IInspectable, Interface, PWSTR};
 /// Standard backoff interval between DXGI Desktop Duplication reinitialization retries during
 /// isolated fullscreen / resolution mode switches.
 const REINIT_BACKOFF: Duration = Duration::from_millis(65);
-/// Sliding window duration used to detect `DXGI_ERROR_ACCESS_LOST` storms (>3 events in 2s).
-const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(2);
-/// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` that triggers storm mode.
+/// Sliding window duration used to detect `DXGI_ERROR_ACCESS_LOST` storms (>=3 events in 3s).
+const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(3);
+/// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` that triggers
+/// automatic fallback from DXGI Desktop Duplication to Windows.Graphics.Capture (WGC).
 const ACCESS_LOST_STORM_THRESHOLD: usize = 3;
+/// Cooldown before retrying an automatic DXGI -> WGC fallback if WGC creation failed once.
+const WGC_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 /// Reconnect polling interval for WGC Window Capture when the target window is minimized or closed.
 const WINDOW_RECONNECT_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -368,6 +371,7 @@ enum CaptureBackend {
 ///   reconnect on minimize/close/reopen and PID tracking for Process Loopback audio.
 pub struct DesktopCapturer {
     backend: CaptureBackend,
+    last_wgc_fallback_attempt: Option<Instant>,
 }
 
 impl DesktopCapturer {
@@ -381,6 +385,7 @@ impl DesktopCapturer {
             let win_cap = WgcWindowCapturer::new(device, context, title_or_exe.clone())?;
             return Ok(Self {
                 backend: CaptureBackend::WgcWindow(win_cap),
+                last_wgc_fallback_attempt: None,
             });
         }
 
@@ -395,6 +400,7 @@ impl DesktopCapturer {
                         Ok(dxgi) => {
                             return Ok(Self {
                                 backend: CaptureBackend::Dxgi(dxgi),
+                                last_wgc_fallback_attempt: None,
                             });
                         }
                         Err(err) => {
@@ -418,6 +424,7 @@ impl DesktopCapturer {
                     let dxgi = DxgiCapturer::new_deferred(device, context)?;
                     return Ok(Self {
                         backend: CaptureBackend::Dxgi(dxgi),
+                        last_wgc_fallback_attempt: None,
                     });
                 }
                 warn!(
@@ -427,11 +434,13 @@ impl DesktopCapturer {
                 let wgc = WgcCapturer::new(device, context)?;
                 Ok(Self {
                     backend: CaptureBackend::Wgc(wgc),
+                    last_wgc_fallback_attempt: None,
                 })
             }
             CaptureBackendChoice::Wgc => match WgcCapturer::new(device.clone(), context.clone()) {
                 Ok(wgc) => Ok(Self {
                     backend: CaptureBackend::Wgc(wgc),
+                    last_wgc_fallback_attempt: None,
                 }),
                 Err(err) => {
                     warn!(
@@ -441,6 +450,7 @@ impl DesktopCapturer {
                     let dxgi = DxgiCapturer::new(device, context)?;
                     Ok(Self {
                         backend: CaptureBackend::Dxgi(dxgi),
+                        last_wgc_fallback_attempt: None,
                     })
                 }
             },
@@ -521,6 +531,52 @@ impl DesktopCapturer {
     }
 
     pub fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
+        // Automatic DXGI -> WGC failover when DXGI enters a DXGI_ERROR_ACCESS_LOST storm
+        // (>= 3 events in 3 s, common on stretched 4:3 format=28 RGBA8 fullscreen games).
+        // Switching in-place preserves HardwareEncoder and RingBuffer with zero audio/video reset!
+        let should_switch_to_wgc = match &self.backend {
+            CaptureBackend::Dxgi(d) => {
+                d.should_fallback_to_wgc()
+                    && self
+                        .last_wgc_fallback_attempt
+                        .is_none_or(|t| t.elapsed() >= WGC_FALLBACK_RETRY_COOLDOWN)
+            }
+            _ => false,
+        };
+        if should_switch_to_wgc {
+            self.last_wgc_fallback_attempt = Some(Instant::now());
+            if let CaptureBackend::Dxgi(ref mut dxgi) = self.backend {
+                let device = dxgi.device.clone();
+                let context = dxgi.context.clone();
+                let events = dxgi.recent_access_lost.len();
+                let prev_w = dxgi.width;
+                let prev_h = dxgi.height;
+                let prev_fmt = dxgi.format.0;
+                // Release DXGI duplication before creating the WGC monitor session so DWM/driver
+                // has clean ownership of the primary display output.
+                dxgi.duplication = None;
+                match WgcCapturer::new(device, context) {
+                    Ok(wgc) => {
+                        warn!(
+                            events_in_3s = events,
+                            prev_res = format_args!("{prev_w}x{prev_h}"),
+                            prev_format = prev_fmt,
+                            wgc_res = format_args!("{}x{}", wgc.width, wgc.height),
+                            "DXGI_ERROR_ACCESS_LOST storm detected (>= 3 events in 3s); automatically switching capture backend from DXGI to WGC (preserving encoder & RingBuffer)"
+                        );
+                        self.backend = CaptureBackend::Wgc(wgc);
+                    }
+                    Err(err) => {
+                        warn!(
+                            events_in_3s = events,
+                            error = %err,
+                            "Automatic DXGI -> WGC fallback failed; staying on DXGI with storm backoff"
+                        );
+                    }
+                }
+            }
+        }
+
         match &mut self.backend {
             CaptureBackend::Wgc(w) => w.acquire_frame(timeout_ms),
             CaptureBackend::WgcWindow(w) => w.acquire_frame(timeout_ms),
@@ -1598,6 +1654,11 @@ impl DxgiCapturer {
         count
     }
 
+    fn should_fallback_to_wgc(&self) -> bool {
+        self.in_access_lost_storm
+            || self.recent_access_lost.len() >= ACCESS_LOST_STORM_THRESHOLD
+    }
+
     fn maybe_exit_storm(&mut self) {
         if self.in_access_lost_storm {
             if let Some(last) = self.last_access_lost {
@@ -1824,19 +1885,19 @@ impl DxgiCapturer {
         }
         self.recent_access_lost.push_back(now);
 
-        if self.recent_access_lost.len() > ACCESS_LOST_STORM_THRESHOLD {
+        if self.recent_access_lost.len() >= ACCESS_LOST_STORM_THRESHOLD {
             if !self.in_access_lost_storm {
                 self.in_access_lost_storm = true;
                 self.storm_suppressed_events = 0;
                 self.storm_backoff = Duration::from_millis(250);
                 warn!(
                     code = format_args!("0x{:08x}", code.0 as u32),
-                    events_in_2s = self.recent_access_lost.len(),
+                    events_in_3s = self.recent_access_lost.len(),
                     backoff_ms = self.storm_backoff.as_millis(),
                     prev_width = self.width,
                     prev_height = self.height,
                     prev_format = self.format.0,
-                    "Entering DXGI_ERROR_ACCESS_LOST storm (>3 events in 2s); increasing reinit backoff to 250–500ms and silencing repeated logs"
+                    "Entering DXGI_ERROR_ACCESS_LOST storm (>= 3 events in 3s); triggering automatic WGC fallback"
                 );
             } else {
                 self.storm_suppressed_events = self.storm_suppressed_events.saturating_add(1);

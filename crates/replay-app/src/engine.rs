@@ -1335,6 +1335,7 @@ fn run_session_inner(
     let mut was_window_waiting = capturer.is_window_waiting();
     let mut total_captured_new_frames: u64 = 0;
     let mut last_capture_err_log: Option<Instant> = None;
+    let mut last_resync_log: Option<Instant> = None;
     let mut failed_pid_cooldown: Option<(u32, Instant)> = None;
     let mut active_muxers: Vec<JoinHandle<Result<PathBuf>>> = Vec::new();
     let mut live_recorder: Option<LiveMp4Recorder> = None;
@@ -1832,12 +1833,17 @@ fn run_session_inner(
                     / 10_000_000u128) as u64;
                 if wall_slot > frame_index {
                     let skipped_slots = wall_slot - frame_index;
-                    if skipped_slots >= (target_fps as u64 / 2).max(1) {
+                    let gap_ms = (wall_hns - cfr_pts) as f64 / 10_000.0;
+                    if gap_ms > 2000.0
+                        && last_resync_log
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                    {
+                        last_resync_log = Some(Instant::now());
                         info!(
                             old_frame_index = frame_index,
                             new_frame_index = wall_slot,
                             skipped_slots,
-                            gap_ms = format_args!("{:.1}", (wall_hns - cfr_pts) as f64 / 10_000.0),
+                            gap_ms = format_args!("{:.1}", gap_ms),
                             "Resynced video CFR frame_index to wall-clock after capture pause/reinit (preserving A/V sync)"
                         );
                     }

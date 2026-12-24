@@ -1,21 +1,23 @@
 use anyhow::{Context, Result};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -58,6 +60,7 @@ pub struct GpuConverter {
     cached_input: Option<(usize, u32, u32, i32, ID3D11VideoProcessorInputView)>,
     input_width: u32,
     input_height: u32,
+    input_format: DXGI_FORMAT,
     output_width: u32,
     output_height: u32,
     fps: u32,
@@ -136,6 +139,7 @@ impl GpuConverter {
             cached_input: None,
             input_width: in_w,
             input_height: in_h,
+            input_format: DXGI_FORMAT_B8G8R8A8_UNORM,
             output_width: out_w,
             output_height: out_h,
             fps,
@@ -167,20 +171,24 @@ impl GpuConverter {
         let src_w = desc.Width.max(2);
         let src_h = desc.Height.max(2);
 
-        // If the input texture dimensions changed (e.g., CS2 launched in 4:3 1280x960 fullscreen),
-        // rebuild the VideoProcessor + input/output views for the new source size while keeping
-        // the output NV12 textures and resolution completely unchanged!
-        if src_w != self.input_width || src_h != self.input_height {
+        // If the input texture dimensions OR pixel format changed (e.g., CS2 launched in 4:3
+        // 1024x768 / 1280x960 fullscreen switching BGRA8 format=87 -> RGBA8 format=28), rebuild
+        // the VideoProcessor + input/output views cleanly while keeping the output NV12 textures
+        // and resolution completely unchanged!
+        if src_w != self.input_width || src_h != self.input_height || desc.Format != self.input_format
+        {
             info!(
                 old_src_w = self.input_width,
                 old_src_h = self.input_height,
+                old_format = self.input_format.0,
                 new_src_w = src_w,
                 new_src_h = src_h,
+                new_format = desc.Format.0,
                 fixed_out_w = self.output_width,
                 fixed_out_h = self.output_height,
-                "Input resolution changed — reconfiguring GPU VideoProcessor scaler (encoder & RingBuffer preserved)"
+                "Input resolution/format changed — reconfiguring GPU VideoProcessor scaler (encoder & RingBuffer preserved)"
             );
-            self.reconfigure_for_input_size(src_w, src_h)?;
+            self.reconfigure_for_input_size(src_w, src_h, desc.Format)?;
         }
 
         let input_ptr = input_bgra.as_raw() as usize;
@@ -212,7 +220,12 @@ impl GpuConverter {
                         &input_view_desc,
                         Some(&mut input_view),
                     )
-                    .context("CreateVideoProcessorInputView failed")?;
+                    .with_context(|| {
+                        format!(
+                            "CreateVideoProcessorInputView failed for {}x{} format={fmt_id}",
+                            src_w, src_h
+                        )
+                    })?;
             }
             let input_view = input_view.context("CreateVideoProcessorInputView returned null")?;
             self.cached_input = Some((input_ptr, src_w, src_h, fmt_id, input_view));
@@ -266,7 +279,12 @@ impl GpuConverter {
         Ok(output_tex)
     }
 
-    fn reconfigure_for_input_size(&mut self, new_in_w: u32, new_in_h: u32) -> Result<()> {
+    fn reconfigure_for_input_size(
+        &mut self,
+        new_in_w: u32,
+        new_in_h: u32,
+        new_in_format: DXGI_FORMAT,
+    ) -> Result<()> {
         // Drop cached input view and stale NV12 handle before replacing enumerator/processor.
         self.cached_input = None;
         self.last_nv12 = None;
@@ -283,6 +301,17 @@ impl GpuConverter {
             self.scale_mode,
         )?;
 
+        // Verify GPU VideoProcessor explicitly advertises input support for `new_in_format`
+        // (e.g. DXGI_FORMAT_R8G8B8A8_UNORM format=28 on fullscreen 4:3 games).
+        let fmt_flags = unsafe { new_enum.CheckVideoProcessorFormat(new_in_format).unwrap_or(0) };
+        if (fmt_flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32) == 0 {
+            warn!(
+                format = new_in_format.0,
+                flags = fmt_flags,
+                "GPU VideoProcessor did not advertise D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT for incoming format; attempting input view creation anyway"
+            );
+        }
+
         // Recreate output views against the new enumerator (reusing existing NV12 VRAM textures!).
         for slot in &mut self.nv12_pool {
             slot.output_view =
@@ -293,6 +322,7 @@ impl GpuConverter {
         self.processor = new_proc;
         self.input_width = new_in_w;
         self.input_height = new_in_h;
+        self.input_format = new_in_format;
         Ok(())
     }
 
