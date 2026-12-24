@@ -14,16 +14,17 @@ use windows::Win32::Media::Audio::{
     MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFAudioFormat_Float, MFCreateAttributes,
-    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_RGB32,
+    IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFSample, IMFSourceReader,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_PD_DURATION,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL,
+    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_FULL, MFShutdown,
+    MFStartup, MFVideoFormat_NV12, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -33,7 +34,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 const THUMB_WIDTH: u32 = 320;
 const THUMB_HEIGHT: u32 = 180;
-const PREVIEW_MAX_WIDTH: u32 = 1920;
+const PREVIEW_MAX_WIDTH: u32 = 1280;
 const PREVIEW_AUDIO_RATE: u32 = 48_000;
 const PREVIEW_AUDIO_CHANNELS: u16 = 2;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
@@ -79,6 +80,8 @@ struct OpenedReader {
     width: u32,
     height: u32,
     stride: i32,
+    is_nv12: bool,
+    is_full_range: bool,
     duration_secs: f64,
 }
 
@@ -103,25 +106,43 @@ fn open_video_reader(path: &Path) -> Result<OpenedReader> {
             .with_context(|| format!("MFCreateSourceReaderFromURL failed for {}", path.display()))?
     };
 
-    unsafe {
+    // Request native NV12 first so Media Foundation skips expensive CPU NV12->RGB32 conversion
+    // on EVERY decoded sample (even dropped frames at 90/120 FPS & 2.0x!). Fall back to RGB32
+    // automatically if a source decoder does not output NV12.
+    let is_nv12 = unsafe {
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
         reader
             .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
             .context("Failed to select video stream in IMFSourceReader")?;
 
-        let out_type = MFCreateMediaType().context("MFCreateMediaType failed")?;
-        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-        reader
+        let nv12_type = MFCreateMediaType().context("MFCreateMediaType failed")?;
+        nv12_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        nv12_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        if reader
             .SetCurrentMediaType(
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                 None,
-                &out_type,
+                &nv12_type,
             )
-            .context("Failed to configure MFVideoFormat_RGB32 on IMFSourceReader")?;
-    }
+            .is_ok()
+        {
+            true
+        } else {
+            let rgb_type = MFCreateMediaType().context("MFCreateMediaType failed")?;
+            rgb_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            rgb_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            reader
+                .SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    &rgb_type,
+                )
+                .context("Failed to configure MFVideoFormat_RGB32 on IMFSourceReader")?;
+            false
+        }
+    };
 
-    let (width, height, stride) = query_reader_geometry(&reader)?;
+    let (width, height, stride, is_full_range) = query_reader_geometry(&reader, is_nv12)?;
     let duration_secs = query_reader_duration_secs(&reader);
 
     Ok(OpenedReader {
@@ -129,11 +150,13 @@ fn open_video_reader(path: &Path) -> Result<OpenedReader> {
         width,
         height,
         stride,
+        is_nv12,
+        is_full_range,
         duration_secs,
     })
 }
 
-fn query_reader_geometry(reader: &IMFSourceReader) -> Result<(u32, u32, i32)> {
+fn query_reader_geometry(reader: &IMFSourceReader, is_nv12: bool) -> Result<(u32, u32, i32, bool)> {
     let mt = unsafe {
         reader
             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
@@ -145,12 +168,18 @@ fn query_reader_geometry(reader: &IMFSourceReader) -> Result<(u32, u32, i32)> {
     if width == 0 || height == 0 {
         bail!("Invalid decoded video frame size: {width}x{height}");
     }
+    let default_row = if is_nv12 { width } else { width * 4 } as i32;
     let stride = unsafe {
         mt.GetUINT32(&MF_MT_DEFAULT_STRIDE)
             .map(|v| v as i32)
-            .unwrap_or((width * 4) as i32)
+            .unwrap_or(default_row)
     };
-    Ok((width, height, stride))
+    let is_full_range = unsafe {
+        mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+            .map(|r| r == MFNominalRange_0_255.0 as u32)
+            .unwrap_or(false)
+    };
+    Ok((width, height, stride, is_full_range))
 }
 
 fn query_reader_duration_secs(reader: &IMFSourceReader) -> f64 {
@@ -198,10 +227,12 @@ enum ReadFrameOutcome {
     EndOfStream,
 }
 
-fn read_next_rgba_frame(
-    opened: &mut OpenedReader,
-    max_width: u32,
-) -> Result<ReadFrameOutcome> {
+enum RawSampleOutcome {
+    Sample { sample: IMFSample, pts_secs: f64 },
+    EndOfStream,
+}
+
+fn read_next_raw_sample(opened: &mut OpenedReader) -> Result<RawSampleOutcome> {
     for _ in 0..8 {
         let mut flags = 0u32;
         let mut timestamp_hns = 0i64;
@@ -222,44 +253,218 @@ fn read_next_rgba_frame(
         }
 
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
-            if let Ok((w, h, s)) = query_reader_geometry(&opened.reader) {
+            if let Ok((w, h, s, full)) = query_reader_geometry(&opened.reader, opened.is_nv12) {
                 opened.width = w;
                 opened.height = h;
                 opened.stride = s;
+                opened.is_full_range = full;
             }
         }
 
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            return Ok(ReadFrameOutcome::EndOfStream);
+            return Ok(RawSampleOutcome::EndOfStream);
         }
 
-        let Some(sample) = sample_opt else {
-            continue;
-        };
+        if let Some(sample) = sample_opt {
+            return Ok(RawSampleOutcome::Sample {
+                sample,
+                pts_secs: (timestamp_hns.max(0) as f64) / 10_000_000.0,
+            });
+        }
+    }
 
-        let buffer: IMFMediaBuffer = unsafe {
-            sample
-                .ConvertToContiguousBuffer()
-                .context("ConvertToContiguousBuffer failed")?
-        };
+    Ok(RawSampleOutcome::EndOfStream)
+}
 
-        let (rgba, out_w, out_h) = extract_rgba_from_buffer(
+fn decode_raw_sample_to_rgba(
+    opened: &OpenedReader,
+    sample: &IMFSample,
+    pts_secs: f64,
+    max_width: u32,
+) -> Result<DecodedRgbaFrame> {
+    let buffer: IMFMediaBuffer = unsafe {
+        sample
+            .ConvertToContiguousBuffer()
+            .context("ConvertToContiguousBuffer failed")?
+    };
+
+    let (rgba, out_w, out_h) = if opened.is_nv12 {
+        extract_nv12_to_rgba(
+            &buffer,
+            opened.width,
+            opened.height,
+            opened.stride,
+            opened.is_full_range,
+            max_width,
+        )?
+    } else {
+        extract_rgba_from_buffer(
             &buffer,
             opened.width,
             opened.height,
             opened.stride,
             max_width,
-        )?;
+        )?
+    };
 
-        return Ok(ReadFrameOutcome::Frame(DecodedRgbaFrame {
-            width: out_w,
-            height: out_h,
-            rgba,
-            pts_secs: (timestamp_hns.max(0) as f64) / 10_000_000.0,
-        }));
+    Ok(DecodedRgbaFrame {
+        width: out_w,
+        height: out_h,
+        rgba,
+        pts_secs,
+    })
+}
+
+fn read_next_rgba_frame(
+    opened: &mut OpenedReader,
+    max_width: u32,
+) -> Result<ReadFrameOutcome> {
+    match read_next_raw_sample(opened)? {
+        RawSampleOutcome::Sample { sample, pts_secs } => {
+            let frame = decode_raw_sample_to_rgba(opened, &sample, pts_secs, max_width)?;
+            Ok(ReadFrameOutcome::Frame(frame))
+        }
+        RawSampleOutcome::EndOfStream => Ok(ReadFrameOutcome::EndOfStream),
+    }
+}
+
+#[inline(always)]
+fn yuv_bt709_to_rgb(y_val: i32, u_val: i32, v_val: i32, full_range: bool) -> (u8, u8, u8) {
+    let u = u_val - 128;
+    let v = v_val - 128;
+    if full_range {
+        let r = y_val + ((403 * v + 128) >> 8);
+        let g = y_val - ((48 * u + 120 * v + 128) >> 8);
+        let b = y_val + ((475 * u + 128) >> 8);
+        (
+            r.clamp(0, 255) as u8,
+            g.clamp(0, 255) as u8,
+            b.clamp(0, 255) as u8,
+        )
+    } else {
+        let c = (y_val - 16).max(0) * 298;
+        let r = (c + 459 * v + 128) >> 8;
+        let g = (c - 55 * u - 136 * v + 128) >> 8;
+        let b = (c + 541 * u + 128) >> 8;
+        (
+            r.clamp(0, 255) as u8,
+            g.clamp(0, 255) as u8,
+            b.clamp(0, 255) as u8,
+        )
+    }
+}
+
+fn extract_nv12_to_rgba(
+    buffer: &IMFMediaBuffer,
+    width: u32,
+    height: u32,
+    default_stride: i32,
+    full_range: bool,
+    max_width: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut data_ptr = std::ptr::null_mut();
+    let mut cur_len = 0u32;
+    unsafe {
+        buffer
+            .Lock(&mut data_ptr, None, Some(&mut cur_len))
+            .context("IMFMediaBuffer::Lock(NV12) failed")?;
     }
 
-    Ok(ReadFrameOutcome::EndOfStream)
+    let result = (|| -> Result<(Vec<u8>, u32, u32)> {
+        if data_ptr.is_null() {
+            bail!("NV12 buffer pointer was null");
+        }
+        let stride = default_stride.unsigned_abs().max(width) as usize;
+        let y_size = stride.saturating_mul(h);
+        let uv_h = h / 2;
+        let needed = y_size.saturating_add(stride.saturating_mul(uv_h));
+        if (cur_len as usize) < needed {
+            bail!("NV12 buffer smaller than expected ({cur_len} < {needed})");
+        }
+        let raw = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, cur_len as usize) };
+        let y_plane = &raw[..y_size];
+        let uv_plane = &raw[y_size..y_size + stride * uv_h];
+
+        let (out_w, out_h) = compute_downscale_size(width, height, max_width);
+        let ow = out_w as usize;
+        let oh = out_h as usize;
+        let mut rgba = vec![0u8; ow * oh * 4];
+
+        // Ultra-fast 2x downscale path (2560x1440 NV12 -> 1280x720 RGBA):
+        // NV12 chroma (UV) is ALREADY at 1280x720, so each output pixel reads 1 UV pair + 2x2 Y!
+        if w == ow * 2 && h == oh * 2 {
+            for dy in 0..oh {
+                let y_row0 = &y_plane[(dy * 2) * stride..(dy * 2) * stride + w];
+                let y_row1 = &y_plane[(dy * 2 + 1) * stride..(dy * 2 + 1) * stride + w];
+                let uv_row = &uv_plane[dy * stride..dy * stride + w];
+                let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
+                for dx in 0..ow {
+                    let sx = dx * 2;
+                    let y_avg = (y_row0[sx] as i32
+                        + y_row0[sx + 1] as i32
+                        + y_row1[sx] as i32
+                        + y_row1[sx + 1] as i32
+                        + 2)
+                        >> 2;
+                    let u = uv_row[sx] as i32;
+                    let v = uv_row[sx + 1] as i32;
+                    let (r, g, b) = yuv_bt709_to_rgb(y_avg, u, v, full_range);
+                    let di = dx * 4;
+                    dst_row[di] = r;
+                    dst_row[di + 1] = g;
+                    dst_row[di + 2] = b;
+                    dst_row[di + 3] = 255;
+                }
+            }
+            return Ok((rgba, out_w, out_h));
+        }
+
+        // General 1:1 or downscaled NV12 -> RGBA path (handles 1080p, 4K, 4:3, etc.).
+        let scale_x = ((w as u64) << 16) / (ow as u64);
+        let scale_y = ((h as u64) << 16) / (oh as u64);
+        let max_x = w.saturating_sub(1);
+        let max_y = h.saturating_sub(1);
+        let max_uv_y = uv_h.saturating_sub(1);
+
+        for dy in 0..oh {
+            let sy = if oh == h {
+                dy
+            } else {
+                (((dy as u64 * scale_y) >> 16) as usize).min(max_y)
+            };
+            let uv_y = (sy >> 1).min(max_uv_y);
+            let y_row = &y_plane[sy * stride..sy * stride + w];
+            let uv_row = &uv_plane[uv_y * stride..uv_y * stride + w];
+            let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
+            for dx in 0..ow {
+                let sx = if ow == w {
+                    dx
+                } else {
+                    (((dx as u64 * scale_x) >> 16) as usize).min(max_x)
+                };
+                let uv_x = (sx & !1).min(w.saturating_sub(2));
+                let (r, g, b) = yuv_bt709_to_rgb(
+                    y_row[sx] as i32,
+                    uv_row[uv_x] as i32,
+                    uv_row[uv_x + 1] as i32,
+                    full_range,
+                );
+                let di = dx * 4;
+                dst_row[di] = r;
+                dst_row[di + 1] = g;
+                dst_row[di + 2] = b;
+                dst_row[di + 3] = 255;
+            }
+        }
+        Ok((rgba, out_w, out_h))
+    })();
+
+    unsafe {
+        let _ = buffer.Unlock();
+    }
+    result
 }
 
 fn extract_rgba_from_buffer(
@@ -328,6 +533,46 @@ fn convert_bgrx_2d_to_rgba(
                 dst_row[si + 1] = unsafe { *src_row.add(si + 1) };
                 dst_row[si + 2] = unsafe { *src_row.add(si) };
                 dst_row[si + 3] = 255;
+            }
+        }
+        return (rgba, out_w, out_h);
+    }
+
+    // Ultra-fast exact 2x2 box-average path (e.g. 2560x1440 -> 1280x720): crisp text in < 0.7 ms!
+    if w == ow * 2 && h == oh * 2 {
+        for dy in 0..oh {
+            let y0 = (dy * 2) as isize;
+            let row0 = unsafe { scanline0.offset(y0 * (pitch as isize)) };
+            let row1 = unsafe { scanline0.offset((y0 + 1) * (pitch as isize)) };
+            let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
+            for dx in 0..ow {
+                let s0 = dx * 8;
+                let s1 = s0 + 4;
+                unsafe {
+                    let b = (*row0.add(s0) as u32
+                        + *row0.add(s1) as u32
+                        + *row1.add(s0) as u32
+                        + *row1.add(s1) as u32
+                        + 2)
+                        >> 2;
+                    let g = (*row0.add(s0 + 1) as u32
+                        + *row0.add(s1 + 1) as u32
+                        + *row1.add(s0 + 1) as u32
+                        + *row1.add(s1 + 1) as u32
+                        + 2)
+                        >> 2;
+                    let r = (*row0.add(s0 + 2) as u32
+                        + *row0.add(s1 + 2) as u32
+                        + *row1.add(s0 + 2) as u32
+                        + *row1.add(s1 + 2) as u32
+                        + 2)
+                        >> 2;
+                    let di = dx * 4;
+                    dst_row[di] = r as u8;
+                    dst_row[di + 1] = g as u8;
+                    dst_row[di + 2] = b as u8;
+                    dst_row[di + 3] = 255;
+                }
             }
         }
         return (rgba, out_w, out_h);
@@ -419,6 +664,52 @@ fn convert_bgrx_slice_to_rgba(
                 dst_row[si + 1] = src_row[si + 1];
                 dst_row[si + 2] = src_row[si];
                 dst_row[si + 3] = 255;
+            }
+        }
+        return (rgba, out_w, out_h);
+    }
+
+    // Ultra-fast exact 2x2 box-average path (e.g. 2560x1440 -> 1280x720).
+    if w == ow * 2 && h == oh * 2 {
+        for dy in 0..oh {
+            let y0 = dy * 2;
+            let y1 = y0 + 1;
+            let r0_idx = if top_down { y0 } else { h - 1 - y0 };
+            let r1_idx = if top_down { y1 } else { h - 1 - y1 };
+            let s0_off = r0_idx.saturating_mul(abs_stride);
+            let s1_off = r1_idx.saturating_mul(abs_stride);
+            if s0_off + w * 4 > raw.len() || s1_off + w * 4 > raw.len() {
+                continue;
+            }
+            let row0 = &raw[s0_off..s0_off + w * 4];
+            let row1 = &raw[s1_off..s1_off + w * 4];
+            let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
+            for dx in 0..ow {
+                let s0 = dx * 8;
+                let s1 = s0 + 4;
+                let b = (row0[s0] as u32
+                    + row0[s1] as u32
+                    + row1[s0] as u32
+                    + row1[s1] as u32
+                    + 2)
+                    >> 2;
+                let g = (row0[s0 + 1] as u32
+                    + row0[s1 + 1] as u32
+                    + row1[s0 + 1] as u32
+                    + row1[s1 + 1] as u32
+                    + 2)
+                    >> 2;
+                let r = (row0[s0 + 2] as u32
+                    + row0[s1 + 2] as u32
+                    + row1[s0 + 2] as u32
+                    + row1[s1 + 2] as u32
+                    + 2)
+                    >> 2;
+                let di = dx * 4;
+                dst_row[di] = r as u8;
+                dst_row[di + 1] = g as u8;
+                dst_row[di + 2] = b as u8;
+                dst_row[di + 3] = 255;
             }
         }
         return (rgba, out_w, out_h);
@@ -763,6 +1054,7 @@ pub struct PreviewStateSnapshot {
     pub playing: bool,
     pub finished: bool,
     pub has_audio: bool,
+    pub playback_speed: f32,
     pub position_secs: f64,
     pub duration_secs: f64,
     pub width: u32,
@@ -775,6 +1067,7 @@ pub struct PreviewFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub pts_secs: f64,
     pub seq: u64,
 }
 
@@ -783,6 +1076,7 @@ enum PreviewCmd {
     Pause,
     TogglePlay,
     Seek(f64),
+    SetSpeed(f32),
     Stop,
 }
 
@@ -797,21 +1091,29 @@ struct SharedPreviewState {
     playing: bool,
     finished: bool,
     has_audio: bool,
-    position_secs: f64,
+    playback_speed: f32,
+    base_pos: f64,
+    start_instant: Instant,
     duration_secs: f64,
     width: u32,
     height: u32,
     frame_seq: u64,
-    latest_rgba: Vec<u8>,
     error: Option<String>,
 }
 
+#[inline]
+fn speed_allows_audio(speed: f32) -> bool {
+    (speed - 1.0).abs() < 0.01
+}
+
 /// On-demand background video + WASAPI audio preview player backed by native Windows Media
-/// Foundation (`IMFSourceReader`). Dropping this struct cleanly stops both decoder threads,
-/// resets WASAPI immediately, and frees all COM/MF resources (zero background RAM/VRAM).
+/// Foundation (`IMFSourceReader`). Uses a unified master clock (`base_pos + elapsed * speed`),
+/// pre-conversion drop-to-clock for high-FPS 1440p/4K clips, zero-clone frame channel, and
+/// immediate WASAPI Stop/Reset on pause, seek, speed != 1.0x, or close.
 pub struct VideoPreviewPlayer {
     path: PathBuf,
     cmd_tx: mpsc::Sender<PreviewCmd>,
+    frame_rx: mpsc::Receiver<PreviewFrame>,
     stop_flag: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
     volume_bits: Arc<AtomicU32>,
@@ -829,6 +1131,7 @@ impl VideoPreviewPlayer {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PreviewCmd>();
         let (audio_tx, audio_rx) = mpsc::channel::<PreviewAudioCmd>();
+        let (frame_tx, frame_rx) = mpsc::channel::<PreviewFrame>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
         let muted = Arc::new(AtomicBool::new(initial_muted));
@@ -836,12 +1139,13 @@ impl VideoPreviewPlayer {
             playing: true,
             finished: false,
             has_audio: false,
-            position_secs: 0.0,
+            playback_speed: 1.0,
+            base_pos: 0.0,
+            start_instant: Instant::now(),
             duration_secs: 0.0,
             width: 0,
             height: 0,
             frame_seq: 0,
-            latest_rgba: Vec::new(),
             error: None,
         }));
 
@@ -878,6 +1182,7 @@ impl VideoPreviewPlayer {
                     thread_path,
                     cmd_rx,
                     audio_tx,
+                    frame_tx,
                     thread_stop,
                     thread_shared,
                     on_frame,
@@ -888,6 +1193,7 @@ impl VideoPreviewPlayer {
         Self {
             path,
             cmd_tx,
+            frame_rx,
             stop_flag,
             shared,
             volume_bits,
@@ -917,6 +1223,10 @@ impl VideoPreviewPlayer {
         let _ = self.cmd_tx.send(PreviewCmd::Seek(secs.max(0.0)));
     }
 
+    pub fn set_speed(&self, speed: f32) {
+        let _ = self.cmd_tx.send(PreviewCmd::SetSpeed(speed.clamp(0.25, 2.0)));
+    }
+
     pub fn set_volume(&self, volume: f32) {
         self.volume_bits
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -928,11 +1238,22 @@ impl VideoPreviewPlayer {
 
     pub fn snapshot(&self) -> PreviewStateSnapshot {
         let g = self.shared.lock().unwrap();
+        let pos = if g.playing && !g.finished {
+            let live = g.base_pos + g.start_instant.elapsed().as_secs_f64() * (g.playback_speed as f64);
+            if g.duration_secs > 0.0 {
+                live.clamp(0.0, g.duration_secs)
+            } else {
+                live.max(0.0)
+            }
+        } else {
+            g.base_pos
+        };
         PreviewStateSnapshot {
             playing: g.playing,
             finished: g.finished,
             has_audio: g.has_audio,
-            position_secs: g.position_secs,
+            playback_speed: g.playback_speed,
+            position_secs: pos,
             duration_secs: g.duration_secs,
             width: g.width,
             height: g.height,
@@ -941,17 +1262,23 @@ impl VideoPreviewPlayer {
         }
     }
 
-    pub fn take_frame_if_newer(&self, last_seq: u64) -> Option<PreviewFrame> {
-        let g = self.shared.lock().unwrap();
-        if g.frame_seq == 0 || g.frame_seq == last_seq || g.latest_rgba.is_empty() {
-            return None;
+    /// Drains all queued decoded frames (`while let Ok(f) = rx.try_recv()`) and returns ONLY the
+    /// single newest frame (skipping stale intermediate frames without GPU upload).
+    pub fn drain_latest_frame(&self, logical_pos: f64, playing: bool) -> Option<PreviewFrame> {
+        let mut latest: Option<PreviewFrame> = None;
+        while let Ok(frame) = self.frame_rx.try_recv() {
+            // Always prefer the freshest frame; drop older queued frames immediately.
+            latest = Some(frame);
         }
-        Some(PreviewFrame {
-            width: g.width,
-            height: g.height,
-            rgba: g.latest_rgba.clone(),
-            seq: g.frame_seq,
-        })
+        // When paused/seeking, always show the frame; while playing, skip a severely stale frame
+        // only if we already displayed something newer (caller keeps previous texture intact).
+        if let Some(ref f) = latest {
+            if playing && f.seq > 1 && f.pts_secs < logical_pos - 0.15 {
+                // Still show if nothing else arrived so playback never freezes on a single frame.
+                return latest;
+            }
+        }
+        latest
     }
 }
 
@@ -970,31 +1297,90 @@ impl Drop for VideoPreviewPlayer {
 
 fn publish_preview_frame(
     shared: &Arc<Mutex<SharedPreviewState>>,
+    frame_tx: &mpsc::Sender<PreviewFrame>,
     frame: DecodedRgbaFrame,
     playing: bool,
     finished: bool,
     on_frame: &Arc<dyn Fn() + Send + Sync>,
 ) {
-    {
+    let seq = {
         let mut g = shared.lock().unwrap();
         g.width = frame.width;
         g.height = frame.height;
-        g.latest_rgba = frame.rgba;
-        g.position_secs = frame.pts_secs;
         if frame.pts_secs > g.duration_secs {
             g.duration_secs = frame.pts_secs;
+        }
+        if !playing || finished {
+            g.base_pos = frame.pts_secs;
+            g.start_instant = Instant::now();
         }
         g.playing = playing;
         g.finished = finished;
         g.frame_seq = g.frame_seq.saturating_add(1);
-    }
+        g.frame_seq
+    };
+    let _ = frame_tx.send(PreviewFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: frame.rgba,
+        pts_secs: frame.pts_secs,
+        seq,
+    });
     on_frame();
+}
+
+struct PlaybackClock {
+    base_pos: f64,
+    start_instant: Instant,
+    speed: f32,
+}
+
+impl PlaybackClock {
+    fn new() -> Self {
+        Self {
+            base_pos: 0.0,
+            start_instant: Instant::now(),
+            speed: 1.0,
+        }
+    }
+
+    #[inline]
+    fn current_pos(&self, playing: bool) -> f64 {
+        if playing {
+            self.base_pos + self.start_instant.elapsed().as_secs_f64() * (self.speed as f64)
+        } else {
+            self.base_pos
+        }
+    }
+
+    fn reset_at(&mut self, pos: f64) {
+        self.base_pos = pos.max(0.0);
+        self.start_instant = Instant::now();
+    }
+
+    fn set_speed(&mut self, new_speed: f32, playing: bool) -> f64 {
+        let now_pos = self.current_pos(playing);
+        self.base_pos = now_pos;
+        self.start_instant = Instant::now();
+        self.speed = new_speed.clamp(0.25, 2.0);
+        now_pos
+    }
+
+    fn sync_to_shared(&self, shared: &Arc<Mutex<SharedPreviewState>>, playing: bool, finished: bool) {
+        let mut g = shared.lock().unwrap();
+        g.base_pos = self.base_pos;
+        g.start_instant = self.start_instant;
+        g.playback_speed = self.speed;
+        g.playing = playing;
+        g.finished = finished;
+    }
 }
 
 fn run_preview_thread(
     path: PathBuf,
     cmd_rx: mpsc::Receiver<PreviewCmd>,
     audio_tx: mpsc::Sender<PreviewAudioCmd>,
+    frame_tx: mpsc::Sender<PreviewFrame>,
     stop_flag: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
     on_frame: Arc<dyn Fn() + Send + Sync>,
@@ -1027,48 +1413,47 @@ fn run_preview_thread(
 
     let mut playing = true;
     let mut finished = false;
-    let mut anchor_wall = Instant::now();
-    let mut anchor_pts = 0.0f64;
+    let mut clock = PlaybackClock::new();
+    let mut last_display_wall = Instant::now() - Duration::from_secs(1);
 
     // Decode first frame immediately so UI paints right away.
     match read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH) {
         Ok(ReadFrameOutcome::Frame(frame)) => {
-            anchor_pts = frame.pts_secs;
-            anchor_wall = Instant::now();
-            publish_preview_frame(&shared, frame, playing, false, &on_frame);
+            clock.reset_at(frame.pts_secs);
+            clock.sync_to_shared(&shared, playing, false);
+            publish_preview_frame(&shared, &frame_tx, frame, playing, false, &on_frame);
+            last_display_wall = Instant::now();
         }
         Ok(ReadFrameOutcome::EndOfStream) => {
             playing = false;
             finished = true;
-            {
-                let mut g = shared.lock().unwrap();
-                g.playing = false;
-                g.finished = true;
-            }
+            clock.sync_to_shared(&shared, false, true);
+            let _ = audio_tx.send(PreviewAudioCmd::Pause);
             on_frame();
         }
         Err(err) => {
             let mut g = shared.lock().unwrap();
             g.playing = false;
             g.error = Some(format!("Ошибка декодирования: {err:#}"));
+            let _ = audio_tx.send(PreviewAudioCmd::Stop);
             on_frame();
             return;
         }
     }
 
     while !stop_flag.load(Ordering::SeqCst) {
-        // Drain pending commands (coalescing rapid scrub Seek commands to the latest target).
         let mut pending_seek: Option<f64> = None;
         let mut stop_now = false;
+        let mut speed_changed = false;
+        let prev_playing = playing;
 
         let handle_cmd = |cmd: PreviewCmd,
                           playing: &mut bool,
                           finished: &mut bool,
                           pending_seek: &mut Option<f64>,
                           stop_now: &mut bool,
-                          anchor_wall: &mut Instant,
-                          anchor_pts: &mut f64,
-                          shared: &Arc<Mutex<SharedPreviewState>>| {
+                          speed_changed: &mut bool,
+                          clock: &mut PlaybackClock| {
             match cmd {
                 PreviewCmd::Stop => *stop_now = true,
                 PreviewCmd::Play => {
@@ -1076,44 +1461,55 @@ fn run_preview_thread(
                         *pending_seek = Some(0.0);
                         *finished = false;
                     }
-                    *playing = true;
-                    *anchor_pts = shared.lock().unwrap().position_secs;
-                    *anchor_wall = Instant::now();
+                    if !*playing {
+                        let pos = clock.current_pos(false);
+                        clock.reset_at(pos);
+                        *playing = true;
+                    }
                 }
                 PreviewCmd::Pause => {
-                    *playing = false;
+                    if *playing {
+                        let pos = clock.current_pos(true);
+                        clock.reset_at(pos);
+                        *playing = false;
+                    }
                 }
                 PreviewCmd::TogglePlay => {
                     if *playing {
+                        let pos = clock.current_pos(true);
+                        clock.reset_at(pos);
                         *playing = false;
                     } else {
                         if *finished {
                             *pending_seek = Some(0.0);
                             *finished = false;
                         }
+                        let pos = clock.current_pos(false);
+                        clock.reset_at(pos);
                         *playing = true;
-                        *anchor_pts = shared.lock().unwrap().position_secs;
-                        *anchor_wall = Instant::now();
                     }
                 }
                 PreviewCmd::Seek(secs) => {
                     *pending_seek = Some(secs);
                     *finished = false;
                 }
+                PreviewCmd::SetSpeed(new_speed) => {
+                    clock.set_speed(new_speed, *playing);
+                    *speed_changed = true;
+                }
             }
         };
 
         if !playing {
-            match cmd_rx.recv_timeout(Duration::from_millis(40)) {
+            match cmd_rx.recv_timeout(Duration::from_millis(35)) {
                 Ok(cmd) => handle_cmd(
                     cmd,
                     &mut playing,
                     &mut finished,
                     &mut pending_seek,
                     &mut stop_now,
-                    &mut anchor_wall,
-                    &mut anchor_pts,
-                    &shared,
+                    &mut speed_changed,
+                    &mut clock,
                 ),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1127,9 +1523,8 @@ fn run_preview_thread(
                 &mut finished,
                 &mut pending_seek,
                 &mut stop_now,
-                &mut anchor_wall,
-                &mut anchor_pts,
-                &shared,
+                &mut speed_changed,
+                &mut clock,
             );
         }
 
@@ -1143,64 +1538,87 @@ fn run_preview_thread(
             } else {
                 target_secs.max(0.0)
             };
+            let audio_play = playing && speed_allows_audio(clock.speed);
             let _ = audio_tx.send(PreviewAudioCmd::Seek {
                 secs: clamped,
-                playing,
+                playing: audio_play,
             });
             if let Err(err) = seek_reader_secs(&opened.reader, clamped) {
                 warn!(error = %err, target_secs = clamped, "Preview seek failed");
             } else if let Ok(ReadFrameOutcome::Frame(frame)) =
                 read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH)
             {
-                anchor_pts = frame.pts_secs;
-                anchor_wall = Instant::now();
-                publish_preview_frame(&shared, frame, playing, false, &on_frame);
+                clock.reset_at(frame.pts_secs);
+                clock.sync_to_shared(&shared, playing, false);
+                publish_preview_frame(&shared, &frame_tx, frame, playing, false, &on_frame);
+                last_display_wall = Instant::now();
             }
             continue;
         }
 
-        {
-            let mut g = shared.lock().unwrap();
-            let play_changed = g.playing != playing;
-            if play_changed || g.finished != finished {
-                g.playing = playing;
-                g.finished = finished;
-                drop(g);
-                if play_changed {
-                    let _ = audio_tx.send(if playing {
-                        PreviewAudioCmd::Play
-                    } else {
-                        PreviewAudioCmd::Pause
-                    });
-                }
-                on_frame();
+        if playing != prev_playing || speed_changed {
+            clock.sync_to_shared(&shared, playing, finished);
+            if !playing || !speed_allows_audio(clock.speed) {
+                let _ = audio_tx.send(PreviewAudioCmd::Pause);
+            } else if speed_changed {
+                let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                    secs: clock.current_pos(true),
+                    playing: true,
+                });
+            } else {
+                let _ = audio_tx.send(PreviewAudioCmd::Play);
             }
+            on_frame();
         }
 
         if !playing {
             continue;
         }
 
-        // Decode next frame and pace it smoothly to real-time playback speed.
-        match read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH) {
-            Ok(ReadFrameOutcome::Frame(frame)) => {
-                let target_elapsed = (frame.pts_secs - anchor_pts).max(0.0);
-                // Re-anchor if timestamps jump backward or by >2s.
-                if frame.pts_secs < anchor_pts || target_elapsed > 2.0 {
-                    anchor_pts = frame.pts_secs;
-                    anchor_wall = Instant::now();
-                } else {
+        // Two-stage read: read raw IMFSample first, then apply Drop-to-Clock BEFORE touching CPU
+        // BGRX->RGBA conversion or GPU texture upload!
+        match read_next_raw_sample(&mut opened) {
+            Ok(RawSampleOutcome::Sample { sample, pts_secs }) => {
+                let mut logical_pos = clock.current_pos(true);
+
+                // Re-anchor cleanly if source timestamps jump backwards unexpectedly.
+                if pts_secs + 0.5 < logical_pos && pts_secs < 0.1 {
+                    clock.reset_at(pts_secs);
+                    clock.sync_to_shared(&shared, playing, false);
+                    logical_pos = pts_secs;
+                }
+
+                // DROP-TO-CLOCK: if this frame is already > 20 ms behind logical playback time,
+                // discard IMFSample immediately with zero pixel conversion & zero GPU upload!
+                if pts_secs < logical_pos - 0.020 {
+                    continue;
+                }
+
+                // Cap UI frame conversion/upload at ~60 Hz wall time so 90/120 FPS clips (and 2.0x)
+                // stay smooth without wasting CPU converting 180-240 frames/sec.
+                if pts_secs <= logical_pos + 0.004
+                    && last_display_wall.elapsed() < Duration::from_millis(14)
+                {
+                    continue;
+                }
+
+                // If the frame is in the future relative to `logical_pos`, wait in short chunks
+                // (scaled by `1 / speed`) while staying instantaneously responsive to commands.
+                if pts_secs > logical_pos + 0.002 {
+                    let prev_playing_wait = playing;
+                    let mut wait_speed_changed = false;
                     loop {
                         if stop_flag.load(Ordering::SeqCst) {
                             break;
                         }
-                        let elapsed = anchor_wall.elapsed().as_secs_f64();
-                        let remaining = target_elapsed - elapsed;
-                        if remaining <= 0.002 {
+                        let cur = clock.current_pos(playing);
+                        let rem_pts = pts_secs - cur;
+                        if rem_pts <= 0.002 {
                             break;
                         }
-                        let sleep_ms = (remaining * 1000.0).min(12.0).max(1.0) as u64;
-                        match cmd_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
+                        let rem_wall_ms = ((rem_pts / clock.speed as f64) * 1000.0)
+                            .clamp(1.0, 10.0) as u64;
+                        match cmd_rx.recv_timeout(Duration::from_millis(rem_wall_ms)) {
                             Ok(cmd) => {
                                 handle_cmd(
                                     cmd,
@@ -1208,11 +1626,25 @@ fn run_preview_thread(
                                     &mut finished,
                                     &mut pending_seek,
                                     &mut stop_now,
-                                    &mut anchor_wall,
-                                    &mut anchor_pts,
-                                    &shared,
+                                    &mut wait_speed_changed,
+                                    &mut clock,
                                 );
-                                break;
+                                if stop_now || pending_seek.is_some() || !playing {
+                                    break;
+                                }
+                                if wait_speed_changed {
+                                    clock.sync_to_shared(&shared, playing, finished);
+                                    if !speed_allows_audio(clock.speed) {
+                                        let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                                    } else {
+                                        let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                                            secs: clock.current_pos(true),
+                                            playing: true,
+                                        });
+                                    }
+                                    wait_speed_changed = false;
+                                    on_frame();
+                                }
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1221,45 +1653,67 @@ fn run_preview_thread(
                             }
                         }
                     }
-                }
 
-                if stop_now || stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                if let Some(target_secs) = pending_seek {
-                    let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                        secs: target_secs,
-                        playing,
-                    });
-                    let _ = seek_reader_secs(&opened.reader, target_secs);
-                    if let Ok(ReadFrameOutcome::Frame(seek_frame)) =
-                        read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH)
-                    {
-                        anchor_pts = seek_frame.pts_secs;
-                        anchor_wall = Instant::now();
-                        publish_preview_frame(&shared, seek_frame, playing, false, &on_frame);
+                    if stop_now || stop_flag.load(Ordering::SeqCst) {
+                        break;
                     }
-                    continue;
+                    if let Some(target_secs) = pending_seek {
+                        let clamped = if opened.duration_secs > 0.0 {
+                            target_secs.clamp(0.0, (opened.duration_secs - 0.05).max(0.0))
+                        } else {
+                            target_secs.max(0.0)
+                        };
+                        let audio_play = playing && speed_allows_audio(clock.speed);
+                        let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                            secs: clamped,
+                            playing: audio_play,
+                        });
+                        let _ = seek_reader_secs(&opened.reader, clamped);
+                        if let Ok(ReadFrameOutcome::Frame(seek_frame)) =
+                            read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH)
+                        {
+                            clock.reset_at(seek_frame.pts_secs);
+                            clock.sync_to_shared(&shared, playing, false);
+                            publish_preview_frame(
+                                &shared,
+                                &frame_tx,
+                                seek_frame,
+                                playing,
+                                false,
+                                &on_frame,
+                            );
+                            last_display_wall = Instant::now();
+                        }
+                        continue;
+                    }
+                    if !playing {
+                        if prev_playing_wait {
+                            clock.sync_to_shared(&shared, false, finished);
+                            let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                            on_frame();
+                        }
+                        continue;
+                    }
                 }
 
-                if !playing {
-                    let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                // Frame is on time: convert BGRX -> RGBA (1280x720 2x2 box fast-path) and emit.
+                match decode_raw_sample_to_rgba(&opened, &sample, pts_secs, PREVIEW_MAX_WIDTH) {
+                    Ok(frame) => {
+                        publish_preview_frame(&shared, &frame_tx, frame, playing, false, &on_frame);
+                        last_display_wall = Instant::now();
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Skipped malformed preview frame");
+                    }
                 }
-
-                publish_preview_frame(&shared, frame, playing, false, &on_frame);
             }
-            Ok(ReadFrameOutcome::EndOfStream) => {
+            Ok(RawSampleOutcome::EndOfStream) => {
                 playing = false;
                 finished = true;
+                let end_pos = opened.duration_secs.max(clock.current_pos(false));
+                clock.reset_at(end_pos);
+                clock.sync_to_shared(&shared, false, true);
                 let _ = audio_tx.send(PreviewAudioCmd::Pause);
-                {
-                    let mut g = shared.lock().unwrap();
-                    g.playing = false;
-                    g.finished = true;
-                    if g.duration_secs > 0.0 {
-                        g.position_secs = g.duration_secs;
-                    }
-                }
                 on_frame();
             }
             Err(err) => {

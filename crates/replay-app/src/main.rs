@@ -55,6 +55,7 @@ struct CliArgs {
     autostart_launch: bool,
     relaunch_after_update: bool,
     test_save_after: Option<Duration>,
+    test_preview_path: Option<PathBuf>,
     test_double_save: bool,
     test_simulate_reinit_secs: Option<f64>,
     buffer_secs_override: Option<u32>,
@@ -79,6 +80,7 @@ impl CliArgs {
         let mut autostart_launch = false;
         let mut relaunch_after_update = false;
         let mut test_save_after: Option<Duration> = None;
+        let mut test_preview_path: Option<PathBuf> = None;
         let mut test_double_save = false;
         let mut test_simulate_reinit_secs: Option<f64> = None;
         let mut buffer_secs_override: Option<u32> = None;
@@ -115,6 +117,12 @@ impl CliArgs {
                         bail!("--test-save-after must be a positive number");
                     }
                     test_save_after = Some(Duration::from_secs_f64(secs));
+                }
+                "--test-preview" => {
+                    let val = args
+                        .next()
+                        .context("--test-preview requires a path to an .mp4 clip")?;
+                    test_preview_path = Some(PathBuf::from(val));
                 }
                 "--buffer-secs" => {
                     let val = args
@@ -291,6 +299,7 @@ impl CliArgs {
             autostart_launch,
             relaunch_after_update,
             test_save_after,
+            test_preview_path,
             test_double_save,
             test_simulate_reinit_secs,
             buffer_secs_override,
@@ -438,7 +447,7 @@ fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse()?;
-    let headless_test = cli.test_save_after.is_some();
+    let headless_test = cli.test_save_after.is_some() || cli.test_preview_path.is_some();
 
     // Prevent duplicate background GUI instances from conflicting over DXGI/GPU and global hotkeys.
     // When relaunched right after self-update (`--relaunch`), wait up to 5 seconds for the previous
@@ -476,6 +485,10 @@ fn main() -> Result<()> {
         } else {
             info!("Process priority elevated to ABOVE_NORMAL_PRIORITY_CLASS");
         }
+    }
+
+    if let Some(preview_path) = cli.test_preview_path {
+        return run_headless_preview_timing_test(&preview_path);
     }
 
     let (mut config, config_path) = AppConfig::load_or_default();
@@ -664,5 +677,57 @@ fn run_headless_regression_test(
 
     engine.stop();
     info!("Headless regression test completed cleanly.");
+    Ok(())
+}
+
+fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
+    use replay_media::VideoPreviewPlayer;
+
+    info!(path = %path.display(), "Running headless VideoPreviewPlayer timing test (1.0x / 0.5x / 2.0x)");
+    for speed in [1.0f32, 0.5, 2.0] {
+        let player = VideoPreviewPlayer::open(
+            path.to_path_buf(),
+            0.0,
+            true,
+            Arc::new(|| {}),
+        );
+        if (speed - 1.0).abs() >= 0.01 {
+            player.set_speed(speed);
+        }
+        let start = Instant::now();
+        let mut drained_frames = 0u64;
+        let max_wait = Duration::from_secs(12);
+        while start.elapsed() < max_wait {
+            let snap = player.snapshot();
+            if player.drain_latest_frame(snap.position_secs, snap.playing).is_some() {
+                drained_frames += 1;
+            }
+            if let Some(err) = snap.error {
+                bail!("Preview error at {speed}x: {err}");
+            }
+            if snap.finished {
+                let wall = start.elapsed().as_secs_f64();
+                let expected = if snap.duration_secs > 0.0 {
+                    snap.duration_secs / speed as f64
+                } else {
+                    0.0
+                };
+                info!(
+                    speed = format_args!("{speed:.2}x"),
+                    clip_duration_secs = format_args!("{:.2}", snap.duration_secs),
+                    expected_wall_secs = format_args!("{:.2}", expected),
+                    actual_wall_secs = format_args!("{:.2}", wall),
+                    final_pos_secs = format_args!("{:.2}", snap.position_secs),
+                    rendered_frames = drained_frames,
+                    output_res = format_args!("{}x{}", snap.width, snap.height),
+                    has_audio = snap.has_audio,
+                    "Preview speed test completed"
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        drop(player);
+    }
     Ok(())
 }

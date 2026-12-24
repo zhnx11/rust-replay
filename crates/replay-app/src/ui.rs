@@ -135,7 +135,6 @@ struct ActivePreview {
     clip: LibraryClip,
     player: VideoPreviewPlayer,
     texture: Option<egui::TextureHandle>,
-    last_frame_seq: u64,
 }
 
 enum UiCommand {
@@ -757,7 +756,6 @@ impl ReplayApp {
             clip,
             player,
             texture: None,
-            last_frame_seq: 0,
         });
     }
 
@@ -1436,7 +1434,7 @@ impl eframe::App for ReplayApp {
                 .as_ref()
                 .is_some_and(|p| p.player.snapshot().playing);
             let interval = if preview_playing {
-                Duration::from_millis(33)
+                Duration::from_millis(16)
             } else if self.active_tab == NavTab::Audio {
                 Duration::from_millis(50)
             } else {
@@ -2378,12 +2376,14 @@ impl ReplayApp {
             }
         }
 
-        // Upload latest decoded frame from IMFSourceReader background thread if newer.
+        // Drain all queued decoded frames (`while let Ok(f) = rx.try_recv()`) and upload ONLY
+        // the single newest frame into the reused `egui::TextureHandle` (`tex.set`).
         let (clip, snap) = {
             let Some(ref mut active) = self.active_preview else {
                 return;
             };
-            if let Some(frame) = active.player.take_frame_if_newer(active.last_frame_seq) {
+            let snap = active.player.snapshot();
+            if let Some(frame) = active.player.drain_latest_frame(snap.position_secs, snap.playing) {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [frame.width as usize, frame.height as usize],
                     &frame.rgba,
@@ -2397,9 +2397,8 @@ impl ReplayApp {
                         egui::TextureOptions::LINEAR,
                     ));
                 }
-                active.last_frame_seq = frame.seq;
             }
-            (active.clip.clone(), active.player.snapshot())
+            (active.clip.clone(), snap)
         };
 
         let mut close_now = false;
@@ -2596,7 +2595,9 @@ impl ReplayApp {
 
                     let total_dur = snap.duration_secs.max(clip.duration_secs).max(0.1);
                     let mut pos = snap.position_secs.clamp(0.0, total_dur);
-                    let right_controls_w = if snap.has_audio { 224.0 } else { 205.0 };
+                    let audio_at_normal_speed =
+                        snap.has_audio && (snap.playback_speed - 1.0).abs() < 0.01;
+                    let right_controls_w = if audio_at_normal_speed { 294.0 } else { 276.0 };
                     let slider_w = (ui.available_width() - right_controls_w).max(80.0);
                     ui.style_mut().spacing.slider_width = slider_w;
                     let seek_resp = ui.add(
@@ -2613,8 +2614,36 @@ impl ReplayApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        if snap.has_audio {
-                            ui.style_mut().spacing.slider_width = 68.0;
+                        // Playback speed selector pill (`0.25x` .. `2.0x`)
+                        let cur_speed = snap.playback_speed;
+                        let speed_label = format_playback_speed(cur_speed);
+                        let speed_col = if (cur_speed - 1.0).abs() >= 0.01 {
+                            ACCENT_BRAND
+                        } else {
+                            TEXT_PRIMARY
+                        };
+                        egui::ComboBox::from_id_salt("preview_speed_combo")
+                            .selected_text(
+                                RichText::new(speed_label)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(speed_col),
+                            )
+                            .width(56.0)
+                            .show_ui(ui, |ui| {
+                                for preset in [0.25f32, 0.5, 0.75, 1.0, 1.5, 2.0] {
+                                    let selected = (cur_speed - preset).abs() < 0.01;
+                                    let lbl = format_playback_speed(preset);
+                                    if ui.selectable_label(selected, lbl).clicked() {
+                                        if let Some(ref active) = self.active_preview {
+                                            active.player.set_speed(preset);
+                                        }
+                                    }
+                                }
+                            });
+
+                        if audio_at_normal_speed {
+                            ui.style_mut().spacing.slider_width = 64.0;
                             let mut vol = if self.preview_muted {
                                 0.0
                             } else {
@@ -2658,18 +2687,24 @@ impl ReplayApp {
                                 }
                             }
                         } else {
+                            let no_audio_tip = if snap.has_audio {
+                                "Звук доступен только на 1.0x"
+                            } else {
+                                "В этом клипе нет аудиодорожки"
+                            };
                             ui.label(
                                 RichText::new("Без звука")
                                     .size(11.0)
                                     .color(Color32::from_rgb(96, 102, 116)),
-                            );
+                            )
+                            .on_hover_text(no_audio_tip);
                             let _ = mini_icon_button(
                                 ui,
                                 MiniIcon::Volume {
                                     muted: true,
                                     has_audio: false,
                                 },
-                                "В этом клипе нет аудиодорожки",
+                                no_audio_tip,
                             );
                         }
 
@@ -4586,6 +4621,16 @@ fn draw_overlay_pill(
         galley,
         fg,
     );
+}
+
+fn format_playback_speed(speed: f32) -> String {
+    if (speed - 0.25).abs() < 0.01 {
+        "0.25x".to_string()
+    } else if (speed - 0.75).abs() < 0.01 {
+        "0.75x".to_string()
+    } else {
+        format!("{speed:.1}x")
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
