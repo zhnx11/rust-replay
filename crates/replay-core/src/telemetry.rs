@@ -16,6 +16,7 @@ pub struct EngineStatus {
     pub is_direct_recording: bool,
     pub direct_recording_secs: f64,
     pub active_codec: String,
+    pub capture_backend: String,
     pub resolution: (u32, u32),
     pub fps: u32,
     pub buffer_ram_mb: f64,

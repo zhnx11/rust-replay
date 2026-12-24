@@ -1287,6 +1287,7 @@ fn run_session_inner(
         st.is_direct_recording = false;
         st.direct_recording_secs = 0.0;
         st.active_codec = enc_info.codec_short_name.to_string();
+        st.capture_backend = capturer.backend_name().to_string();
         st.resolution = (converter.output_width(), converter.output_height());
         st.fps = target_fps;
         st.buffer_ram_mb = 0.0;
@@ -1911,6 +1912,7 @@ fn run_session_inner(
             st.is_direct_recording = live_recorder.is_some();
             st.direct_recording_secs = live_recorder.as_ref().map(|r| r.elapsed_secs()).unwrap_or(0.0);
             st.window_capture_waiting = waiting_window;
+            st.capture_backend = capturer.backend_name().to_string();
             st.active_extra_audio_apps = extra_app_workers
                 .iter()
                 .map(|w| w.exe_name.clone())

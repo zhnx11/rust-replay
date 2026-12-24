@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/replay-app"]
 
 [workspace.package]
-version = "0.3.8"
+version = "0.3.9"
 edition = "2024"
 
 [workspace.dependencies]
@@ -18,6 +18,7 @@ chrono = "0.4"
 crossbeam-channel = "0.5"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
 global-hotkey = "0.7"
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1"
 tracing = "0.1"
@@ -43,6 +44,7 @@ features = [
     "Win32_Media_MediaFoundation",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",

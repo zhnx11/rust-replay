@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+image.workspace = true
 replay-core = { path = "../replay-core" }
 tracing.workspace = true
 

@@ -863,6 +863,7 @@ pub struct Mp4ClipMeta {
     pub height: u32,
     pub fps: u32,
     pub codec: String,
+    pub duration_secs: f64,
 }
 
 impl Mp4ClipMeta {
@@ -938,18 +939,28 @@ fn parse_trak_if_video(trak: &[u8]) -> Option<Mp4ClipMeta> {
         return None;
     }
 
-    // mdhd: timescale (version 0: bytes 12..16; version 1: bytes 20..24)
+    // mdhd: timescale & duration (version 0: bytes 12..20; version 1: bytes 20..32)
     let mut timescale = 0u32;
+    let mut duration_units = 0u64;
     if let Some(mdhd) = find_child_box(mdia, b"mdhd") {
         if !mdhd.is_empty() {
             let ver = mdhd[0];
-            if ver == 0 && mdhd.len() >= 16 {
+            if ver == 0 && mdhd.len() >= 20 {
                 timescale = u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]);
-            } else if ver == 1 && mdhd.len() >= 24 {
+                duration_units = u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]]) as u64;
+            } else if ver == 1 && mdhd.len() >= 32 {
                 timescale = u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]);
+                duration_units = u64::from_be_bytes([
+                    mdhd[24], mdhd[25], mdhd[26], mdhd[27], mdhd[28], mdhd[29], mdhd[30], mdhd[31],
+                ]);
             }
         }
     }
+    let duration_secs = if timescale > 0 && duration_units > 0 {
+        duration_units as f64 / timescale as f64
+    } else {
+        0.0
+    };
 
     let minf = find_child_box(mdia, b"minf")?;
     let stbl = find_child_box(minf, b"stbl")?;
@@ -995,6 +1006,7 @@ fn parse_trak_if_video(trak: &[u8]) -> Option<Mp4ClipMeta> {
         height,
         fps,
         codec,
+        duration_secs,
     })
 }
 

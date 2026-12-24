@@ -13,7 +13,7 @@ chrono.workspace = true
 crossbeam-channel.workspace = true
 eframe.workspace = true
 global-hotkey.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"] }
+image.workspace = true
 replay-capture = { path = "../replay-capture" }
 replay-core = { path = "../replay-core" }
 replay-media = { path = "../replay-media" }

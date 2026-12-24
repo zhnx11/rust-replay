@@ -17,6 +17,7 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest,
 };
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -549,6 +550,34 @@ pub fn open_url_in_browser(url: &str) {
     unsafe {
         let _ = ShellExecuteW(None, &verb, &target, None, None, SW_SHOWNORMAL);
     }
+}
+
+/// Returns `(total_bytes, free_available_bytes)` for the volume containing `path`.
+pub fn get_disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
+    let target = if path.exists() {
+        path.to_path_buf()
+    } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+        parent.to_path_buf()
+    } else {
+        return None;
+    };
+    let wide = HSTRING::from(target.as_os_str());
+    let mut free_avail = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_avail),
+            Some(&mut total),
+            Some(&mut total_free),
+        )
+        .ok()?;
+    }
+    if total == 0 {
+        return None;
+    }
+    Some((total, free_avail))
 }
 
 /// Result of checking GitHub Releases for `zhnx11/rust-replay`.

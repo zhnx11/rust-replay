@@ -4,6 +4,7 @@ mod engine;
 mod overlay;
 mod platform;
 mod ui;
+mod ui_widgets;
 
 use std::fs::{File, OpenOptions};
 use std::io;
