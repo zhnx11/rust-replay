@@ -7,14 +7,16 @@ mod ui;
 mod ui_widgets;
 mod updater;
 
+use std::backtrace::Backtrace;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use chrono::Local;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -23,9 +25,13 @@ use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
     SetConsoleCtrlHandler,
 };
+use windows::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, SetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThreadId,
+    SetPriorityClass,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -320,14 +326,16 @@ impl CliArgs {
     }
 }
 
+static CRASH_LOG_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
 #[derive(Clone)]
 struct DualLogMakeWriter {
-    file: Option<Arc<Mutex<File>>>,
+    files: Vec<Arc<Mutex<File>>>,
     also_stdout: bool,
 }
 
 struct DualLogWriter {
-    file: Option<Arc<Mutex<File>>>,
+    files: Vec<Arc<Mutex<File>>>,
     also_stdout: bool,
 }
 
@@ -336,7 +344,7 @@ impl<'a> MakeWriter<'a> for DualLogMakeWriter {
 
     fn make_writer(&'a self) -> Self::Writer {
         DualLogWriter {
-            file: self.file.clone(),
+            files: self.files.clone(),
             also_stdout: self.also_stdout,
         }
     }
@@ -344,28 +352,167 @@ impl<'a> MakeWriter<'a> for DualLogMakeWriter {
 
 impl io::Write for DualLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(ref f) = self.file {
-            if let Ok(mut guard) = f.lock() {
-                let _ = guard.write_all(buf);
+        let is_urgent = buf.windows(5).any(|w| w == b"ERROR")
+            || buf.windows(4).any(|w| w == b"WARN");
+        for f in &self.files {
+            // Recover from a poisoned mutex so logging never stops even after another thread panics.
+            let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.write_all(buf);
+            if is_urgent {
+                let _ = guard.flush();
             }
         }
         if self.also_stdout {
             let _ = io::stdout().write_all(buf);
+            if is_urgent {
+                let _ = io::stdout().flush();
+            }
         }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(ref f) = self.file {
-            if let Ok(mut guard) = f.lock() {
-                let _ = guard.flush();
-            }
+        for f in &self.files {
+            let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.flush();
         }
         if self.also_stdout {
             let _ = io::stdout().flush();
         }
         Ok(())
     }
+}
+
+fn append_crash_report_to_logs(report: &str) {
+    let paths = CRASH_LOG_PATHS
+        .get()
+        .cloned()
+        .unwrap_or_else(candidate_log_paths);
+    for path in paths {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(report.as_bytes());
+            let _ = f.flush();
+            let _ = f.sync_all();
+        }
+    }
+    let _ = io::stderr().write_all(report.as_bytes());
+    let _ = io::stderr().flush();
+}
+
+unsafe extern "system" fn unhandled_seh_filter(exception_info: *const EXCEPTION_POINTERS) -> i32 {
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let tid = unsafe { GetCurrentThreadId() };
+    let (code, flags, addr) = if !exception_info.is_null() {
+        let rec = unsafe { (*exception_info).ExceptionRecord };
+        if !rec.is_null() {
+            unsafe {
+                (
+                    (*rec).ExceptionCode.0 as u32,
+                    (*rec).ExceptionFlags,
+                    (*rec).ExceptionAddress as usize,
+                )
+            }
+        } else {
+            (0, 0, 0)
+        }
+    } else {
+        (0, 0, 0)
+    };
+    let report = format!(
+        "\n========================================================================\n\
+         [{ts}] FATAL NATIVE SEH CRASH (v{})\n\
+         Thread ID: {tid}\n\
+         ExceptionCode: 0x{code:08X}  Flags: 0x{flags:08X}  Address: 0x{addr:016X}\n\
+         ========================================================================\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    append_crash_report_to_logs(&report);
+    // EXCEPTION_CONTINUE_SEARCH = 0
+    0
+}
+
+fn install_crash_hooks() {
+    std::panic::set_hook(Box::new(|panic_info| {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let tid = unsafe { GetCurrentThreadId() };
+        let payload = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let location = panic_info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown location>".to_string());
+        let bt = Backtrace::force_capture();
+        let report = format!(
+            "\n========================================================================\n\
+             [{ts}] FATAL RUST PANIC (v{})\n\
+             Thread: {thread_name} (TID {tid})\n\
+             Location: {location}\n\
+             Message: {payload}\n\
+             Backtrace:\n{bt}\n\
+             ========================================================================\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        append_crash_report_to_logs(&report);
+    }));
+
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(unhandled_seh_filter));
+    }
+}
+
+fn candidate_log_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("rust-replay.log"));
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let fallback = PathBuf::from(local_app_data)
+            .join("rust-replay")
+            .join("rust-replay.log");
+        if !paths.iter().any(|p| p == &fallback) {
+            paths.push(fallback);
+        }
+    }
+    if paths.is_empty() {
+        paths.push(PathBuf::from("rust-replay.log"));
+    }
+    paths
+}
+
+fn open_rotated_log_file(path: &PathBuf) -> Option<Arc<Mutex<File>>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let old_path = path.with_file_name("rust-replay.old.log");
+            let _ = std::fs::remove_file(&old_path);
+            let _ = std::fs::rename(path, &old_path);
+        }
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+        .map(|f| Arc::new(Mutex::new(f)))
 }
 
 fn init_logging(headless_test: bool) {
@@ -376,36 +523,30 @@ fn init_logging(headless_test: bool) {
         }
     }
 
-    let log_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("rust-replay.log")))
-        .unwrap_or_else(|| PathBuf::from("rust-replay.log"));
+    let candidates = candidate_log_paths();
+    let mut files = Vec::new();
+    let mut active_paths = Vec::new();
 
-    // Rotate rust-replay.log -> rust-replay.old.log when exceeding 5 MB so logs never grow unbounded
-    // while preserving crash diagnostics across restarts.
-    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(&log_path) {
-        if meta.len() >= MAX_LOG_BYTES {
-            let old_path = log_path.with_file_name("rust-replay.old.log");
-            let _ = std::fs::remove_file(&old_path);
-            let _ = std::fs::rename(&log_path, &old_path);
+    for path in &candidates {
+        if let Some(f) = open_rotated_log_file(path) {
+            files.push(f);
+            active_paths.push(path.clone());
         }
     }
+    if files.is_empty() {
+        let cwd_path = PathBuf::from("rust-replay.log");
+        if let Some(f) = open_rotated_log_file(&cwd_path) {
+            files.push(f);
+            active_paths.push(cwd_path);
+        }
+    }
+    let _ = CRASH_LOG_PATHS.set(if active_paths.is_empty() {
+        candidates
+    } else {
+        active_paths
+    });
 
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .or_else(|_| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("rust-replay.log")
-        })
-        .ok()
-        .map(|f| Arc::new(Mutex::new(f)));
-
-    let writer = DualLogMakeWriter { file, also_stdout };
+    let writer = DualLogMakeWriter { files, also_stdout };
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -415,6 +556,8 @@ fn init_logging(headless_test: bool) {
         .with_target(false)
         .with_writer(writer)
         .init();
+
+    install_crash_hooks();
 }
 
 struct SingleInstanceGuard(HANDLE);

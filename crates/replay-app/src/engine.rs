@@ -123,11 +123,11 @@ impl SharedVideoMediaType {
     }
 
     fn update(&self, mt: SendMediaType) {
-        *self.0.lock().unwrap() = mt;
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = mt;
     }
 
     fn clone_media_type(&self) -> Result<SendMediaType> {
-        let guard = self.0.lock().unwrap();
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         SendMediaType::from_media_type(guard.as_inner())
     }
 }
@@ -853,10 +853,14 @@ fn spawn_encoder_thread(
                 match enc_res {
                     Ok(packets) => {
                         let count = packets.len() as u64;
-                        enc_telemetry.lock().unwrap().record(enc_ms, count);
+                        enc_telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(enc_ms, count);
                         if count > 0 {
                             total_packets_produced.fetch_add(count, Ordering::Relaxed);
-                            let mut err_guard = last_encode_error.lock().unwrap();
+                            let mut err_guard =
+                                last_encode_error.lock().unwrap_or_else(|e| e.into_inner());
                             if err_guard.is_some() {
                                 *err_guard = None;
                             }
@@ -869,9 +873,13 @@ fn spawn_encoder_thread(
                         }
                     }
                     Err(err) => {
-                        enc_telemetry.lock().unwrap().record(enc_ms, 0);
+                        enc_telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(enc_ms, 0);
                         let err_msg = format!("{err:#}");
-                        *last_encode_error.lock().unwrap() = Some(err_msg.clone());
+                        *last_encode_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(err_msg.clone());
                         warn!(error = %err_msg, "Hardware MFT transient encode error; skipping frame");
                     }
                 }

@@ -1,10 +1,13 @@
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use tracing::{debug, info, warn};
+use anyhow::{Context, Result, bail};
+use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::E_NOTIMPL;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
@@ -198,6 +201,7 @@ pub struct HardwareEncoder {
     frames_submitted: u64,
     packets_produced: u64,
     drained: bool,
+    device_lost: bool,
 }
 
 impl HardwareEncoder {
@@ -328,16 +332,36 @@ impl HardwareEncoder {
         pts_hns: i64,
         duration_hns: i64,
     ) -> Result<Vec<EncodedPacket>> {
+        if self.device_lost || self.mft.is_none() {
+            bail!("Hardware MFT is unavailable after GPU device removal/reset");
+        }
+
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { nv12_texture.GetDesc(&mut tex_desc) };
+        if tex_desc.Width < 2 || tex_desc.Height < 2 {
+            bail!(
+                "Skipping invalid NV12 surface ({}x{}) before MFT ProcessInput",
+                tex_desc.Width,
+                tex_desc.Height
+            );
+        }
+
         let mut packets = Vec::new();
 
         // 1. Drain any pending MFT events before feeding the next surface.
         if self.is_async {
-            self.poll_async_events_nonblocking(&mut packets)?;
+            if let Err(err) = self.poll_async_events_nonblocking(&mut packets) {
+                self.check_and_handle_device_loss(&err);
+                return Err(err);
+            }
 
             // Wait until the Async MFT signals METransformNeedInput (processing any output events
             // that arrive in the meantime).
             while self.pending_input_requests == 0 {
-                self.wait_next_async_event(&mut packets)?;
+                if let Err(err) = self.wait_next_async_event(&mut packets) {
+                    self.check_and_handle_device_loss(&err);
+                    return Err(err);
+                }
             }
         }
 
@@ -373,7 +397,7 @@ impl HardwareEncoder {
         let mft = self.mft.as_ref().context("MFT already shut down")?;
         if let Err(err) = unsafe { mft.ProcessInput(self.input_stream_id, &sample, 0) } {
             let hr = err.code().0 as u32;
-            return Err(err).with_context(|| {
+            let wrapped = Err(err).with_context(|| {
                 format!(
                     "IMFTransform::ProcessInput failed (codec={}, mft={}, {}x{}@{}fps, HRESULT=0x{hr:08x})",
                     self.codec.name(),
@@ -383,6 +407,10 @@ impl HardwareEncoder {
                     self.config.fps,
                 )
             });
+            if let Err(ref e) = wrapped {
+                self.check_and_handle_device_loss(e);
+            }
+            return wrapped;
         }
         self.frames_submitted += 1;
         if self.is_async {
@@ -390,13 +418,36 @@ impl HardwareEncoder {
         }
 
         // 4. Collect any output packets ready right away.
-        if self.is_async {
-            self.poll_async_events_nonblocking(&mut packets)?;
+        let pull_res = if self.is_async {
+            self.poll_async_events_nonblocking(&mut packets)
         } else {
-            self.pull_sync_outputs(&mut packets)?;
+            self.pull_sync_outputs(&mut packets)
+        };
+        if let Err(err) = pull_res {
+            self.check_and_handle_device_loss(&err);
+            return Err(err);
         }
 
         Ok(packets)
+    }
+
+    fn check_and_handle_device_loss(&mut self, err: &anyhow::Error) {
+        let is_lost = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<windows::core::Error>())
+            .is_some_and(|we| is_dxgi_device_lost_hr(we.code()));
+        if is_lost && !self.device_lost {
+            self.device_lost = true;
+            self.drained = true;
+            error!(
+                codec = self.codec.name(),
+                mft = %self.mft_name,
+                error = %err,
+                "GPU device removed/reset detected in hardware MFT — detaching stale COM interfaces cleanly to prevent driver crash"
+            );
+            self.event_gen.take();
+            self.mft.take();
+        }
     }
 
     /// Signals end-of-stream and drains all remaining buffered packets from the hardware MFT.
@@ -613,6 +664,7 @@ impl HardwareEncoder {
                 frames_submitted: 0,
                 packets_produced: 0,
                 drained: false,
+                device_lost: false,
             })
         })();
 
@@ -1227,6 +1279,15 @@ fn set_codec_bool(codec_api: &ICodecAPI, key: &GUID, value: bool, label: &str, s
             }
         }
     }
+}
+
+#[inline]
+fn is_dxgi_device_lost_hr(code: windows::core::HRESULT) -> bool {
+    const MF_E_DXGI_DEVICE_REMOVED: i32 = 0xC00D_3E86u32 as i32;
+    code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == DXGI_ERROR_DEVICE_HUNG
+        || code.0 == MF_E_DXGI_DEVICE_REMOVED
 }
 
 #[inline]

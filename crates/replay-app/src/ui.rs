@@ -4785,6 +4785,22 @@ fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {
 }
 
 fn current_log_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("rust-replay.log");
+            if beside.exists() {
+                return beside;
+            }
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let local_log = PathBuf::from(local_app_data)
+            .join("rust-replay")
+            .join("rust-replay.log");
+        if local_log.exists() {
+            return local_log;
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("rust-replay.log")))

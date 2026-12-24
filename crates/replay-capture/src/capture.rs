@@ -25,7 +25,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
     DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput,
     IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
@@ -411,7 +412,9 @@ impl DesktopCapturer {
                         }
                     }
                 }
-                let err = last_err.unwrap();
+                let Some(err) = last_err else {
+                    bail!("DXGI Desktop Duplication initialization failed without error details");
+                };
                 if err
                     .chain()
                     .find_map(|cause| cause.downcast_ref::<windows::core::Error>())
@@ -552,26 +555,36 @@ impl DesktopCapturer {
                 let prev_w = dxgi.width;
                 let prev_h = dxgi.height;
                 let prev_fmt = dxgi.format.0;
-                // Release DXGI duplication before creating the WGC monitor session so DWM/driver
-                // has clean ownership of the primary display output.
+                // Release DXGI duplication and flush GPU pipeline state before creating WGC session.
                 dxgi.duplication = None;
-                match WgcCapturer::new(device, context) {
-                    Ok(wgc) => {
-                        warn!(
-                            events_in_3s = events,
-                            prev_res = format_args!("{prev_w}x{prev_h}"),
-                            prev_format = prev_fmt,
-                            wgc_res = format_args!("{}x{}", wgc.width, wgc.height),
-                            "DXGI_ERROR_ACCESS_LOST storm detected (>= 3 events in 3s); automatically switching capture backend from DXGI to WGC (preserving encoder & RingBuffer)"
-                        );
-                        self.backend = CaptureBackend::Wgc(wgc);
-                    }
-                    Err(err) => {
-                        warn!(
-                            events_in_3s = events,
-                            error = %err,
-                            "Automatic DXGI -> WGC fallback failed; staying on DXGI with storm backoff"
-                        );
+                unsafe {
+                    dxgi.context.ClearState();
+                    dxgi.context.Flush();
+                }
+                if let Err(removed_err) = unsafe { device.GetDeviceRemovedReason() } {
+                    warn!(
+                        error = %removed_err,
+                        "Skipping DXGI -> WGC fallback because D3D11 device reported DEVICE_REMOVED/RESET"
+                    );
+                } else {
+                    match WgcCapturer::new(device, context) {
+                        Ok(wgc) => {
+                            warn!(
+                                events_in_3s = events,
+                                prev_res = format_args!("{prev_w}x{prev_h}"),
+                                prev_format = prev_fmt,
+                                wgc_res = format_args!("{}x{}", wgc.width, wgc.height),
+                                "DXGI_ERROR_ACCESS_LOST storm detected (>= 3 events in 3s); automatically switching capture backend from DXGI to WGC (preserving encoder & RingBuffer)"
+                            );
+                            self.backend = CaptureBackend::Wgc(wgc);
+                        }
+                        Err(err) => {
+                            warn!(
+                                events_in_3s = events,
+                                error = %err,
+                                "Automatic DXGI -> WGC fallback failed; staying on DXGI with storm backoff"
+                            );
+                        }
                     }
                 }
             }
@@ -1004,6 +1017,10 @@ impl WgcWindowCapturer {
                     format = src_desc.Format.0,
                     "WGC window ContentSize changed dynamically — resizing VRAM texture"
                 );
+                unsafe {
+                    self.context.ClearState();
+                    self.context.Flush();
+                }
                 self.frame_texture =
                     create_frame_texture(&self.device, copy_w, copy_h, src_desc.Format)?;
                 self.width = copy_w;
@@ -1392,7 +1409,7 @@ impl WgcCapturer {
             let copy_w = content_w.min(src_desc.Width);
             let copy_h = content_h.min(src_desc.Height);
 
-            if copy_w == 0 || copy_h == 0 {
+            if copy_w < 2 || copy_h < 2 {
                 return Ok(None);
             }
 
@@ -1406,6 +1423,10 @@ impl WgcCapturer {
                     format = src_desc.Format.0,
                     "WGC frame ContentSize changed dynamically — resizing VRAM texture"
                 );
+                unsafe {
+                    self.context.ClearState();
+                    self.context.Flush();
+                }
                 self.frame_texture =
                     create_frame_texture(&self.device, copy_w, copy_h, src_desc.Format)?;
                 self.width = copy_w;
@@ -1506,7 +1527,9 @@ fn subscribe_wgc_item_closed(item: &GraphicsCaptureItem) -> Result<(Arc<AtomicBo
     let closed_flag = Arc::new(AtomicBool::new(false));
     let flag_clone = Arc::clone(&closed_flag);
     let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-        flag_clone.store(true, Ordering::Release);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flag_clone.store(true, Ordering::Release);
+        }));
         Ok(())
     });
     let token = item
@@ -1527,22 +1550,24 @@ fn subscribe_wgc_frame_arrived(
 
     let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
         move |sender: windows::core::Ref<'_, Direct3D11CaptureFramePool>, _| {
-            if let Some(pool) = sender.as_ref() {
-                for _ in 0..8 {
-                    match pool.TryGetNextFrame() {
-                        Ok(frame) => {
-                            let prev = {
-                                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.replace(frame)
-                            };
-                            if let Some(old) = prev {
-                                let _ = old.Close();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(pool) = sender.as_ref() {
+                    for _ in 0..8 {
+                        match pool.TryGetNextFrame() {
+                            Ok(frame) => {
+                                let prev = {
+                                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.replace(frame)
+                                };
+                                if let Some(old) = prev {
+                                    let _ = old.Close();
+                                }
                             }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
                 }
-            }
+            }));
             Ok(())
         },
     );
@@ -1709,7 +1734,9 @@ impl DxgiCapturer {
             let mut resource: Option<IDXGIResource> = None;
 
             let acquire_res = {
-                let dup = self.duplication.as_ref().unwrap();
+                let Some(dup) = self.duplication.as_ref() else {
+                    return Ok(CaptureOutcome::Reinitializing);
+                };
                 unsafe { dup.AcquireNextFrame(wait_ms, &mut frame_info, &mut resource) }
             };
 
@@ -1718,7 +1745,9 @@ impl DxgiCapturer {
                     if frame_info.LastPresentTime == 0 && self.has_frame {
                         drop(resource);
                         let release_res = {
-                            let dup = self.duplication.as_ref().unwrap();
+                            let Some(dup) = self.duplication.as_ref() else {
+                                return Ok(CaptureOutcome::Reinitializing);
+                            };
                             unsafe { dup.ReleaseFrame() }
                         };
                         if let Err(release_err) = release_res {
@@ -1747,7 +1776,7 @@ impl DxgiCapturer {
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         unsafe { desktop_tex.GetDesc(&mut desc) };
 
-                        if desc.Width == 0 || desc.Height == 0 {
+                        if desc.Width < 2 || desc.Height < 2 {
                             return Ok(false);
                         }
 
@@ -1765,6 +1794,10 @@ impl DxgiCapturer {
                                 format = desc.Format.0,
                                 "Captured surface dimensions/format changed dynamically — resizing VRAM texture"
                             );
+                            unsafe {
+                                self.context.ClearState();
+                                self.context.Flush();
+                            }
                             self.frame_texture = create_frame_texture(
                                 &self.device,
                                 desc.Width,
@@ -1806,7 +1839,9 @@ impl DxgiCapturer {
                     })();
 
                     let release_res = {
-                        let dup = self.duplication.as_ref().unwrap();
+                        let Some(dup) = self.duplication.as_ref() else {
+                            return Ok(CaptureOutcome::Reinitializing);
+                        };
                         unsafe { dup.ReleaseFrame() }
                     };
                     if let Err(release_err) = release_res {
@@ -1935,7 +1970,15 @@ impl DxgiCapturer {
 
         match Self::create_duplication(&self.device, self.in_access_lost_storm) {
             Ok((duplication, new_w, new_h, new_fmt)) => {
+                if new_w < 2 || new_h < 2 {
+                    warn!(new_w, new_h, "DXGI duplication reported invalid 0x0/tiny surface size; deferring reinit");
+                    return false;
+                }
                 if new_w != self.width || new_h != self.height || new_fmt != self.format {
+                    unsafe {
+                        self.context.ClearState();
+                        self.context.Flush();
+                    }
                     match create_frame_texture(&self.device, new_w, new_h, new_fmt) {
                         Ok(tex) => {
                             self.frame_texture = tex;
@@ -2136,6 +2179,9 @@ fn create_frame_texture(
     height: u32,
     format: DXGI_FORMAT,
 ) -> Result<ID3D11Texture2D> {
+    if width < 2 || height < 2 {
+        bail!("Refusing to allocate invalid frame texture ({width}x{height})");
+    }
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
@@ -2163,6 +2209,9 @@ fn create_frame_texture(
 
 fn is_access_lost_error(code: windows::core::HRESULT) -> bool {
     code == DXGI_ERROR_ACCESS_LOST
+        || code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == DXGI_ERROR_DEVICE_HUNG
         || code == DXGI_ERROR_INVALID_CALL
         || code == E_ACCESSDENIED
         || code == DXGI_ERROR_UNSUPPORTED

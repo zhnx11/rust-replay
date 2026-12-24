@@ -1,5 +1,5 @@
-use anyhow::{Context, Result};
-use tracing::{debug, info, warn};
+use anyhow::{Context, Result, bail};
+use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
@@ -168,10 +168,25 @@ impl GpuConverter {
     /// VRAM texture. Automatically rebuilds the video processor & views when the game/desktop changes
     /// resolution (e.g. 2560x1440 <-> 1280x960 4:3) while leaving the output NV12 size untouched.
     pub fn convert(&mut self, input_bgra: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        if let Err(removed_err) = unsafe { self.device.GetDeviceRemovedReason() } {
+            error!(
+                error = %removed_err,
+                "D3D11 device reported DEVICE_REMOVED/RESET before VideoProcessorBlt; skipping frame safely"
+            );
+            return Err(removed_err).context("D3D11 device removed before VideoProcessorBlt");
+        }
+
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { input_bgra.GetDesc(&mut desc) };
-        let src_w = desc.Width.max(2);
-        let src_h = desc.Height.max(2);
+        if desc.Width < 2 || desc.Height < 2 {
+            bail!(
+                "Skipping invalid captured frame dimensions ({}x{}) before VideoProcessorBlt",
+                desc.Width,
+                desc.Height
+            );
+        }
+        let src_w = desc.Width;
+        let src_h = desc.Height;
 
         // If the input texture dimensions OR pixel format changed (e.g., CS2 launched in 4:3
         // 1024x768 / 1280x960 fullscreen switching BGRA8 format=87 -> RGBA8 format=28), rebuild
@@ -234,7 +249,9 @@ impl GpuConverter {
             debug!(src_w, src_h, format = fmt_id, "Created cached ID3D11VideoProcessorInputView");
         }
 
-        let input_view = &self.cached_input.as_ref().unwrap().4;
+        let Some((_, _, _, _, ref input_view)) = self.cached_input else {
+            bail!("Missing cached ID3D11VideoProcessorInputView");
+        };
         let slot = &self.nv12_pool[self.pool_index];
 
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -287,6 +304,25 @@ impl GpuConverter {
         new_in_h: u32,
         new_in_format: DXGI_FORMAT,
     ) -> Result<()> {
+        if new_in_w < 2 || new_in_h < 2 {
+            bail!("Invalid input dimensions for VideoProcessor reconfigure: {new_in_w}x{new_in_h}");
+        }
+        if let Err(removed_err) = unsafe { self.device.GetDeviceRemovedReason() } {
+            error!(
+                error = %removed_err,
+                "D3D11 device removed during VideoProcessor reconfigure"
+            );
+            return Err(removed_err).context("D3D11 device removed during VideoProcessor reconfigure");
+        }
+
+        // Unbind all pipeline state and flush pending GPU commands BEFORE dropping old views,
+        // processor, or enumerator so the driver never dereferences an in-flight COM surface
+        // during fullscreen resolution/format transitions (e.g. CS2 4:3 launch).
+        unsafe {
+            self.d3d_context.ClearState();
+            self.d3d_context.Flush();
+        }
+
         // Drop cached input view and stale NV12 handle before replacing enumerator/processor.
         self.cached_input = None;
         self.last_nv12 = None;
