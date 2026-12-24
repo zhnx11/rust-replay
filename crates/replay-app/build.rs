@@ -1,6 +1,7 @@
 #[cfg(windows)]
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/icon.ico");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
     let mut res = winres::WindowsResource::new();
     res.set_icon("../../assets/icon.ico");
     res.set("ProductName", "rust-replay");
