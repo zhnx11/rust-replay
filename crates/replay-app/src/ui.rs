@@ -47,9 +47,12 @@ use replay_media::{
 use crate::engine::{ReplayEngine, SaveSoundSettings};
 use crate::overlay::{OverlayAction, OverlayManager, ToastKind};
 use crate::platform::{
-    UpdateCheckResult, apply_autostart, check_github_latest_release, copy_file_to_clipboard,
-    delete_file_to_recycle_bin, get_disk_space_bytes, open_url_in_browser, parse_hotkey,
-    play_save_sound,
+    apply_autostart, copy_file_to_clipboard, delete_file_to_recycle_bin, get_disk_space_bytes,
+    open_url_in_browser, parse_hotkey, play_save_sound,
+};
+use crate::updater::{
+    AvailableUpdate, DownloadProgress, UpdateCheckOutcome, apply_staged_update_and_relaunch,
+    check_latest_release, download_update_binary,
 };
 use crate::ui_widgets::{
     ACCENT_AMBER, ACCENT_BRAND, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_CARD, BG_ELEVATED, BG_RAIL,
@@ -152,7 +155,11 @@ enum UiCommand {
         running: bool,
         error: Option<String>,
     },
-    UpdateCheckFinished(Result<UpdateCheckResult, String>),
+    UpdateCheckFinished {
+        silent: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadFinished(Result<PathBuf, String>),
     Exit,
 }
 
@@ -477,6 +484,8 @@ struct ReplayApp {
     ui_feedback: Option<(String, bool, Instant)>,
     copied_clip_feedback: Option<(PathBuf, Instant)>,
     checking_updates: bool,
+    available_update: Option<AvailableUpdate>,
+    downloading_update: Option<Arc<DownloadProgress>>,
     update_status: Option<(String, bool)>,
 }
 
@@ -638,10 +647,74 @@ impl ReplayApp {
             ui_feedback: None,
             copied_clip_feedback: None,
             checking_updates: false,
+            available_update: None,
+            downloading_update: None,
             update_status: None,
         };
         app.refresh_library();
+        if app.active_config.auto_check_updates {
+            app.trigger_update_check(true);
+        }
         app
+    }
+
+    fn trigger_update_check(&mut self, silent: bool) {
+        if self.checking_updates || self.downloading_update.is_some() {
+            return;
+        }
+        self.checking_updates = true;
+        if !silent {
+            self.update_status = None;
+        }
+        let tx = self.cmd_tx.clone();
+        let ctx_clone = self.ctx.clone();
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        let _ = thread::Builder::new()
+            .name("github-update-check".to_string())
+            .spawn(move || {
+                let result = check_latest_release(&current_ver).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiCommand::UpdateCheckFinished { silent, result });
+                ctx_clone.request_repaint();
+            });
+    }
+
+    fn start_update_download(&mut self) {
+        if self.downloading_update.is_some() {
+            return;
+        }
+        let Some(upd) = self.available_update.clone() else {
+            return;
+        };
+        let Some(download_url) = upd.download_url else {
+            open_url_in_browser(&upd.release_url);
+            self.set_feedback("Открыта страница релиза GitHub", false);
+            return;
+        };
+
+        let progress = Arc::new(DownloadProgress::default());
+        self.downloading_update = Some(Arc::clone(&progress));
+        self.update_status = Some((format!("Скачивание {}...", upd.tag_name), false));
+
+        let tx = self.cmd_tx.clone();
+        let ctx_progress = self.ctx.clone();
+        let ctx_done = self.ctx.clone();
+        let expected_size = upd.expected_size;
+
+        let _ = thread::Builder::new()
+            .name("github-update-download".to_string())
+            .spawn(move || {
+                let res = download_update_binary(
+                    &download_url,
+                    expected_size,
+                    progress,
+                    Arc::new(move || {
+                        ctx_progress.request_repaint();
+                    }),
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiCommand::UpdateDownloadFinished(res));
+                ctx_done.request_repaint();
+            });
     }
 
     fn set_feedback(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -963,25 +1036,68 @@ impl ReplayApp {
                         }
                     }
                 }
-                UiCommand::UpdateCheckFinished(res) => {
+                UiCommand::UpdateCheckFinished { silent, result } => {
                     self.checking_updates = false;
-                    match res {
-                        Ok(UpdateCheckResult::UpToDate { latest_tag }) => {
-                            self.update_status =
-                                Some((format!("У вас актуальная версия ({latest_tag})"), false));
+                    match result {
+                        Ok(UpdateCheckOutcome::UpToDate { latest_tag }) => {
+                            self.available_update = None;
+                            if !silent {
+                                self.update_status = Some((
+                                    format!("У вас актуальная версия ({latest_tag})"),
+                                    false,
+                                ));
+                            }
                         }
-                        Ok(UpdateCheckResult::UpdateAvailable {
-                            latest_tag,
-                            release_url,
-                        }) => {
-                            open_url_in_browser(&release_url);
-                            self.update_status = Some((
-                                format!("Доступна новая версия {latest_tag} — открыта страница релиза"),
-                                false,
-                            ));
+                        Ok(UpdateCheckOutcome::UpdateAvailable(upd)) => {
+                            let tag = upd.tag_name.clone();
+                            let has_exe = upd.download_url.is_some();
+                            self.available_update = Some(upd);
+                            if !silent {
+                                let msg = if has_exe {
+                                    format!("Доступно обновление {tag} — нажмите «Обновить»")
+                                } else {
+                                    format!("Доступна версия {tag} на GitHub")
+                                };
+                                self.update_status = Some((msg, false));
+                            }
                         }
                         Err(err) => {
-                            self.update_status = Some((format!("Ошибка проверки: {err}"), true));
+                            if !silent {
+                                self.update_status =
+                                    Some((format!("Ошибка проверки: {err}"), true));
+                            }
+                        }
+                    }
+                }
+                UiCommand::UpdateDownloadFinished(res) => {
+                    self.downloading_update = None;
+                    match res {
+                        Ok(staged_path) => {
+                            info!(path = %staged_path.display(), "Applying staged update and relaunching");
+                            self.close_preview();
+                            self.hotkey_controller.take();
+                            self.overlay.take();
+                            self._tray_icon.take();
+                            self.engine.stop();
+                            match apply_staged_update_and_relaunch(&staged_path) {
+                                Ok(()) => {
+                                    self.exiting = true;
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                }
+                                Err(err) => {
+                                    error!(error = %err, "Failed to apply downloaded update");
+                                    let msg = format!("Ошибка установки обновления: {err:#}");
+                                    self.update_status = Some((msg.clone(), true));
+                                    self.set_feedback(msg, true);
+                                    let _ = self.engine.start(self.active_config.clone());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to download update binary");
+                            let msg = format!("Ошибка скачивания: {err}");
+                            self.update_status = Some((msg.clone(), true));
+                            self.set_feedback(msg, true);
                         }
                     }
                 }
@@ -1737,6 +1853,58 @@ impl ReplayApp {
                     open_folder_in_explorer(&self.active_config.resolved_output_dir());
                 }
 
+                // Subtle auto-update pill in top bar (only when a newer release with rust-replay.exe exists or is downloading)
+                if let Some(ref prog) = self.downloading_update {
+                    let pct_text = match prog.fraction() {
+                        Some(f) => format!(
+                            "Обновление {:.0}% ({:.1} МБ)",
+                            f * 100.0,
+                            prog.downloaded_mb()
+                        ),
+                        None => format!("Обновление ({:.1} МБ)...", prog.downloaded_mb()),
+                    };
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(255, 77, 46, 30))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(255, 77, 46, 120),
+                        ))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(pct_text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(255, 195, 180)),
+                            );
+                        });
+                } else if let Some(ref upd) = self.available_update {
+                    if upd.download_url.is_some() {
+                        let lbl = format!("Обновление v{}", upd.version);
+                        let tip = format!(
+                            "Доступно обновление {} — нажмите, чтобы скачать и перезапустить",
+                            upd.tag_name
+                        );
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .family(semibold_family())
+                                .size(11.5)
+                                .color(Color32::from_rgb(255, 210, 198)),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(255, 77, 46, 36))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(255, 77, 46, 140),
+                        ))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(0.0, 27.0));
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            self.start_update_download();
+                        }
+                    }
+                }
+
                 // Compact search input (shown on Clips tab)
                 if self.active_tab == NavTab::Clips {
                     Frame::new()
@@ -2356,12 +2524,17 @@ impl ReplayApp {
                 let tex_size = tex.size_vec2();
                 let aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.2);
                 let inner = stage_rect.shrink(4.0);
-                let (fit_w, fit_h) = if inner.width() / inner.height().max(1.0) > aspect {
-                    (inner.height() * aspect, inner.height())
+                // Snap fitted dimensions to exact integer pixels so 16:9 text has zero fractional stretch.
+                let raw_w = if inner.width() / inner.height().max(1.0) > aspect {
+                    inner.height() * aspect
                 } else {
-                    (inner.width(), inner.width() / aspect)
+                    inner.width()
                 };
-                let vid_rect = Rect::from_center_size(inner.center(), Vec2::new(fit_w, fit_h));
+                let fit_w = raw_w.floor().max(2.0);
+                let fit_h = (fit_w / aspect).round().min(inner.height().floor()).max(2.0);
+                let left = (inner.center().x - fit_w * 0.5).round();
+                let top = (inner.center().y - fit_h * 0.5).round();
+                let vid_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(fit_w, fit_h));
                 p.image(
                     tex.id(),
                     vid_rect,
@@ -2558,25 +2731,27 @@ impl ReplayApp {
                         self.draft.quality_qp = 29;
                         self.draft.bitrate_mbps = 10;
                         self.draft.gop_secs = 2;
+                        self.draft.color_range = ColorRangeMode::Full;
                         self.draft.audio_bitrate_kbps = 192;
                     },
                 );
 
                 let is_balanced = self.draft.rate_control == RateControlMode::Quality
-                    && (23..=27).contains(&self.draft.quality_qp)
+                    && (22..=25).contains(&self.draft.quality_qp)
                     && self.draft.fps == 60
                     && !is_compact;
                 preset_chip(
                     &mut cols[1],
                     "Баланс (рекомендуется)",
-                    "60 FPS • QP 25 • оптим. вес",
+                    "60 FPS • QP 23 • чёткий текст",
                     is_balanced,
                     || {
                         self.draft.fps = 60;
                         self.draft.rate_control = RateControlMode::Quality;
-                        self.draft.quality_qp = 25;
+                        self.draft.quality_qp = 23;
                         self.draft.bitrate_mbps = 18;
                         self.draft.gop_secs = 2;
+                        self.draft.color_range = ColorRangeMode::Full;
                         self.draft.audio_bitrate_kbps = 192;
                     },
                 );
@@ -2595,6 +2770,7 @@ impl ReplayApp {
                         self.draft.quality_qp = 20;
                         self.draft.bitrate_mbps = 36;
                         self.draft.gop_secs = 2;
+                        self.draft.color_range = ColorRangeMode::Full;
                         self.draft.audio_bitrate_kbps = 256;
                     },
                 );
@@ -3898,6 +4074,17 @@ impl ReplayApp {
 
             setting_row(
                 ui,
+                "Проверять обновления при запуске",
+                Some("Тихая фоновая проверка новых релизов rust-replay на GitHub"),
+                |ui| {
+                    toggle_switch(ui, &mut self.draft.auto_check_updates, "", false);
+                },
+            );
+
+            setting_divider(ui);
+
+            setting_row(
+                ui,
                 "Звуковой сигнал при сохранении отката",
                 Some("Мягкий встроенный звук без внешних файлов"),
                 |ui| {
@@ -3989,25 +4176,53 @@ impl ReplayApp {
                 let btn_label = if self.checking_updates {
                     "Проверка..."
                 } else {
-                    "Проверить обновления"
+                    "Проверить сейчас"
                 };
                 if ui
-                    .add_enabled(!self.checking_updates, egui::Button::new(btn_label))
+                    .add_enabled(
+                        !self.checking_updates && self.downloading_update.is_none(),
+                        egui::Button::new(btn_label),
+                    )
                     .clicked()
                 {
-                    self.checking_updates = true;
-                    self.update_status = None;
-                    let tx = self.cmd_tx.clone();
-                    let ctx_clone = self.ctx.clone();
-                    let current_ver = env!("CARGO_PKG_VERSION").to_string();
-                    let _ = thread::Builder::new()
-                        .name("github-update-check".to_string())
-                        .spawn(move || {
-                            let res = check_github_latest_release(&current_ver)
-                                .map_err(|e| format!("{e:#}"));
-                            let _ = tx.send(UiCommand::UpdateCheckFinished(res));
-                            ctx_clone.request_repaint();
-                        });
+                    self.trigger_update_check(false);
+                }
+
+                if let Some(ref prog) = self.downloading_update {
+                    let frac = prog.fraction().unwrap_or(0.0);
+                    let dl_lbl = if prog.total_mb() > 0.01 {
+                        format!(
+                            "Скачивание {:.0}% ({:.1} / {:.1} МБ)",
+                            frac * 100.0,
+                            prog.downloaded_mb(),
+                            prog.total_mb()
+                        )
+                    } else {
+                        format!("Скачивание {:.1} МБ...", prog.downloaded_mb())
+                    };
+                    ui.label(
+                        RichText::new(dl_lbl)
+                            .monospace()
+                            .size(11.5)
+                            .color(ACCENT_BRAND),
+                    );
+                } else if let Some(ref upd) = self.available_update {
+                    let upd_lbl = if upd.download_url.is_some() {
+                        format!("Обновить до {}", upd.tag_name)
+                    } else {
+                        format!("Открыть {} на GitHub", upd.tag_name)
+                    };
+                    let upd_btn = egui::Button::new(
+                        RichText::new(upd_lbl)
+                            .family(semibold_family())
+                            .size(12.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_BRAND)
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add(upd_btn).clicked() {
+                        self.start_update_download();
+                    }
                 }
 
                 if ui

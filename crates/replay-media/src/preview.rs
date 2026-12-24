@@ -33,7 +33,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 const THUMB_WIDTH: u32 = 320;
 const THUMB_HEIGHT: u32 = 180;
-const PREVIEW_MAX_WIDTH: u32 = 1280;
+const PREVIEW_MAX_WIDTH: u32 = 1920;
 const PREVIEW_AUDIO_RATE: u32 = 48_000;
 const PREVIEW_AUDIO_CHANNELS: u16 = 2;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
@@ -318,31 +318,71 @@ fn convert_bgrx_2d_to_rgba(
     let oh = out_h as usize;
     let mut rgba = vec![0u8; ow * oh * 4];
 
-    for dy in 0..oh {
-        let sy = if oh == h { dy } else { (dy * h) / oh };
-        let src_row = unsafe { scanline0.offset((sy as isize) * (pitch as isize)) };
-        let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
-        if ow == w {
+    if ow == w && oh == h {
+        for y in 0..h {
+            let src_row = unsafe { scanline0.offset((y as isize) * (pitch as isize)) };
+            let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
             for x in 0..w {
-                let b = unsafe { *src_row.add(x * 4) };
-                let g = unsafe { *src_row.add(x * 4 + 1) };
-                let r = unsafe { *src_row.add(x * 4 + 2) };
-                let di = x * 4;
-                dst_row[di] = r;
-                dst_row[di + 1] = g;
-                dst_row[di + 2] = b;
-                dst_row[di + 3] = 255;
+                let si = x * 4;
+                dst_row[si] = unsafe { *src_row.add(si + 2) };
+                dst_row[si + 1] = unsafe { *src_row.add(si + 1) };
+                dst_row[si + 2] = unsafe { *src_row.add(si) };
+                dst_row[si + 3] = 255;
             }
-        } else {
-            for dx in 0..ow {
-                let sx = (dx * w) / ow;
-                let b = unsafe { *src_row.add(sx * 4) };
-                let g = unsafe { *src_row.add(sx * 4 + 1) };
-                let r = unsafe { *src_row.add(sx * 4 + 2) };
+        }
+        return (rgba, out_w, out_h);
+    }
+
+    // Fast fixed-point bilinear downscale so 1440p/4K UI & code text stays crisp (no jagged drops).
+    let scale_x = ((w as u64) << 16) / (ow as u64);
+    let scale_y = ((h as u64) << 16) / (oh as u64);
+    let max_x = w.saturating_sub(1);
+    let max_y = h.saturating_sub(1);
+
+    for dy in 0..oh {
+        let fy = (dy as u64) * scale_y;
+        let y0 = ((fy >> 16) as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let wy1 = ((fy & 0xFFFF) >> 8) as u32;
+        let wy0 = 256 - wy1;
+        let row0 = unsafe { scanline0.offset((y0 as isize) * (pitch as isize)) };
+        let row1 = unsafe { scanline0.offset((y1 as isize) * (pitch as isize)) };
+        let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
+
+        for dx in 0..ow {
+            let fx = (dx as u64) * scale_x;
+            let x0 = ((fx >> 16) as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let wx1 = ((fx & 0xFFFF) >> 8) as u32;
+            let wx0 = 256 - wx1;
+
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let i0 = x0 * 4;
+            let i1 = x1 * 4;
+            unsafe {
+                let b = (*row0.add(i0) as u32 * w00
+                    + *row0.add(i1) as u32 * w10
+                    + *row1.add(i0) as u32 * w01
+                    + *row1.add(i1) as u32 * w11)
+                    >> 16;
+                let g = (*row0.add(i0 + 1) as u32 * w00
+                    + *row0.add(i1 + 1) as u32 * w10
+                    + *row1.add(i0 + 1) as u32 * w01
+                    + *row1.add(i1 + 1) as u32 * w11)
+                    >> 16;
+                let r = (*row0.add(i0 + 2) as u32 * w00
+                    + *row0.add(i1 + 2) as u32 * w10
+                    + *row1.add(i0 + 2) as u32 * w01
+                    + *row1.add(i1 + 2) as u32 * w11)
+                    >> 16;
                 let di = dx * 4;
-                dst_row[di] = r;
-                dst_row[di + 1] = g;
-                dst_row[di + 2] = b;
+                dst_row[di] = r as u8;
+                dst_row[di + 1] = g as u8;
+                dst_row[di + 2] = b as u8;
                 dst_row[di + 3] = 255;
             }
         }
@@ -364,17 +404,15 @@ fn convert_bgrx_slice_to_rgba(
     let oh = out_h as usize;
     let mut rgba = vec![0u8; ow * oh * 4];
 
-    for dy in 0..oh {
-        let sy = if oh == h { dy } else { (dy * h) / oh };
-        let row_idx = if top_down { sy } else { h - 1 - sy };
-        let row_start = row_idx.saturating_mul(abs_stride);
-        if row_start + w * 4 > raw.len() {
-            continue;
-        }
-        let src_row = &raw[row_start..row_start + w * 4];
-        let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
-
-        if ow == w {
+    if ow == w && oh == h {
+        for y in 0..h {
+            let row_idx = if top_down { y } else { h - 1 - y };
+            let row_start = row_idx.saturating_mul(abs_stride);
+            if row_start + w * 4 > raw.len() {
+                continue;
+            }
+            let src_row = &raw[row_start..row_start + w * 4];
+            let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
             for x in 0..w {
                 let si = x * 4;
                 dst_row[si] = src_row[si + 2];
@@ -382,16 +420,66 @@ fn convert_bgrx_slice_to_rgba(
                 dst_row[si + 2] = src_row[si];
                 dst_row[si + 3] = 255;
             }
-        } else {
-            for dx in 0..ow {
-                let sx = (dx * w) / ow;
-                let si = sx * 4;
-                let di = dx * 4;
-                dst_row[di] = src_row[si + 2];
-                dst_row[di + 1] = src_row[si + 1];
-                dst_row[di + 2] = src_row[si];
-                dst_row[di + 3] = 255;
-            }
+        }
+        return (rgba, out_w, out_h);
+    }
+
+    let scale_x = ((w as u64) << 16) / (ow as u64);
+    let scale_y = ((h as u64) << 16) / (oh as u64);
+    let max_x = w.saturating_sub(1);
+    let max_y = h.saturating_sub(1);
+
+    for dy in 0..oh {
+        let fy = (dy as u64) * scale_y;
+        let y0 = ((fy >> 16) as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let wy1 = ((fy & 0xFFFF) >> 8) as u32;
+        let wy0 = 256 - wy1;
+        let r0_idx = if top_down { y0 } else { h - 1 - y0 };
+        let r1_idx = if top_down { y1 } else { h - 1 - y1 };
+        let s0 = r0_idx.saturating_mul(abs_stride);
+        let s1 = r1_idx.saturating_mul(abs_stride);
+        if s0 + w * 4 > raw.len() || s1 + w * 4 > raw.len() {
+            continue;
+        }
+        let row0 = &raw[s0..s0 + w * 4];
+        let row1 = &raw[s1..s1 + w * 4];
+        let dst_row = &mut rgba[dy * ow * 4..(dy + 1) * ow * 4];
+
+        for dx in 0..ow {
+            let fx = (dx as u64) * scale_x;
+            let x0 = ((fx >> 16) as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let wx1 = ((fx & 0xFFFF) >> 8) as u32;
+            let wx0 = 256 - wx1;
+
+            let w00 = wx0 * wy0;
+            let w10 = wx1 * wy0;
+            let w01 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+
+            let i0 = x0 * 4;
+            let i1 = x1 * 4;
+            let b = (row0[i0] as u32 * w00
+                + row0[i1] as u32 * w10
+                + row1[i0] as u32 * w01
+                + row1[i1] as u32 * w11)
+                >> 16;
+            let g = (row0[i0 + 1] as u32 * w00
+                + row0[i1 + 1] as u32 * w10
+                + row1[i0 + 1] as u32 * w01
+                + row1[i1 + 1] as u32 * w11)
+                >> 16;
+            let r = (row0[i0 + 2] as u32 * w00
+                + row0[i1 + 2] as u32 * w10
+                + row1[i0 + 2] as u32 * w01
+                + row1[i1 + 2] as u32 * w11)
+                >> 16;
+            let di = dx * 4;
+            dst_row[di] = r as u8;
+            dst_row[di + 1] = g as u8;
+            dst_row[di + 2] = b as u8;
+            dst_row[di + 3] = 255;
         }
     }
 

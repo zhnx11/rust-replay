@@ -303,6 +303,8 @@ pub struct AppConfig {
     pub save_sound_volume: f32,
     pub save_sound_custom_path: Option<PathBuf>,
     pub autostart: bool,
+    /// When `true` (default), silently checks GitHub Releases on startup for newer versions.
+    pub auto_check_updates: bool,
     /// When `true` (default), clicking window 'X' hides the app to the system tray (0% UI overhead).
     /// When `false`, clicking 'X' exits the application completely.
     pub minimize_to_tray_on_close: bool,
@@ -326,9 +328,9 @@ impl Default for AppConfig {
             capture_backend: CaptureBackendChoice::Dxgi,
             resolution_preset: ResolutionPreset::Native,
             rate_control: RateControlMode::Quality,
-            quality_qp: 25,
+            quality_qp: 23,
             gop_secs: 2,
-            color_range: ColorRangeMode::Limited,
+            color_range: ColorRangeMode::Full,
             latency_mode: EncoderLatencyMode::LowLatency,
             audio_mode: AudioModeConfig::SystemLoopback,
             output_device_id: None,
@@ -354,6 +356,7 @@ impl Default for AppConfig {
             save_sound_volume: 0.5,
             save_sound_custom_path: None,
             autostart: false,
+            auto_check_updates: true,
             minimize_to_tray_on_close: true,
             overlay_toasts_enabled: true,
             overlay_indicator_enabled: true,

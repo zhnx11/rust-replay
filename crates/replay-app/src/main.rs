@@ -5,6 +5,7 @@ mod overlay;
 mod platform;
 mod ui;
 mod ui_widgets;
+mod updater;
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -52,6 +53,7 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 
 struct CliArgs {
     autostart_launch: bool,
+    relaunch_after_update: bool,
     test_save_after: Option<Duration>,
     test_double_save: bool,
     test_simulate_reinit_secs: Option<f64>,
@@ -75,6 +77,7 @@ impl CliArgs {
     fn parse() -> Result<Self> {
         let mut args = std::env::args().skip(1);
         let mut autostart_launch = false;
+        let mut relaunch_after_update = false;
         let mut test_save_after: Option<Duration> = None;
         let mut test_double_save = false;
         let mut test_simulate_reinit_secs: Option<f64> = None;
@@ -97,6 +100,9 @@ impl CliArgs {
             match arg.as_str() {
                 "--autostart" => {
                     autostart_launch = true;
+                }
+                "--relaunch" => {
+                    relaunch_after_update = true;
                 }
                 "--test-save-after" => {
                     let val = args
@@ -283,6 +289,7 @@ impl CliArgs {
 
         Ok(Self {
             autostart_launch,
+            relaunch_after_update,
             test_save_after,
             test_double_save,
             test_simulate_reinit_secs,
@@ -433,11 +440,20 @@ fn main() -> Result<()> {
     let cli = CliArgs::parse()?;
     let headless_test = cli.test_save_after.is_some();
 
-    // Prevent duplicate background GUI instances from conflicting over DXGI/GPU and global hotkeys
-    // (checked before opening rust-replay.log so a duplicate launch never truncates the active log).
+    // Prevent duplicate background GUI instances from conflicting over DXGI/GPU and global hotkeys.
+    // When relaunched right after self-update (`--relaunch`), wait up to 5 seconds for the previous
+    // process to exit and release its single-instance mutex handle cleanly.
     let _single_instance_guard = if !headless_test {
-        match acquire_single_instance_guard() {
-            Some(guard) => Some(guard),
+        let mut guard = acquire_single_instance_guard();
+        if guard.is_none() && cli.relaunch_after_update {
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while guard.is_none() && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(120));
+                guard = acquire_single_instance_guard();
+            }
+        }
+        match guard {
+            Some(g) => Some(g),
             None => return Ok(()),
         }
     } else {
@@ -445,6 +461,7 @@ fn main() -> Result<()> {
     };
 
     init_logging(headless_test);
+    updater::cleanup_old_binary();
 
     info!(
         "Starting rust-replay v{} (Zero-Copy GPU + Mixed/Multi-Track WASAPI + Safe Overlay)",

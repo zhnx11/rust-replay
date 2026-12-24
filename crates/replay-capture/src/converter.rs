@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
     ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
@@ -120,6 +120,8 @@ impl GpuConverter {
             input_height = in_h,
             output_width = out_w,
             output_height = out_h,
+            pixel_1to1 = (in_w == out_w && in_h == out_h),
+            color_range = ?color_range,
             scale_mode = ?scale_mode,
             pool_size = NV12_POOL_SIZE,
             "D3D11 VideoProcessor BGRA -> NV12 converter initialized (zero-copy VRAM)"
@@ -352,7 +354,7 @@ impl GpuConverter {
             },
             OutputWidth: out_w,
             OutputHeight: out_h,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
         };
 
         let enumerator = unsafe {
@@ -427,20 +429,27 @@ impl GpuConverter {
             right: out_w as i32,
             bottom: out_h as i32,
         };
-        let stream_dest_rect = match scale_mode {
-            ScaleMode::Stretch => target_rect,
-            ScaleMode::Fit => {
-                let scale = (out_w as f64 / in_w.max(1) as f64)
-                    .min(out_h as f64 / in_h.max(1) as f64);
-                let fit_w = (((in_w as f64 * scale).round() as u32).clamp(2, out_w) & !1).max(2);
-                let fit_h = (((in_h as f64 * scale).round() as u32).clamp(2, out_h) & !1).max(2);
-                let left = ((out_w - fit_w) / 2) as i32;
-                let top = ((out_h - fit_h) / 2) as i32;
-                RECT {
-                    left,
-                    top,
-                    right: left + fit_w as i32,
-                    bottom: top + fit_h as i32,
+        // Exact 1:1 pixel-for-pixel mapping when input == output (zero subpixel shift or resampling).
+        let stream_dest_rect = if in_w == out_w && in_h == out_h {
+            target_rect
+        } else {
+            match scale_mode {
+                ScaleMode::Stretch => target_rect,
+                ScaleMode::Fit => {
+                    let scale = (out_w as f64 / in_w.max(1) as f64)
+                        .min(out_h as f64 / in_h.max(1) as f64);
+                    let fit_w =
+                        (((in_w as f64 * scale).round() as u32).clamp(2, out_w) & !1).max(2);
+                    let fit_h =
+                        (((in_h as f64 * scale).round() as u32).clamp(2, out_h) & !1).max(2);
+                    let left = ((out_w - fit_w) / 2) as i32;
+                    let top = ((out_h - fit_h) / 2) as i32;
+                    RECT {
+                        left,
+                        top,
+                        right: left + fit_w as i32,
+                        bottom: top + fit_h as i32,
+                    }
                 }
             }
         };

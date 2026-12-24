@@ -791,19 +791,13 @@ impl HardwareEncoder {
                 .CopyAllItems(&cloned)
                 .context("IMFMediaType::CopyAllItems failed")?;
 
-            // Preserve BT.709 colorimetry and timing metadata for the MP4 muxer if the MFT omitted them.
-            if cloned.GetUINT32(&MF_MT_YUV_MATRIX).is_err() {
-                let _ = cloned.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-            }
-            if cloned.GetUINT32(&MF_MT_VIDEO_PRIMARIES).is_err() {
-                let _ = cloned.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            }
-            if cloned.GetUINT32(&MF_MT_TRANSFER_FUNCTION).is_err() {
-                let _ = cloned.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-            }
-            if cloned.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).is_err() {
-                let _ = cloned.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, config.mf_nominal_range());
-            }
+            // Explicitly enforce BT.709 colorimetry and requested nominal range (Full 0-255 vs
+            // Limited 16-235) for the MP4 muxer so players preserve crisp text contrast even when
+            // a hardware MFT omits or resets `MF_MT_VIDEO_NOMINAL_RANGE` after initialization.
+            let _ = cloned.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = cloned.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = cloned.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = cloned.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, config.mf_nominal_range());
             if cloned.GetUINT64(&MF_MT_FRAME_RATE).is_err() {
                 let _ = cloned.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(config.fps, 1));
             }
@@ -1050,10 +1044,12 @@ impl HardwareEncoder {
             "LowLatencyMode",
             stage,
         );
+        // Balanced QualityVsSpeed (65 in LowLatency, 90 in Quality) preserves sub-ms hardware
+        // encoding while enabling finer intra partition blocks so 1px UI/code text stays sharp.
         set_codec_u32(
             &codec_api,
             &CODECAPI_AVEncCommonQualityVsSpeed,
-            if is_low_latency { 33 } else { 85 },
+            if is_low_latency { 65 } else { 90 },
             "QualityVsSpeed",
             stage,
         );
