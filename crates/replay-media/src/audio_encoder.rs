@@ -89,7 +89,10 @@ impl AacEncoder {
         }
 
         if !set_ok {
-            return Err(last_err.unwrap()).context("AAC MFT SetOutputType failed for all bitrates");
+            let err = last_err
+                .map(anyhow::Error::from)
+                .unwrap_or_else(|| anyhow::anyhow!("No supported AAC bitrate candidate succeeded"));
+            return Err(err).context("AAC MFT SetOutputType failed for all bitrates");
         }
 
         // Retrieve the finalized output type populated by the AAC MFT (contains MF_MT_USER_DATA /

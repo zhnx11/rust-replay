@@ -752,6 +752,8 @@ pub enum MiniIcon {
     Back,
     Gear,
     External,
+    Scissors { active: bool },
+    Compress,
 }
 
 pub fn mini_icon_button(ui: &mut egui::Ui, icon: MiniIcon, tooltip: &str) -> egui::Response {
@@ -785,6 +787,11 @@ pub fn mini_icon_button(ui: &mut egui::Ui, icon: MiniIcon, tooltip: &str) -> egu
                 Color32::from_rgba_unmultiplied(239, 68, 68, 110),
                 Color32::from_rgb(248, 113, 113),
             ),
+            MiniIcon::Scissors { active: true } => (
+                ACCENT_BRAND_SOFT,
+                ACCENT_BRAND,
+                ACCENT_BRAND,
+            ),
             _ if hovered => (BG_ELEVATED, BORDER_HOVER, TEXT_PRIMARY),
             _ => (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_MUTED),
         };
@@ -800,7 +807,7 @@ pub fn mini_icon_button(ui: &mut egui::Ui, icon: MiniIcon, tooltip: &str) -> egu
     resp.on_hover_text(tooltip)
 }
 
-fn draw_mini_icon(p: &egui::Painter, c: Pos2, icon: MiniIcon, color: Color32) {
+pub fn draw_mini_icon(p: &egui::Painter, c: Pos2, icon: MiniIcon, color: Color32) {
     let st = Stroke::new(1.4, color);
     match icon {
         MiniIcon::Copy { copied: true } => {
@@ -922,6 +929,25 @@ fn draw_mini_icon(p: &egui::Painter, c: Pos2, icon: MiniIcon, color: Color32) {
             p.line_segment([Pos2::new(c.x - 0.5, c.y + 0.5), Pos2::new(c.x + 5.0, c.y - 5.0)], st);
             p.line_segment([Pos2::new(c.x + 1.5, c.y - 5.0), Pos2::new(c.x + 5.0, c.y - 5.0)], st);
             p.line_segment([Pos2::new(c.x + 5.0, c.y - 5.0), Pos2::new(c.x + 5.0, c.y - 1.5)], st);
+        }
+        MiniIcon::Scissors { .. } => {
+            // Crisp scissors: two finger rings on the left + crossed blades pointing right
+            p.circle_stroke(Pos2::new(c.x - 3.6, c.y - 3.2), 2.1, st);
+            p.circle_stroke(Pos2::new(c.x - 3.6, c.y + 3.2), 2.1, st);
+            p.line_segment([Pos2::new(c.x - 1.7, c.y - 2.1), Pos2::new(c.x + 5.4, c.y + 3.4)], st);
+            p.line_segment([Pos2::new(c.x - 1.7, c.y + 2.1), Pos2::new(c.x + 5.4, c.y - 3.4)], st);
+        }
+        MiniIcon::Compress => {
+            // Two inward-pointing compression arrows toward a central vertical seam
+            p.line_segment([Pos2::new(c.x, c.y - 5.2), Pos2::new(c.x, c.y + 5.2)], st);
+            // Left arrow pointing right
+            p.line_segment([Pos2::new(c.x - 5.8, c.y), Pos2::new(c.x - 2.0, c.y)], st);
+            p.line_segment([Pos2::new(c.x - 2.0, c.y), Pos2::new(c.x - 3.9, c.y - 2.3)], st);
+            p.line_segment([Pos2::new(c.x - 2.0, c.y), Pos2::new(c.x - 3.9, c.y + 2.3)], st);
+            // Right arrow pointing left
+            p.line_segment([Pos2::new(c.x + 5.8, c.y), Pos2::new(c.x + 2.0, c.y)], st);
+            p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x + 3.9, c.y - 2.3)], st);
+            p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x + 3.9, c.y + 2.3)], st);
         }
     }
 }
@@ -1211,6 +1237,16 @@ pub fn format_clip_duration(secs: f64) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{m}:{s:02}")
+}
+
+pub fn format_clip_duration_tenths(secs: f64) -> String {
+    let clamped = secs.max(0.0);
+    let total_tenths = (clamped * 10.0).round() as u64;
+    let tenths = total_tenths % 10;
+    let total_secs = total_tenths / 10;
+    let m = total_secs / 60;
+    let s = total_secs % 60;
+    format!("{m}:{s:02}.{tenths}")
 }
 
 pub fn format_bytes_human(bytes: u64) -> String {

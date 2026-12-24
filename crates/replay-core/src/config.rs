@@ -368,30 +368,57 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let beside_exe = dir.join("config.toml");
-                if beside_exe.exists() {
-                    return beside_exe;
-                }
-                let dir_str = dir.to_string_lossy().to_lowercase();
-                if !dir_str.contains(r"\program files") {
-                    return beside_exe;
-                }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let beside_exe = dir.join("config.toml");
+            if beside_exe.exists() {
+                return beside_exe;
+            }
+            if !is_protected_system_dir(dir) {
+                return beside_exe;
             }
         }
 
+        Self::appdata_config_path()
+    }
+
+    fn appdata_config_path() -> PathBuf {
         if let Ok(appdata) = std::env::var("APPDATA") {
             return PathBuf::from(appdata)
                 .join("rust-replay")
                 .join("config.toml");
         }
-
         PathBuf::from("config.toml")
     }
 
     pub fn load_or_default() -> (Self, PathBuf) {
-        let path = Self::config_path();
+        let primary = Self::config_path();
+        if primary.exists() {
+            return Self::load_or_default_at(primary);
+        }
+
+        // If `config.toml` does not exist beside the exe yet, verify that location is writable;
+        // if read-only (e.g. locked folder or non-standard Program Files), fall back cleanly to %APPDATA%.
+        let cfg = Self::default();
+        if cfg.save_to(&primary).is_ok() {
+            return (cfg, primary);
+        }
+
+        let fallback = Self::appdata_config_path();
+        if fallback != primary {
+            warn!(
+                primary = %primary.display(),
+                fallback = %fallback.display(),
+                "Exe directory is read-only; storing config.toml in AppData"
+            );
+            return Self::load_or_default_at(fallback);
+        }
+
+        (cfg, primary)
+    }
+
+    pub fn load_or_default_at(path: PathBuf) -> (Self, PathBuf) {
         if path.exists() {
             match std::fs::read_to_string(&path) {
                 Ok(text) => match toml::from_str::<Self>(&text) {
@@ -426,12 +453,12 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create config directory {}", parent.display())
-                })?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create config directory {}", parent.display())
+            })?;
         }
         let serialized =
             toml::to_string_pretty(self).context("Failed to serialize AppConfig to TOML")?;
@@ -461,7 +488,7 @@ impl AppConfig {
         }
         self.bitrate_mbps = self.bitrate_mbps.clamp(4, 50);
         self.quality_qp = self.quality_qp.clamp(16, 35);
-        if !matches!(self.gop_secs, 1 | 2 | 3) {
+        if !matches!(self.gop_secs, 1..=3) {
             self.gop_secs = 2;
         }
         if !matches!(self.audio_bitrate_kbps, 128 | 192 | 256 | 320) {
@@ -518,12 +545,30 @@ impl AppConfig {
 
     pub fn resolved_output_dir(&self) -> PathBuf {
         if self.output_dir.is_absolute() {
-            self.output_dir.clone()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(&self.output_dir)
-        } else {
-            self.output_dir.clone()
+            return self.output_dir.clone();
         }
+        // Prefer the folder beside `rust-replay.exe` when not installed in a protected OS folder
+        // (avoids `C:\Windows\System32\replays` when launched via Windows Autostart!).
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+            && !is_protected_system_dir(exe_dir)
+        {
+            return exe_dir.join(&self.output_dir);
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join("Videos")
+                .join("rust-replay");
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("rust-replay").join(&self.output_dir);
+        }
+        if let Ok(cwd) = std::env::current_dir()
+            && !is_protected_system_dir(&cwd)
+        {
+            return cwd.join(&self.output_dir);
+        }
+        self.output_dir.clone()
     }
 
     /// Estimates typical replay file size and RAM footprint in megabytes for the current video + audio settings.
@@ -556,5 +601,60 @@ impl AppConfig {
         let audio_bps = audio_tracks as f64 * (self.audio_bitrate_kbps as f64 * 1000.0);
         let total_bytes = ((video_bps + audio_bps) / 8.0) * self.buffer_secs as f64;
         total_bytes / (1024.0 * 1024.0)
+    }
+}
+
+fn is_protected_system_dir(dir: &Path) -> bool {
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    lower.contains(r"\program files")
+        || lower.contains(r"\windows\system32")
+        || lower.contains(r"\windows\syswow64")
+        || lower.ends_with(r"\windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_start_creates_config_and_handles_cyrillic_spaces_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "rust_replay_audit_{}_Тест Пробелы",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let cfg_path = base.join("Конфиг Папка").join("config.toml");
+        let (mut cfg, saved_path) = AppConfig::load_or_default_at(cfg_path.clone());
+        assert_eq!(saved_path, cfg_path);
+        assert!(cfg_path.exists(), "Clean start must create config.toml");
+
+        let clips_dir = base.join("Мои откаты CS2");
+        cfg.output_dir = clips_dir.clone();
+        cfg.save_to(&cfg_path).expect("save_to must succeed");
+        std::fs::create_dir_all(cfg.resolved_output_dir())
+            .expect("resolved_output_dir must be creatable");
+        assert!(clips_dir.exists());
+
+        let (reloaded, _) = AppConfig::load_or_default_at(cfg_path);
+        assert_eq!(reloaded.output_dir, clips_dir);
+        assert_eq!(reloaded.codec, CodecChoice::Auto);
+        assert_eq!(reloaded.output_resolution, OutputResolution::Native);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn protected_system_dirs_are_detected() {
+        assert!(is_protected_system_dir(Path::new(r"C:\Windows\System32")));
+        assert!(is_protected_system_dir(Path::new(
+            r"C:\Program Files\rust-replay"
+        )));
+        assert!(is_protected_system_dir(Path::new(
+            r"C:\Program Files (x86)\rust-replay"
+        )));
+        assert!(!is_protected_system_dir(Path::new(
+            r"D:\Игры и программы\rust-replay"
+        )));
     }
 }

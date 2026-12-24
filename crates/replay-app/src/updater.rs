@@ -622,3 +622,56 @@ fn is_newer_semver(candidate: &str, current: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_same_newer_and_older() {
+        assert!(!is_newer_semver("0.4.3", "0.4.3"));
+        assert!(!is_newer_semver("v0.4.3", "0.4.3"));
+        assert!(!is_newer_semver("v0.4.2", "0.4.3"));
+        assert!(!is_newer_semver("v0.4.3-rc1", "0.4.3"));
+        assert!(is_newer_semver("0.4.4", "0.4.3"));
+        assert!(is_newer_semver("v0.4.4", "0.4.3"));
+        assert!(is_newer_semver("v0.4.10", "0.4.3"));
+        assert!(is_newer_semver("v0.5.0", "0.4.3"));
+        assert!(is_newer_semver("v1.0.0", "0.4.3"));
+        assert!(!is_newer_semver("invalid", "0.4.3"));
+    }
+
+    #[test]
+    fn release_json_asset_parser_finds_rust_replay_exe() {
+        let sample = r#"{
+            "tag_name": "v0.4.4",
+            "html_url": "https://github.com/zhnx11/rust-replay/releases/tag/v0.4.4",
+            "assets": [
+                {"name": "SHA256SUMS.txt", "size": 128, "browser_download_url": "https://example.com/sums"},
+                {"name": "rust-replay.exe", "size": 5242880, "browser_download_url": "https://github.com/zhnx11/rust-replay/releases/download/v0.4.4/rust-replay.exe"}
+            ]
+        }"#;
+        assert_eq!(
+            extract_json_string_field(sample, "tag_name").as_deref(),
+            Some("v0.4.4")
+        );
+        let (url, size) = find_release_exe_asset(sample);
+        assert_eq!(
+            url.as_deref(),
+            Some("https://github.com/zhnx11/rust-replay/releases/download/v0.4.4/rust-replay.exe")
+        );
+        assert_eq!(size, 5_242_880);
+    }
+
+    #[test]
+    fn download_to_unreachable_endpoint_returns_err_cleanly_without_panic() {
+        let prog = Arc::new(DownloadProgress::default());
+        let res = download_update_binary(
+            "http://127.0.0.1:1/rust-replay.exe",
+            0,
+            prog,
+            Arc::new(|| {}),
+        );
+        assert!(res.is_err(), "Unreachable endpoint must fail cleanly");
+    }
+}

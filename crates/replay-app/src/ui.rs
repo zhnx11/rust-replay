@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -41,7 +42,9 @@ use replay_core::{
     SavedReplayInfo, ScaleMode,
 };
 use replay_media::{
-    Mp4ClipMeta, ThumbnailService, VideoPreviewPlayer, collect_mp4_files, peek_mp4_metadata,
+    ClipOpResult, CompressMode, CompressRequest, Mp4ClipMeta, ThumbnailService, TrimRequest,
+    VideoPreviewPlayer, collect_mp4_files, compress_clip, compute_compress_plan, peek_mp4_metadata,
+    trim_clip_lossless, unique_sibling_path,
 };
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
@@ -55,14 +58,15 @@ use crate::updater::{
     check_latest_release, download_update_binary,
 };
 use crate::ui_widgets::{
-    ACCENT_AMBER, ACCENT_BRAND, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_CARD, BG_ELEVATED, BG_RAIL,
-    BG_SUBBAR, BG_TOPBAR, BORDER_HOVER, BORDER_SUBTLE, BORDER_TOPBAR, MiniIcon, NavTab, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, card, card_section_title, draw_folder_icon, draw_game_pill,
-    draw_search_icon, draw_vu_meter, format_bytes_human, format_clip_duration,
-    format_duration_short, format_mm_ss, game_accent_color, hotkey_keycap_bind_button,
-    mini_icon_button, mini_toggle, mode_card, page_header, preset_chip, rail_nav_button,
-    render_empty_library_steps, segment_pill, segmented_container, semibold_family,
-    setting_divider, setting_row, toggle_switch, topbar_hotkey_action,
+    ACCENT_AMBER, ACCENT_BRAND, ACCENT_BRAND_SOFT, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_CARD,
+    BG_ELEVATED, BG_RAIL, BG_SUBBAR, BG_TOPBAR, BORDER_HOVER, BORDER_SUBTLE, BORDER_TOPBAR,
+    MiniIcon, NavTab, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card, card_section_title,
+    draw_folder_icon, draw_game_pill, draw_mini_icon, draw_search_icon, draw_vu_meter,
+    format_bytes_human, format_clip_duration, format_clip_duration_tenths, format_duration_short,
+    format_mm_ss, game_accent_color, hotkey_keycap_bind_button, mini_icon_button, mini_toggle,
+    mode_card, page_header, preset_chip, rail_nav_button, render_empty_library_steps, segment_pill,
+    segmented_container, semibold_family, setting_divider, setting_row, toggle_switch,
+    topbar_hotkey_action,
 };
 
 const HOTKEY_DEBOUNCE: Duration = Duration::from_millis(450);
@@ -131,10 +135,96 @@ struct LibraryClip {
     meta_summary: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrimHandle {
+    In,
+    Out,
+}
+
+struct UiPreviewTelemetry {
+    last_paint: Option<Instant>,
+    last_log: Instant,
+    paint_intervals_ms: Vec<f32>,
+    color_image_ms: Vec<f32>,
+    tex_set_ms: Vec<f32>,
+    uploaded_frames: u64,
+}
+
+impl UiPreviewTelemetry {
+    fn new() -> Self {
+        Self {
+            last_paint: None,
+            last_log: Instant::now(),
+            paint_intervals_ms: Vec::with_capacity(256),
+            color_image_ms: Vec::with_capacity(256),
+            tex_set_ms: Vec::with_capacity(256),
+            uploaded_frames: 0,
+        }
+    }
+
+    fn summarize(samples: &[f32]) -> (f64, f64, f64) {
+        if samples.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mut s = samples.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let avg = s.iter().map(|&v| v as f64).sum::<f64>() / s.len() as f64;
+        let p95 = s[((s.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(s.len() - 1)] as f64;
+        let max = *s.last().unwrap_or(&0.0) as f64;
+        (avg, p95, max)
+    }
+}
+
 struct ActivePreview {
     clip: LibraryClip,
     player: VideoPreviewPlayer,
     texture: Option<egui::TextureHandle>,
+    trim_enabled: bool,
+    trim_in: f64,
+    trim_out: f64,
+    confirm_replace_original: bool,
+    active_trim_drag: Option<TrimHandle>,
+    telemetry: UiPreviewTelemetry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipJobKind {
+    Trim,
+    Compress,
+}
+
+struct ClipJobState {
+    kind: ClipJobKind,
+    label: String,
+    progress_permille: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompressPreset {
+    High,
+    Balanced,
+    Discord,
+    Custom,
+}
+
+struct CompressModalState {
+    clip: LibraryClip,
+    src_width: u32,
+    src_height: u32,
+    has_audio: bool,
+    preset: CompressPreset,
+    use_target_size: bool,
+    quality_pct: u32,
+    target_mb: u32,
+    trim_available: bool,
+    use_trim_range: bool,
+    trim_in: f64,
+    trim_out: f64,
+    finished_output: Option<ClipOpResult>,
+    error: Option<String>,
 }
 
 enum UiCommand {
@@ -159,6 +249,12 @@ enum UiCommand {
         result: Result<UpdateCheckOutcome, String>,
     },
     UpdateDownloadFinished(Result<PathBuf, String>),
+    ClipOpFinished {
+        kind: ClipJobKind,
+        replace_original: bool,
+        src_path: PathBuf,
+        result: Result<ClipOpResult, String>,
+    },
     Exit,
 }
 
@@ -460,6 +556,8 @@ struct ReplayApp {
     active_preview: Option<ActivePreview>,
     preview_volume: f32,
     preview_muted: bool,
+    clip_job: Option<ClipJobState>,
+    compress_modal: Option<CompressModalState>,
 
     // Smooth VU meter display values
     smooth_sys_vu: f32,
@@ -629,6 +727,8 @@ impl ReplayApp {
             active_preview: None,
             preview_volume: 0.8,
             preview_muted: false,
+            clip_job: None,
+            compress_modal: None,
             smooth_sys_vu: 0.0,
             smooth_mic_vu: 0.0,
             brand_logo_tex,
@@ -752,16 +852,236 @@ impl ReplayApp {
                 repaint_ctx.request_repaint();
             }),
         );
+        let initial_out = clip.duration_secs.max(0.5);
         self.active_preview = Some(ActivePreview {
             clip,
             player,
             texture: None,
+            trim_enabled: false,
+            trim_in: 0.0,
+            trim_out: initial_out,
+            confirm_replace_original: false,
+            active_trim_drag: None,
+            telemetry: UiPreviewTelemetry::new(),
         });
     }
 
     /// Immediately stops the background `IMFSourceReader` thread and frees the preview texture.
     fn close_preview(&mut self) {
         self.active_preview.take();
+    }
+
+    fn open_compress_modal(
+        &mut self,
+        clip: LibraryClip,
+        src_width: u32,
+        src_height: u32,
+        has_audio: bool,
+        trim_range: Option<(f64, f64)>,
+    ) {
+        let (mut w, mut h, mut dur) = (src_width, src_height, clip.duration_secs);
+        if w == 0 || h == 0 || dur <= 0.1 {
+            if let Some(meta) = peek_mp4_metadata(&clip.path) {
+                if w == 0 {
+                    w = meta.width;
+                }
+                if h == 0 {
+                    h = meta.height;
+                }
+                if dur <= 0.1 {
+                    dur = meta.duration_secs;
+                }
+            }
+        }
+        if w == 0 {
+            w = 1920;
+        }
+        if h == 0 {
+            h = 1080;
+        }
+        let dur = dur.max(1.0);
+        let (trim_available, trim_in, trim_out) = match trim_range {
+            Some((tin, tout))
+                if (tout - tin) >= 0.5 && (tin > 0.05 || tout < dur - 0.05) =>
+            {
+                (true, tin.clamp(0.0, dur), tout.clamp(0.5, dur))
+            }
+            _ => (false, 0.0, dur),
+        };
+        self.compress_modal = Some(CompressModalState {
+            clip: LibraryClip {
+                duration_secs: dur,
+                ..clip
+            },
+            src_width: w,
+            src_height: h,
+            has_audio,
+            preset: CompressPreset::Balanced,
+            use_target_size: false,
+            quality_pct: 65,
+            target_mb: 10,
+            trim_available,
+            use_trim_range: trim_available,
+            trim_in,
+            trim_out,
+            finished_output: None,
+            error: None,
+        });
+    }
+
+    fn start_trim_job(
+        &mut self,
+        clip: LibraryClip,
+        in_secs: f64,
+        out_secs: f64,
+        replace_original: bool,
+    ) {
+        if self.clip_job.is_some() {
+            self.set_feedback("Дождитесь завершения текущей обработки клипа", true);
+            return;
+        }
+        // Release active IMFSourceReader file handle before replacing the original on Windows!
+        if replace_original
+            && self
+                .active_preview
+                .as_ref()
+                .is_some_and(|p| p.clip.path == clip.path)
+        {
+            self.close_preview();
+        }
+        let dst_path = if replace_original {
+            clip.path.clone()
+        } else {
+            unique_sibling_path(&clip.path, "_trim")
+        };
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clip_job = Some(ClipJobState {
+            kind: ClipJobKind::Trim,
+            label: if replace_original {
+                format!("Обрезка и замена {}...", clip.filename)
+            } else {
+                format!("Обрезка {}...", clip.filename)
+            },
+            progress_permille: Arc::clone(&progress),
+            cancel: Arc::clone(&cancel),
+        });
+
+        let src_path = clip.path.clone();
+        let req = TrimRequest {
+            src_path: src_path.clone(),
+            dst_path,
+            in_secs,
+            out_secs,
+        };
+        let tx = self.cmd_tx.clone();
+        let ctx_prog = self.ctx.clone();
+        let ctx_done = self.ctx.clone();
+
+        let _ = thread::Builder::new()
+            .name("clip-trim".to_string())
+            .spawn(move || {
+                let result = trim_clip_lossless(
+                    &req,
+                    progress,
+                    cancel,
+                    Arc::new(move || {
+                        ctx_prog.request_repaint();
+                    }),
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiCommand::ClipOpFinished {
+                    kind: ClipJobKind::Trim,
+                    replace_original,
+                    src_path,
+                    result,
+                });
+                ctx_done.request_repaint();
+            });
+    }
+
+    fn start_compress_job(&mut self) {
+        if self.clip_job.is_some() {
+            self.set_feedback("Дождитесь завершения текущей обработки клипа", true);
+            return;
+        }
+        let Some(ref mut modal) = self.compress_modal else {
+            return;
+        };
+        modal.finished_output = None;
+        modal.error = None;
+
+        let mode = if modal.use_target_size {
+            CompressMode::TargetSizeMb(modal.target_mb.max(2))
+        } else {
+            CompressMode::Quality(modal.quality_pct.clamp(10, 95))
+        };
+        let suffix = if modal.preset == CompressPreset::Discord {
+            "_discord"
+        } else {
+            "_compressed"
+        };
+        let dst_path = unique_sibling_path(&modal.clip.path, suffix);
+        let (in_secs, out_secs) = if modal.trim_available && modal.use_trim_range {
+            (Some(modal.trim_in), Some(modal.trim_out))
+        } else {
+            (None, None)
+        };
+        let src_path = modal.clip.path.clone();
+        let clip_name = modal.clip.filename.clone();
+
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clip_job = Some(ClipJobState {
+            kind: ClipJobKind::Compress,
+            label: format!("Сжатие {clip_name}..."),
+            progress_permille: Arc::clone(&progress),
+            cancel: Arc::clone(&cancel),
+        });
+
+        let eff_dur = if modal.trim_available && modal.use_trim_range {
+            (modal.trim_out - modal.trim_in).max(0.5)
+        } else {
+            modal.clip.duration_secs.max(0.5)
+        };
+        let plan = compute_compress_plan(
+            eff_dur,
+            modal.src_width,
+            modal.src_height,
+            modal.has_audio,
+            mode,
+        );
+        let req = CompressRequest {
+            src_path: src_path.clone(),
+            dst_path,
+            in_secs,
+            out_secs,
+            plan,
+        };
+        let tx = self.cmd_tx.clone();
+        let ctx_prog = self.ctx.clone();
+        let ctx_done = self.ctx.clone();
+
+        let _ = thread::Builder::new()
+            .name("clip-compress".to_string())
+            .spawn(move || {
+                let result = compress_clip(
+                    &req,
+                    progress,
+                    cancel,
+                    Arc::new(move || {
+                        ctx_prog.request_repaint();
+                    }),
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiCommand::ClipOpFinished {
+                    kind: ClipJobKind::Compress,
+                    replace_original: false,
+                    src_path,
+                    result,
+                });
+                ctx_done.request_repaint();
+            });
     }
 
     fn reset_draft_to_active(&mut self) {
@@ -1099,6 +1419,67 @@ impl ReplayApp {
                         }
                     }
                 }
+                UiCommand::ClipOpFinished {
+                    kind,
+                    replace_original,
+                    src_path,
+                    result,
+                } => {
+                    self.clip_job = None;
+                    match result {
+                        Ok(res) => {
+                            self.thumb_textures.remove(&res.output_path);
+                            self.clip_meta_cache
+                                .retain(|(p, _, _), _| p != &res.output_path);
+                            if replace_original {
+                                self.thumb_textures.remove(&src_path);
+                                self.clip_meta_cache.retain(|(p, _, _), _| p != &src_path);
+                            }
+                            self.refresh_library();
+
+                            let size_label = format_bytes_human(res.size_bytes);
+                            match kind {
+                                ClipJobKind::Trim => {
+                                    if let Some(ref mut active) = self.active_preview {
+                                        active.trim_enabled = false;
+                                        active.confirm_replace_original = false;
+                                        active.active_trim_drag = None;
+                                    }
+                                    if replace_original {
+                                        self.set_feedback(
+                                            format!("Оригинал обрезан и обновлён ({size_label})"),
+                                            false,
+                                        );
+                                    } else {
+                                        self.set_feedback(
+                                            format!("Обрезанный клип сохранён ({size_label})"),
+                                            false,
+                                        );
+                                    }
+                                }
+                                ClipJobKind::Compress => {
+                                    if let Some(ref mut modal) = self.compress_modal {
+                                        modal.finished_output = Some(res.clone());
+                                        modal.error = None;
+                                    }
+                                    self.set_feedback(
+                                        format!("Сжатый клип сохранён ({size_label})"),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, ?kind, "Background clip operation failed");
+                            if kind == ClipJobKind::Compress {
+                                if let Some(ref mut modal) = self.compress_modal {
+                                    modal.error = Some(err.clone());
+                                }
+                            }
+                            self.set_feedback(format!("Ошибка обработки клипа: {err}"), true);
+                        }
+                    }
+                }
                 UiCommand::Exit => {
                     info!("Exit requested from system tray");
                     self.exiting = true;
@@ -1433,14 +1814,19 @@ impl eframe::App for ReplayApp {
                 .active_preview
                 .as_ref()
                 .is_some_and(|p| p.player.snapshot().playing);
-            let interval = if preview_playing {
-                Duration::from_millis(16)
-            } else if self.active_tab == NavTab::Audio {
-                Duration::from_millis(50)
+            if preview_playing {
+                // Video frames wake `egui` strictly at their PTS via `VideoPreviewPlayer`'s
+                // `on_state()` callback (~60 Hz), avoiding 165/240 Hz OpenGL SwapBuffers spam.
+                // Keep a light 33 ms safety fallback so the scrubber remains smooth on low-FPS clips.
+                ctx.request_repaint_after(Duration::from_millis(33));
             } else {
-                Duration::from_millis(250)
-            };
-            ctx.request_repaint_after(interval);
+                let interval = if self.active_tab == NavTab::Audio || self.clip_job.is_some() {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(250)
+                };
+                ctx.request_repaint_after(interval);
+            }
         }
     }
 
@@ -1558,8 +1944,9 @@ impl eframe::App for ReplayApp {
                 self.render_top_status_bar(ui, &status);
             });
 
-        // ── 3. Sticky Footer (ONLY shown when dirty, restarting, or feedback toast) ──
-        let show_sticky_bar = dirty || self.is_restarting || self.ui_feedback.is_some();
+        // ── 3. Sticky Footer (ONLY shown when dirty, restarting, active clip job, or feedback toast) ──
+        let show_sticky_bar =
+            dirty || self.is_restarting || self.clip_job.is_some() || self.ui_feedback.is_some();
         if show_sticky_bar {
             egui::Panel::bottom("sticky_apply_bar")
                 .exact_size(52.0)
@@ -1572,7 +1959,42 @@ impl eframe::App for ReplayApp {
                 )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        if let Some((ref msg, is_err, _)) = self.ui_feedback {
+                        if let Some(ref job) = self.clip_job {
+                            let frac = (job.progress_permille.load(Ordering::Relaxed) as f32
+                                / 1000.0)
+                                .clamp(0.0, 1.0);
+                            ui.label(
+                                RichText::new(&job.label)
+                                    .family(semibold_family())
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(170.0)
+                                    .desired_height(8.0)
+                                    .fill(ACCENT_BRAND),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.0}%", frac * 100.0))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let cancel_btn = egui::Button::new(
+                                    RichText::new("Отмена").size(12.0).color(TEXT_PRIMARY),
+                                )
+                                .fill(BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(82.0, 28.0));
+                                if ui.add(cancel_btn).clicked() {
+                                    job.cancel.store(true, Ordering::Relaxed);
+                                }
+                            });
+                        } else if let Some((ref msg, is_err, _)) = self.ui_feedback {
                             let col = if is_err {
                                 Color32::from_rgb(248, 113, 113)
                             } else {
@@ -1653,6 +2075,9 @@ impl eframe::App for ReplayApp {
                         });
                 });
         }
+
+        // ── 5. Floating Compress Clip Modal ──────────────────────────────────
+        self.render_compress_modal(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2211,6 +2636,7 @@ impl ReplayApp {
 
                 // Responsive 16:9 Thumbnail Grid (strictly uniform card width across 2-3 columns)
                 let mut open_clip_req: Option<LibraryClip> = None;
+                let mut compress_clip_req: Option<LibraryClip> = None;
                 let mut copy_path_req: Option<PathBuf> = None;
                 let mut reveal_path_req: Option<PathBuf> = None;
                 let mut delete_path_req: Option<PathBuf> = None;
@@ -2269,6 +2695,9 @@ impl ReplayApp {
                                         ClipCardAction::OpenPreview => {
                                             open_clip_req = Some(clip.clone());
                                         }
+                                        ClipCardAction::Compress => {
+                                            compress_clip_req = Some(clip.clone());
+                                        }
                                         ClipCardAction::Copy => {
                                             copy_path_req = Some(clip.path.clone());
                                         }
@@ -2287,6 +2716,8 @@ impl ReplayApp {
 
                 if let Some(clip) = open_clip_req {
                     self.open_preview(clip);
+                } else if let Some(clip) = compress_clip_req {
+                    self.open_compress_modal(clip, 0, 0, true, None);
                 } else if let Some(path) = copy_path_req {
                     self.copy_clip(&path);
                 } else if let Some(path) = reveal_path_req {
@@ -2364,30 +2795,57 @@ impl ReplayApp {
     }
 
     fn render_preview_player(&mut self, ui: &mut egui::Ui) {
-        // Keyboard shortcuts for preview: Esc = Back, Space = Play/Pause (when not typing in search)
+        // Keyboard shortcuts for preview: Esc = Close modal / Exit trim / Back, Space = Play/Pause
         let wants_kb = ui.ctx().egui_wants_keyboard_input();
-        if !wants_kb && ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.close_preview();
-            return;
+        if !wants_kb && self.compress_modal.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            if let Some(ref mut active) = self.active_preview {
+                if active.trim_enabled {
+                    active.trim_enabled = false;
+                    active.confirm_replace_original = false;
+                    active.active_trim_drag = None;
+                } else {
+                    self.close_preview();
+                    return;
+                }
+            }
         }
-        if !wants_kb && ui.input(|i| i.key_pressed(Key::Space)) {
+        if !wants_kb && self.compress_modal.is_none() && ui.input(|i| i.key_pressed(Key::Space)) {
             if let Some(ref active) = self.active_preview {
                 active.player.toggle_play();
             }
         }
 
-        // Drain all queued decoded frames (`while let Ok(f) = rx.try_recv()`) and upload ONLY
-        // the single newest frame into the reused `egui::TextureHandle` (`tex.set`).
-        let (clip, snap) = {
+        // Pull at most one due frame from the bounded 3-frame lookahead queue and recycle its
+        // RGBA buffer immediately after uploading into the reused `egui::TextureHandle`.
+        let (clip, snap, trim_enabled) = {
             let Some(ref mut active) = self.active_preview else {
                 return;
             };
             let snap = active.player.snapshot();
+            if snap.playing {
+                if let Some(prev) = active.telemetry.last_paint {
+                    if active.telemetry.paint_intervals_ms.len() < 1024 {
+                        active
+                            .telemetry
+                            .paint_intervals_ms
+                            .push(prev.elapsed().as_secs_f32() * 1000.0);
+                    }
+                }
+                active.telemetry.last_paint = Some(Instant::now());
+            } else {
+                active.telemetry.last_paint = None;
+            }
             if let Some(frame) = active.player.drain_latest_frame(snap.position_secs, snap.playing) {
+                let t_ci = Instant::now();
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [frame.width as usize, frame.height as usize],
                     &frame.rgba,
                 );
+                let ci_ms = t_ci.elapsed().as_secs_f32() * 1000.0;
+                // Return the pixel buffer back to the decoder's zero-alloc pool immediately.
+                active.player.recycle_buffer(frame.rgba);
+
+                let t_tex = Instant::now();
                 if let Some(ref mut tex) = active.texture {
                     tex.set(img, egui::TextureOptions::LINEAR);
                 } else {
@@ -2397,13 +2855,77 @@ impl ReplayApp {
                         egui::TextureOptions::LINEAR,
                     ));
                 }
+                let tex_ms = t_tex.elapsed().as_secs_f32() * 1000.0;
+
+                if active.telemetry.color_image_ms.len() < 1024 {
+                    active.telemetry.color_image_ms.push(ci_ms);
+                    active.telemetry.tex_set_ms.push(tex_ms);
+                }
+                active.telemetry.uploaded_frames += 1;
             }
-            (active.clip.clone(), snap)
+            if snap.playing && active.telemetry.last_log.elapsed() >= Duration::from_secs(3) {
+                let perf = active.player.take_perf_window();
+                let (p_avg, p_p95, p_max) =
+                    UiPreviewTelemetry::summarize(&active.telemetry.paint_intervals_ms);
+                let (ci_avg, ci_p95, ci_max) =
+                    UiPreviewTelemetry::summarize(&active.telemetry.color_image_ms);
+                let (tx_avg, tx_p95, tx_max) =
+                    UiPreviewTelemetry::summarize(&active.telemetry.tex_set_ms);
+                info!(
+                    hw_decode = perf.hw_decode_active,
+                    gpu_convert = perf.gpu_convert_active,
+                    src_res = format_args!("{}x{}", perf.src_width, perf.src_height),
+                    out_res = format_args!("{}x{}", perf.out_width, perf.out_height),
+                    uploaded = active.telemetry.uploaded_frames,
+                    dropped_late = perf.dropped_late,
+                    dropped_queue = perf.dropped_queue,
+                    read_sample_ms = format_args!(
+                        "avg={:.2} p95={:.2} max={:.2}",
+                        perf.read_sample.avg_ms, perf.read_sample.p95_ms, perf.read_sample.max_ms
+                    ),
+                    convert_rgba_ms = format_args!(
+                        "avg={:.2} p95={:.2} max={:.2}",
+                        perf.convert_rgba.avg_ms, perf.convert_rgba.p95_ms, perf.convert_rgba.max_ms
+                    ),
+                    color_image_ms = format_args!("avg={ci_avg:.2} p95={ci_p95:.2} max={ci_max:.2}"),
+                    tex_set_ms = format_args!("avg={tx_avg:.2} p95={tx_p95:.2} max={tx_max:.2}"),
+                    paint_interval_ms = format_args!("avg={p_avg:.2} p95={p_p95:.2} max={p_max:.2}"),
+                    av_drift_ms = format_args!(
+                        "avg={:+.1} max_abs={:.1}",
+                        perf.av_drift_avg_ms, perf.av_drift_max_abs_ms
+                    ),
+                    "Preview UI telemetry"
+                );
+                active.telemetry.paint_intervals_ms.clear();
+                active.telemetry.color_image_ms.clear();
+                active.telemetry.tex_set_ms.clear();
+                active.telemetry.uploaded_frames = 0;
+                active.telemetry.last_log = Instant::now();
+            }
+            let total_dur = snap.duration_secs.max(active.clip.duration_secs).max(0.5);
+            if active.trim_out <= 0.5 || active.trim_out > total_dur {
+                active.trim_out = total_dur;
+            }
+            if active.trim_in > active.trim_out - 0.5 {
+                active.trim_in = (active.trim_out - 0.5).max(0.0);
+            }
+            // Loop cleanly inside [trim_in, trim_out] while previewing an active cut.
+            if active.trim_enabled
+                && snap.playing
+                && active.trim_out < total_dur - 0.05
+                && snap.position_secs >= active.trim_out
+            {
+                active.player.seek(active.trim_in);
+            }
+            (active.clip.clone(), snap, active.trim_enabled)
         };
 
         let mut close_now = false;
         let mut delete_now = false;
         let mut copy_now = false;
+        let mut open_compress_now = false;
+        let mut trim_save_req: Option<(f64, f64, bool)> = None;
+        let job_busy = self.clip_job.is_some();
 
         // Top preview header bar
         ui.horizontal(|ui| {
@@ -2482,7 +3004,7 @@ impl ReplayApp {
                 )
                 .fill(copy_fill)
                 .corner_radius(CornerRadius::same(7))
-                .min_size(Vec2::new(102.0, 28.0));
+                .min_size(Vec2::new(98.0, 28.0));
                 if ui
                     .add(copy_btn)
                     .on_hover_text("Копировать файл в буфер (Ctrl+V в Discord / Telegram)")
@@ -2490,13 +3012,53 @@ impl ReplayApp {
                 {
                     copy_now = true;
                 }
+
+                // Compress Clip button
+                if preview_toolbar_button(
+                    ui,
+                    MiniIcon::Compress,
+                    "Сжать",
+                    false,
+                    "Сжать клип по качеству или целевому размеру (Discord 10 / 25 МБ)",
+                )
+                .clicked()
+                {
+                    open_compress_now = true;
+                }
+
+                // Trim Clip button (toggles In/Out handles on timeline)
+                if preview_toolbar_button(
+                    ui,
+                    MiniIcon::Scissors {
+                        active: trim_enabled,
+                    },
+                    "Обрезать",
+                    trim_enabled,
+                    "Режим обрезки In/Out без перекодирования (lossless)",
+                )
+                .clicked()
+                {
+                    if let Some(ref mut active) = self.active_preview {
+                        let dur = snap.duration_secs.max(active.clip.duration_secs).max(0.5);
+                        active.trim_enabled = !active.trim_enabled;
+                        active.confirm_replace_original = false;
+                        active.active_trim_drag = None;
+                        if active.trim_enabled {
+                            if active.trim_out <= active.trim_in + 0.5 || active.trim_out > dur {
+                                active.trim_in = 0.0;
+                                active.trim_out = dur;
+                            }
+                        }
+                    }
+                }
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Video stage (reserving 56px at bottom for playback controls)
-        let stage_h = (ui.available_height() - 62.0).max(200.0);
+        // Video stage (reserving extra height when Trim timeline + action row are open)
+        let controls_reserve = if trim_enabled { 130.0 } else { 62.0 };
+        let stage_h = (ui.available_height() - controls_reserve).max(170.0);
         let stage_w = ui.available_width();
         let (stage_rect, stage_resp) =
             ui.allocate_exact_size(Vec2::new(stage_w, stage_h), Sense::click());
@@ -2571,7 +3133,7 @@ impl ReplayApp {
 
         ui.add_space(10.0);
 
-        // Bottom player controls bar (Play/Pause + Seek Slider + MM:SS / MM:SS + Mute/Volume)
+        // Bottom player controls bar (Trim timeline when active + Play/Pause + Seek + Speed + Audio)
         Frame::new()
             .fill(BG_SUBBAR)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -2579,6 +3141,277 @@ impl ReplayApp {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let total_dur = snap.duration_secs.max(clip.duration_secs).max(0.5);
+                let mut pos = snap.position_secs.clamp(0.0, total_dur);
+
+                if trim_enabled {
+                    // Interactive Trim In/Out range bar overlaid on timeline
+                    if let Some(ref mut active) = self.active_preview {
+                        let track_w = ui.available_width();
+                        let (track_rect, track_resp) =
+                            ui.allocate_exact_size(Vec2::new(track_w, 26.0), Sense::click_and_drag());
+                        let pad_x = 6.0;
+                        let inner_left = track_rect.left() + pad_x;
+                        let inner_w = (track_rect.width() - pad_x * 2.0).max(20.0);
+                        let time_to_x =
+                            |t: f64| inner_left + ((t / total_dur).clamp(0.0, 1.0) as f32) * inner_w;
+                        let x_to_time =
+                            |x: f32| (((x - inner_left) / inner_w).clamp(0.0, 1.0) as f64) * total_dur;
+
+                        let in_x = time_to_x(active.trim_in);
+                        let out_x = time_to_x(active.trim_out);
+
+                        if track_resp.drag_started() {
+                            if let Some(pointer) = track_resp.interact_pointer_pos() {
+                                let d_in = (pointer.x - in_x).abs();
+                                let d_out = (pointer.x - out_x).abs();
+                                if d_in <= 14.0 && d_in <= d_out {
+                                    active.active_trim_drag = Some(TrimHandle::In);
+                                } else if d_out <= 14.0 {
+                                    active.active_trim_drag = Some(TrimHandle::Out);
+                                } else {
+                                    active.active_trim_drag = None;
+                                    let t = x_to_time(pointer.x);
+                                    active.player.seek(t);
+                                }
+                            }
+                        }
+
+                        if track_resp.dragged() {
+                            if let Some(pointer) = track_resp.interact_pointer_pos() {
+                                let t = x_to_time(pointer.x);
+                                match active.active_trim_drag {
+                                    Some(TrimHandle::In) => {
+                                        let clamped = t.clamp(0.0, (active.trim_out - 0.5).max(0.0));
+                                        active.trim_in = clamped;
+                                        active.player.seek(clamped);
+                                    }
+                                    Some(TrimHandle::Out) => {
+                                        let clamped =
+                                            t.clamp((active.trim_in + 0.5).min(total_dur), total_dur);
+                                        active.trim_out = clamped;
+                                        active.player.seek(clamped);
+                                    }
+                                    None => {
+                                        active.player.seek(t);
+                                    }
+                                }
+                            }
+                        } else if track_resp.clicked() {
+                            if let Some(pointer) = track_resp.interact_pointer_pos() {
+                                let t = x_to_time(pointer.x);
+                                active.player.seek(t);
+                            }
+                        }
+
+                        if track_resp.drag_stopped() {
+                            active.active_trim_drag = None;
+                        }
+
+                        // Paint trim track with dimmed edges, active range, handles, and playhead
+                        let tp = ui.painter();
+                        let rail = track_rect.shrink2(Vec2::new(0.0, 2.0));
+                        tp.rect_filled(rail, CornerRadius::same(5), BG_BASE);
+                        tp.rect_stroke(
+                            rail,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0, BORDER_SUBTLE),
+                            StrokeKind::Inside,
+                        );
+
+                        let in_x = time_to_x(active.trim_in);
+                        let out_x = time_to_x(active.trim_out);
+                        let pos_x = time_to_x(pos);
+
+                        // Dimmed left & right unselected regions
+                        if in_x > rail.left() + 1.0 {
+                            tp.rect_filled(
+                                Rect::from_min_max(rail.min, Pos2::new(in_x, rail.bottom())),
+                                CornerRadius {
+                                    nw: 5,
+                                    sw: 5,
+                                    ne: 0,
+                                    se: 0,
+                                },
+                                Color32::from_rgba_unmultiplied(6, 7, 10, 175),
+                            );
+                        }
+                        if out_x < rail.right() - 1.0 {
+                            tp.rect_filled(
+                                Rect::from_min_max(Pos2::new(out_x, rail.top()), rail.max),
+                                CornerRadius {
+                                    nw: 0,
+                                    sw: 0,
+                                    ne: 5,
+                                    se: 5,
+                                },
+                                Color32::from_rgba_unmultiplied(6, 7, 10, 175),
+                            );
+                        }
+
+                        // Highlighted selected span
+                        let sel_rect = Rect::from_min_max(
+                            Pos2::new(in_x, rail.top()),
+                            Pos2::new(out_x, rail.bottom()),
+                        );
+                        tp.rect_filled(
+                            sel_rect,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(255, 77, 46, 36),
+                        );
+                        tp.line_segment(
+                            [Pos2::new(in_x, rail.top() + 1.0), Pos2::new(out_x, rail.top() + 1.0)],
+                            Stroke::new(2.0, ACCENT_BRAND),
+                        );
+                        tp.line_segment(
+                            [
+                                Pos2::new(in_x, rail.bottom() - 1.0),
+                                Pos2::new(out_x, rail.bottom() - 1.0),
+                            ],
+                            Stroke::new(2.0, ACCENT_BRAND),
+                        );
+
+                        // Playhead line
+                        tp.line_segment(
+                            [Pos2::new(pos_x, rail.top()), Pos2::new(pos_x, rail.bottom())],
+                            Stroke::new(2.0, Color32::WHITE),
+                        );
+
+                        // Draggable In / Out pill handles
+                        for (hx, is_active) in [
+                            (in_x, active.active_trim_drag == Some(TrimHandle::In)),
+                            (out_x, active.active_trim_drag == Some(TrimHandle::Out)),
+                        ] {
+                            let hrect = Rect::from_center_size(
+                                Pos2::new(hx, track_rect.center().y),
+                                Vec2::new(10.0, track_rect.height()),
+                            );
+                            tp.rect_filled(
+                                hrect,
+                                CornerRadius::same(4),
+                                if is_active {
+                                    Color32::from_rgb(255, 110, 82)
+                                } else {
+                                    ACCENT_BRAND
+                                },
+                            );
+                            // Crisp center grip line
+                            tp.line_segment(
+                                [
+                                    Pos2::new(hx, hrect.center().y - 5.0),
+                                    Pos2::new(hx, hrect.center().y + 5.0),
+                                ],
+                                Stroke::new(1.5, Color32::WHITE),
+                            );
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Trim action row: live cut duration + Save As New / Replace Original / Cancel
+                        let trim_dur = (active.trim_out - active.trim_in).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "In {}  •  Out {}  •  Вырезка: {}",
+                                    format_clip_duration_tenths(active.trim_in),
+                                    format_clip_duration_tenths(active.trim_out),
+                                    format_clip_duration_tenths(trim_dur),
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_PRIMARY),
+                            );
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+
+                                if active.confirm_replace_original {
+                                    let no_btn = egui::Button::new(
+                                        RichText::new("Нет").size(11.5).color(TEXT_SECONDARY),
+                                    )
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(50.0, 25.0));
+                                    if ui.add(no_btn).clicked() {
+                                        active.confirm_replace_original = false;
+                                    }
+
+                                    let yes_btn = egui::Button::new(
+                                        RichText::new("Да, заменить")
+                                            .family(semibold_family())
+                                            .size(11.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_RED)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(98.0, 25.0));
+                                    if ui.add_enabled(!job_busy, yes_btn).clicked() {
+                                        trim_save_req = Some((active.trim_in, active.trim_out, true));
+                                    }
+
+                                    ui.label(
+                                        RichText::new("Заменить оригинал?")
+                                            .size(11.5)
+                                            .color(ACCENT_AMBER),
+                                    );
+                                } else {
+                                    let cancel_btn = egui::Button::new(
+                                        RichText::new("Отмена").size(11.5).color(TEXT_SECONDARY),
+                                    )
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(66.0, 25.0));
+                                    if ui.add(cancel_btn).clicked() {
+                                        active.trim_enabled = false;
+                                        active.confirm_replace_original = false;
+                                        active.active_trim_drag = None;
+                                    }
+
+                                    let replace_btn = egui::Button::new(
+                                        RichText::new("Заменить оригинал")
+                                            .size(11.5)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(124.0, 25.0));
+                                    if ui
+                                        .add_enabled(!job_busy && trim_dur >= 0.5, replace_btn)
+                                        .on_hover_text("Заменит исходный файл обрезанной версией")
+                                        .clicked()
+                                    {
+                                        active.confirm_replace_original = true;
+                                    }
+
+                                    let save_new_btn = egui::Button::new(
+                                        RichText::new("Сохранить как новый")
+                                            .family(semibold_family())
+                                            .size(11.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_BRAND)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(140.0, 25.0));
+                                    if ui
+                                        .add_enabled(!job_busy && trim_dur >= 0.5, save_new_btn)
+                                        .on_hover_text("Сохранит рядом файл *_trim.mp4 без потери качества")
+                                        .clicked()
+                                    {
+                                        trim_save_req =
+                                            Some((active.trim_in, active.trim_out, false));
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+                    }
+                }
+
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
@@ -2593,8 +3426,6 @@ impl ReplayApp {
                         }
                     }
 
-                    let total_dur = snap.duration_secs.max(clip.duration_secs).max(0.1);
-                    let mut pos = snap.position_secs.clamp(0.0, total_dur);
                     let audio_at_normal_speed =
                         snap.has_audio && (snap.playback_speed - 1.0).abs() < 0.01;
                     let right_controls_w = if audio_at_normal_speed { 294.0 } else { 276.0 };
@@ -2722,12 +3553,485 @@ impl ReplayApp {
                 });
             });
 
-        if close_now {
+        if let Some((tin, tout, replace_original)) = trim_save_req {
+            self.start_trim_job(clip, tin, tout, replace_original);
+        } else if open_compress_now {
+            let trim_range = self.active_preview.as_ref().and_then(|a| {
+                if a.trim_enabled {
+                    Some((a.trim_in, a.trim_out))
+                } else {
+                    None
+                }
+            });
+            self.open_compress_modal(
+                clip,
+                snap.width,
+                snap.height,
+                snap.has_audio,
+                trim_range,
+            );
+        } else if close_now {
             self.close_preview();
         } else if delete_now {
             self.delete_clip(&clip.path);
         } else if copy_now {
             self.copy_clip(&clip.path);
+        }
+    }
+
+    fn render_compress_modal(&mut self, ctx: &egui::Context) {
+        if self.compress_modal.is_none() {
+            return;
+        }
+        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.compress_modal = None;
+            return;
+        }
+
+        let mut close_modal = false;
+        let mut start_compress = false;
+        let mut copy_result_path: Option<PathBuf> = None;
+        let mut reveal_result_path: Option<PathBuf> = None;
+        let mut cancel_job = false;
+
+        let active_compress_progress = self.clip_job.as_ref().and_then(|j| {
+            if j.kind == ClipJobKind::Compress {
+                Some((j.progress_permille.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        });
+        let any_job_busy = self.clip_job.is_some();
+
+        egui::Window::new("Сжать клип")
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(456.0)
+            .max_width(456.0)
+            .frame(
+                Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_HOVER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                let Some(ref mut modal) = self.compress_modal else {
+                    return;
+                };
+
+                // Header info line
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(truncate_chars(&modal.clip.filename, 38))
+                            .family(semibold_family())
+                            .size(13.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} • {}",
+                                format_bytes_human(modal.clip.size_bytes),
+                                format_clip_duration(modal.clip.duration_secs)
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 3 Quick Presets
+                ui.label(
+                    RichText::new("Пресет сжатия")
+                        .family(semibold_family())
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(5.0);
+                ui.columns(3, |cols| {
+                    preset_chip(
+                        &mut cols[0],
+                        "Минимум потерь",
+                        "Высокое • 85%",
+                        modal.preset == CompressPreset::High,
+                        || {
+                            modal.preset = CompressPreset::High;
+                            modal.use_target_size = false;
+                            modal.quality_pct = 85;
+                            modal.finished_output = None;
+                        },
+                    );
+                    preset_chip(
+                        &mut cols[1],
+                        "Баланс",
+                        "Рекомендуется • 65%",
+                        modal.preset == CompressPreset::Balanced,
+                        || {
+                            modal.preset = CompressPreset::Balanced;
+                            modal.use_target_size = false;
+                            modal.quality_pct = 65;
+                            modal.finished_output = None;
+                        },
+                    );
+                    preset_chip(
+                        &mut cols[2],
+                        "Под Discord",
+                        "Сильное • ~10 МБ",
+                        modal.preset == CompressPreset::Discord,
+                        || {
+                            modal.preset = CompressPreset::Discord;
+                            modal.use_target_size = true;
+                            modal.target_mb = 10;
+                            modal.finished_output = None;
+                        },
+                    );
+                });
+
+                ui.add_space(12.0);
+
+                // Manual Mode: Quality/Loss Slider OR Target Size (MB)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Режим настройки")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        segmented_container(ui, |ui| {
+                            if segment_pill(ui, modal.use_target_size, "Целевой размер").clicked() {
+                                modal.use_target_size = true;
+                                modal.preset = if modal.target_mb == 10 {
+                                    CompressPreset::Discord
+                                } else {
+                                    CompressPreset::Custom
+                                };
+                                modal.finished_output = None;
+                            }
+                            if segment_pill(ui, !modal.use_target_size, "Качество / потеря")
+                                .clicked()
+                            {
+                                modal.use_target_size = false;
+                                modal.preset = CompressPreset::Custom;
+                                modal.finished_output = None;
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                if !modal.use_target_size {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Качество: {}%", modal.quality_pct))
+                                .family(semibold_family())
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let loss = 100u32.saturating_sub(modal.quality_pct);
+                            ui.label(
+                                RichText::new(format!("Потеря качества: ~{loss}%"))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.style_mut().spacing.slider_width = ui.available_width();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut modal.quality_pct, 10..=95)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .changed()
+                    {
+                        modal.preset = match modal.quality_pct {
+                            85 => CompressPreset::High,
+                            65 => CompressPreset::Balanced,
+                            _ => CompressPreset::Custom,
+                        };
+                        modal.finished_output = None;
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        segmented_container(ui, |ui| {
+                            for (mb, lbl) in [(10u32, "10 МБ"), (25, "25 МБ"), (50, "50 МБ")] {
+                                if segment_pill(ui, modal.target_mb == mb, lbl).clicked() {
+                                    modal.target_mb = mb;
+                                    modal.preset = if mb == 10 {
+                                        CompressPreset::Discord
+                                    } else {
+                                        CompressPreset::Custom
+                                    };
+                                    modal.finished_output = None;
+                                }
+                            }
+                        });
+                        ui.label(RichText::new("Свой:").size(11.5).color(TEXT_MUTED));
+                        let dv = ui.add(
+                            egui::DragValue::new(&mut modal.target_mb)
+                                .range(2..=2000)
+                                .suffix(" МБ")
+                                .speed(1.0),
+                        );
+                        if dv.changed() {
+                            modal.preset = CompressPreset::Custom;
+                            modal.finished_output = None;
+                        }
+                    });
+                }
+
+                // Optional Trim In/Out toggle
+                if modal.trim_available {
+                    ui.add_space(10.0);
+                    let trim_span = (modal.trim_out - modal.trim_in).max(0.5);
+                    let lbl = format!(
+                        "Учитывать текущую обрезку In/Out ({} – {}, {})",
+                        format_clip_duration_tenths(modal.trim_in),
+                        format_clip_duration_tenths(modal.trim_out),
+                        format_clip_duration_tenths(trim_span),
+                    );
+                    if toggle_switch(ui, &mut modal.use_trim_range, &lbl, false).changed() {
+                        modal.finished_output = None;
+                    }
+                }
+
+                // Live Estimated Output Size card
+                ui.add_space(12.0);
+                let eff_dur = if modal.trim_available && modal.use_trim_range {
+                    (modal.trim_out - modal.trim_in).max(0.5)
+                } else {
+                    modal.clip.duration_secs.max(0.5)
+                };
+                let mode = if modal.use_target_size {
+                    CompressMode::TargetSizeMb(modal.target_mb.max(2))
+                } else {
+                    CompressMode::Quality(modal.quality_pct.clamp(10, 95))
+                };
+                let plan = compute_compress_plan(
+                    eff_dur,
+                    modal.src_width,
+                    modal.src_height,
+                    modal.has_audio,
+                    mode,
+                );
+                let orig_mb = modal.clip.size_bytes as f64 / (1024.0 * 1024.0);
+                let est_col = if plan.estimated_mb < orig_mb * 0.95 {
+                    ACCENT_GREEN
+                } else {
+                    ACCENT_AMBER
+                };
+
+                Frame::new()
+                    .fill(BG_SUBBAR)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Расчётный размер: ~{:.1} МБ", plan.estimated_mb))
+                                    .family(semibold_family())
+                                    .size(12.5)
+                                    .color(est_col),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("Оригинал: {:.1} МБ", orig_mb))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                        ui.add_space(3.0);
+                        let audio_desc = if modal.has_audio {
+                            format!("аудио {} кбит/с", plan.audio_bitrate_kbps)
+                        } else {
+                            "без аудио".to_string()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{}x{} • {:.1} Мбит/с видео • {audio_desc}",
+                                plan.out_width,
+                                plan.out_height,
+                                plan.video_bitrate_bps as f64 / 1_000_000.0,
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                // Error banner (if any)
+                if let Some(ref err) = modal.error {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("Ошибка: {err}"))
+                            .size(11.5)
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    );
+                }
+
+                ui.add_space(14.0);
+
+                // Progress bar / Completed state / Start button
+                if let Some(frac) = active_compress_progress {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(ui.available_width() - 126.0)
+                                .desired_height(10.0)
+                                .fill(ACCENT_BRAND),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.0}%", frac * 100.0))
+                                .monospace()
+                                .size(11.5)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let cbtn = egui::Button::new(
+                                RichText::new("Отмена").size(12.0).color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(72.0, 28.0));
+                            if ui.add(cbtn).clicked() {
+                                cancel_job = true;
+                            }
+                        });
+                    });
+                } else if let Some(ref res) = modal.finished_output {
+                    let out_name = res
+                        .output_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(34, 197, 94, 24))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(34, 197, 94, 100),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "Готово: {} ({})",
+                                    truncate_chars(&out_name, 34),
+                                    format_bytes_human(res.size_bytes)
+                                ))
+                                .family(semibold_family())
+                                .size(12.0)
+                                .color(Color32::from_rgb(134, 239, 172)),
+                            );
+                        });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let copy_btn = egui::Button::new(
+                                RichText::new("Копировать файл")
+                                    .family(semibold_family())
+                                    .size(12.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BRAND)
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(132.0, 30.0));
+                            if ui
+                                .add(copy_btn)
+                                .on_hover_text("Копировать сжатый файл (Ctrl+V в Discord / Telegram)")
+                                .clicked()
+                            {
+                                copy_result_path = Some(res.output_path.clone());
+                            }
+
+                            let folder_btn = egui::Button::new(
+                                RichText::new("Показать в папке")
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(122.0, 30.0));
+                            if ui.add(folder_btn).clicked() {
+                                reveal_result_path = Some(res.output_path.clone());
+                            }
+
+                            let close_btn = egui::Button::new(
+                                RichText::new("Закрыть").size(12.0).color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_SUBBAR)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(76.0, 30.0));
+                            if ui.add(close_btn).clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let go_btn = egui::Button::new(
+                                RichText::new("Сжать")
+                                    .family(semibold_family())
+                                    .size(12.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BRAND)
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(108.0, 30.0));
+                            if ui.add_enabled(!any_job_busy, go_btn).clicked() {
+                                start_compress = true;
+                            }
+
+                            let close_btn = egui::Button::new(
+                                RichText::new("Закрыть").size(12.0).color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(82.0, 30.0));
+                            if ui.add(close_btn).clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                }
+            });
+
+        if cancel_job {
+            if let Some(ref job) = self.clip_job {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if start_compress {
+            self.start_compress_job();
+        }
+        if let Some(path) = copy_result_path {
+            self.copy_clip(&path);
+        }
+        if let Some(path) = reveal_result_path {
+            reveal_file_in_explorer(&path);
+        }
+        if close_modal {
+            self.compress_modal = None;
         }
     }
 }
@@ -4382,9 +5686,56 @@ fn sidebar_filter_row(
 enum ClipCardAction {
     None,
     OpenPreview,
+    Compress,
     Copy,
     Reveal,
     Delete,
+}
+
+fn preview_toolbar_button(
+    ui: &mut egui::Ui,
+    icon: MiniIcon,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(12.0, semibold_family()),
+        if active { Color32::WHITE } else { TEXT_PRIMARY },
+    );
+    let w = (galley.size().x + 34.0).ceil();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let (fill, border, fg) = if active {
+            (ACCENT_BRAND_SOFT, ACCENT_BRAND, ACCENT_BRAND)
+        } else if hovered {
+            (BG_ELEVATED, BORDER_HOVER, TEXT_PRIMARY)
+        } else {
+            (BG_SUBBAR, BORDER_SUBTLE, TEXT_SECONDARY)
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(7), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        draw_mini_icon(p, Pos2::new(rect.left() + 14.0, rect.center().y), icon, fg);
+        let text_col = if active || hovered {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        p.galley(
+            Pos2::new(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_col,
+        );
+    }
+    resp.on_hover_text(tooltip)
 }
 
 fn render_clip_card(
@@ -4518,7 +5869,7 @@ fn render_clip_card(
                     ui.set_max_width(inner_w);
                     let show_actions = hovered || is_copied;
                     let text_budget = if show_actions {
-                        (inner_w - 86.0).max(40.0)
+                        (inner_w - 114.0).max(40.0)
                     } else {
                         inner_w
                     };
@@ -4567,6 +5918,11 @@ fn render_clip_card(
                                     .clicked()
                                 {
                                     action = ClipCardAction::Reveal;
+                                }
+                                if mini_icon_button(ui, MiniIcon::Compress, "Сжать клип")
+                                    .clicked()
+                                {
+                                    action = ClipCardAction::Compress;
                                 }
                                 let copy_tip = if is_copied {
                                     "Скопировано!"
@@ -4828,8 +6184,10 @@ fn configure_fonts_and_theme(ctx: &egui::Context) {
         vec!["inter_semibold".to_string(), "inter_regular".to_string()],
     );
 
-    let mono_bytes = std::fs::read(r"C:\Windows\Fonts\CascadiaMono.ttf")
-        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\consola.ttf"))
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let fonts_dir = PathBuf::from(windir).join("Fonts");
+    let mono_bytes = std::fs::read(fonts_dir.join("CascadiaMono.ttf"))
+        .or_else(|_| std::fs::read(fonts_dir.join("consola.ttf")))
         .ok();
     if let Some(bytes) = mono_bytes {
         fonts.font_data.insert(
@@ -4988,23 +6346,33 @@ fn setup_tray(
     }
 }
 
+fn clean_win_path_string(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
 fn open_folder_in_explorer(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    if let Err(err) = Command::new("explorer").arg(dir).spawn() {
-        warn!(path = %dir.display(), error = %err, "Failed to open folder in Explorer");
+    let clean = clean_win_path_string(dir);
+    if let Err(err) = Command::new("explorer").arg(&clean).spawn() {
+        warn!(path = %clean, error = %err, "Failed to open folder in Explorer");
     }
 }
 
 fn open_file_with_default_app(path: &Path) {
-    if let Err(err) = Command::new("explorer").arg(path).spawn() {
-        warn!(path = %path.display(), error = %err, "Failed to open replay file");
+    let clean = clean_win_path_string(path);
+    if let Err(err) = Command::new("explorer").arg(&clean).spawn() {
+        warn!(path = %clean, error = %err, "Failed to open replay file");
     }
 }
 
 fn reveal_file_in_explorer(path: &Path) {
-    let arg = format!("/select,{}", path.display());
-    if let Err(err) = Command::new("explorer").arg(arg).spawn() {
-        warn!(path = %path.display(), error = %err, "Failed to reveal replay in Explorer");
+    use std::os::windows::process::CommandExt;
+    let clean = clean_win_path_string(path);
+    let raw = format!("/select,\"{clean}\"");
+    if let Err(err) = Command::new("explorer").raw_arg(&raw).spawn() {
+        warn!(path = %clean, error = %err, "Failed to reveal replay in Explorer");
     }
 }
 

@@ -218,12 +218,7 @@ impl HardwareEncoder {
         }
         drop(all_hw);
 
-        let priority: Vec<VideoCodec> = match config.codec_choice {
-            CodecChoice::Auto => vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
-            CodecChoice::Av1 => vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
-            CodecChoice::Hevc => vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
-            CodecChoice::H264 => vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
-        };
+        let priority = codec_fallback_priority(config.codec_choice);
         let preferred_codec = priority[0];
         let mut last_error: Option<anyhow::Error> = None;
 
@@ -1293,4 +1288,39 @@ fn is_dxgi_device_lost_hr(code: windows::core::HRESULT) -> bool {
 #[inline]
 fn pack_u32_pair(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
+}
+
+fn codec_fallback_priority(choice: CodecChoice) -> [VideoCodec; 3] {
+    match choice {
+        CodecChoice::Auto | CodecChoice::Av1 => {
+            [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+        }
+        CodecChoice::Hevc => [VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1],
+        CodecChoice::H264 => [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_priority_always_falls_back_to_h264() {
+        assert_eq!(
+            codec_fallback_priority(CodecChoice::Auto),
+            [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+        );
+        assert_eq!(
+            codec_fallback_priority(CodecChoice::Av1),
+            [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+        );
+        assert_eq!(
+            codec_fallback_priority(CodecChoice::Hevc),
+            [VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1]
+        );
+        assert_eq!(
+            codec_fallback_priority(CodecChoice::H264),
+            [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+        );
+    }
 }

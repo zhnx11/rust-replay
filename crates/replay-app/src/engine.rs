@@ -1197,7 +1197,8 @@ fn run_session_inner(
                 }
             }
         }
-        match spawn_result.unwrap() {
+        match spawn_result.unwrap_or_else(|| Err(anyhow::anyhow!("Audio Track 1 did not initialize")))
+        {
             Ok(Some((w, pid))) => {
                 let name = pid.and_then(|p| {
                     initial_process_name

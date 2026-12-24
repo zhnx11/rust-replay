@@ -552,15 +552,15 @@ fn write_passthrough_mp4(
         if let Some(pts) = next_v {
             pick = Some((0, pts));
         }
-        if let Some(pts) = next_s {
-            if pick.is_none() || pts < pick.unwrap().1 {
-                pick = Some((1, pts));
-            }
+        if let Some(pts) = next_s
+            && pick.is_none_or(|(_, best)| pts < best)
+        {
+            pick = Some((1, pts));
         }
-        if let Some(pts) = next_m {
-            if pick.is_none() || pts < pick.unwrap().1 {
-                pick = Some((2, pts));
-            }
+        if let Some(pts) = next_m
+            && pick.is_none_or(|(_, best)| pts < best)
+        {
+            pick = Some((2, pts));
         }
 
         match pick {
@@ -584,31 +584,33 @@ fn write_passthrough_mp4(
                 let pkt = &s_slice[s_idx];
                 s_idx += 1;
                 let pts = shift_monotonic(pkt.pts_100ns, start_pts, &mut prev_s_pts);
-                let stream_id = sys_audio.unwrap().0;
-                write_sample(
-                    &sink_writer,
-                    stream_id,
-                    &pkt.data,
-                    pts,
-                    pkt.duration_100ns,
-                    true,
-                )?;
+                if let Some((stream_id, _)) = sys_audio {
+                    write_sample(
+                        &sink_writer,
+                        stream_id,
+                        &pkt.data,
+                        pts,
+                        pkt.duration_100ns,
+                        true,
+                    )?;
+                }
             }
             Some((2, _)) => {
                 let pkt = &m_slice[m_idx];
                 m_idx += 1;
                 let pts = shift_monotonic(pkt.pts_100ns, start_pts, &mut prev_m_pts);
-                let stream_id = mic_audio.unwrap().0;
-                write_sample(
-                    &sink_writer,
-                    stream_id,
-                    &pkt.data,
-                    pts,
-                    pkt.duration_100ns,
-                    true,
-                )?;
+                if let Some((stream_id, _)) = mic_audio {
+                    write_sample(
+                        &sink_writer,
+                        stream_id,
+                        &pkt.data,
+                        pts,
+                        pkt.duration_100ns,
+                        true,
+                    )?;
+                }
             }
-            _ => unreachable!(),
+            Some(_) => break,
         }
     }
 

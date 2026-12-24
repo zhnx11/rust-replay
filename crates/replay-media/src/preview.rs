@@ -8,23 +8,47 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use image::{ImageBuffer, Rgba, RgbaImage, imageops::FilterType};
 use tracing::{debug, warn};
+use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFSample, IMFSourceReader,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+    IMF2DBuffer, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample,
+    IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_FULL, MFShutdown,
-    MFStartup, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MFAudioFormat_Float, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255,
+    MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoFormat_NV12, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
@@ -35,6 +59,8 @@ use windows::core::{GUID, HSTRING, Interface};
 const THUMB_WIDTH: u32 = 320;
 const THUMB_HEIGHT: u32 = 180;
 const PREVIEW_MAX_WIDTH: u32 = 1280;
+const PREVIEW_QUEUE_CAP: usize = 3;
+const STAGING_RING_SIZE: usize = 3;
 const PREVIEW_AUDIO_RATE: u32 = 48_000;
 const PREVIEW_AUDIO_CHANNELS: u16 = 2;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
@@ -75,8 +101,560 @@ impl Drop for MfWorkerGuard {
     }
 }
 
+struct StagingSlot {
+    tex: ID3D11Texture2D,
+    pending_pts: Option<f64>,
+    out_w: u32,
+    out_h: u32,
+}
+
+enum GpuConvertOutcome {
+    Frame {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        pts_secs: f64,
+    },
+    /// Frame was submitted asynchronously to the 3-slot staging ring; readback will arrive
+    /// in 2 frames with zero GPU stall.
+    Priming,
+    /// Sample is not a D3D11 surface; caller should use the CPU conversion fallback.
+    NotDxgiSurface,
+}
+
+/// Hardware D3D11 + DXVA2/D3D11VA pipeline for smooth 1440p/4K preview decoding and GPU
+/// `NV12 -> RGBA (<= 1280x720)` downscale + color conversion via `ID3D11VideoProcessor`.
+/// Uses a 3-slot `staging_ring` so `Map(D3D11_MAP_READ)` reads back a texture submitted
+/// 2 frames earlier without stalling the GPU queue (eliminating 160 ms+ driver stalls under
+/// concurrent OpenGL UI + DXGI ReplayEngine capture).
+struct PreviewGpuPipeline {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    dxgi_manager: IMFDXGIDeviceManager,
+    enumerator: Option<ID3D11VideoProcessorEnumerator>,
+    processor: Option<ID3D11VideoProcessor>,
+    out_tex: Option<ID3D11Texture2D>,
+    out_view: Option<ID3D11VideoProcessorOutputView>,
+    staging_ring: Vec<StagingSlot>,
+    staging_write_idx: usize,
+    out_format: DXGI_FORMAT,
+    cfg_src_tex_w: u32,
+    cfg_src_tex_h: u32,
+    cfg_vis_w: u32,
+    cfg_vis_h: u32,
+    cfg_out_w: u32,
+    cfg_out_h: u32,
+    cfg_full_range: bool,
+    frame_index: u32,
+}
+
+impl PreviewGpuPipeline {
+    fn new() -> Result<Self> {
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut context_opt: Option<ID3D11DeviceContext> = None;
+        let mut selected = D3D_FEATURE_LEVEL::default();
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                Some(&mut selected),
+                Some(&mut context_opt),
+            )
+            .context("D3D11CreateDevice(preview DXVA) failed")?;
+        }
+
+        let device = device_opt.context("D3D11CreateDevice returned null device")?;
+        let context = context_opt.context("D3D11CreateDevice returned null context")?;
+
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+
+        let video_device: ID3D11VideoDevice = device
+            .cast()
+            .context("QueryInterface(ID3D11VideoDevice) failed")?;
+        let video_context: ID3D11VideoContext = context
+            .cast()
+            .context("QueryInterface(ID3D11VideoContext) failed")?;
+
+        let mut reset_token = 0u32;
+        let mut manager_opt: Option<IMFDXGIDeviceManager> = None;
+        unsafe {
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_opt)
+                .context("MFCreateDXGIDeviceManager(preview) failed")?;
+        }
+        let dxgi_manager = manager_opt.context("MFCreateDXGIDeviceManager returned None")?;
+        unsafe {
+            dxgi_manager
+                .ResetDevice(&device, reset_token)
+                .context("IMFDXGIDeviceManager::ResetDevice(preview) failed")?;
+        }
+
+        Ok(Self {
+            device,
+            context,
+            video_device,
+            video_context,
+            dxgi_manager,
+            enumerator: None,
+            processor: None,
+            out_tex: None,
+            out_view: None,
+            staging_ring: Vec::new(),
+            staging_write_idx: 0,
+            out_format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            cfg_src_tex_w: 0,
+            cfg_src_tex_h: 0,
+            cfg_vis_w: 0,
+            cfg_vis_h: 0,
+            cfg_out_w: 0,
+            cfg_out_h: 0,
+            cfg_full_range: false,
+            frame_index: 0,
+        })
+    }
+
+    fn ensure_processor(
+        &mut self,
+        src_tex_w: u32,
+        src_tex_h: u32,
+        vis_w: u32,
+        vis_h: u32,
+        out_w: u32,
+        out_h: u32,
+        full_range: bool,
+    ) -> Result<()> {
+        if self.processor.is_some()
+            && self.cfg_src_tex_w == src_tex_w
+            && self.cfg_src_tex_h == src_tex_h
+            && self.cfg_vis_w == vis_w
+            && self.cfg_vis_h == vis_h
+            && self.cfg_out_w == out_w
+            && self.cfg_out_h == out_h
+            && self.cfg_full_range == full_range
+        {
+            return Ok(());
+        }
+
+        self.out_view = None;
+        self.out_tex = None;
+        self.staging_ring.clear();
+        self.staging_write_idx = 0;
+        self.processor = None;
+        self.enumerator = None;
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: src_tex_w,
+            InputHeight: src_tex_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: out_w,
+            OutputHeight: out_h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+
+        let enumerator = unsafe {
+            self.video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .context("CreateVideoProcessorEnumerator(preview) failed")?
+        };
+        let processor = unsafe {
+            self.video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .context("CreateVideoProcessor(preview) failed")?
+        };
+
+        // Prefer R8G8B8A8_UNORM directly so CPU readback needs zero R/B byte-swapping;
+        // fall back cleanly to B8G8R8A8_UNORM if a GPU VideoProcessor only outputs BGRA.
+        let mut chosen_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut created: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> = None;
+        for fmt in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM] {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: out_w,
+                Height: out_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            if unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.is_err() {
+                continue;
+            }
+            let Some(tex) = tex_opt else {
+                continue;
+            };
+            let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            if unsafe {
+                self.video_device.CreateVideoProcessorOutputView(
+                    &tex,
+                    &enumerator,
+                    &vpov_desc,
+                    Some(&mut view_opt),
+                )
+            }
+            .is_ok()
+            {
+                if let Some(view) = view_opt {
+                    chosen_fmt = fmt;
+                    created = Some((tex, view));
+                    break;
+                }
+            }
+        }
+
+        let (out_tex, out_view) =
+            created.context("Failed to create GPU preview VideoProcessor output view")?;
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: chosen_fmt,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging_ring = Vec::with_capacity(STAGING_RING_SIZE);
+        for _ in 0..STAGING_RING_SIZE {
+            let mut staging_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
+                    .context("CreateTexture2D(preview staging ring) failed")?;
+            }
+            let tex = staging_opt.context("CreateTexture2D(staging) returned None")?;
+            staging_ring.push(StagingSlot {
+                tex,
+                pending_pts: None,
+                out_w,
+                out_h,
+            });
+        }
+
+        let src_rect = RECT {
+            left: 0,
+            top: 0,
+            right: vis_w.min(src_tex_w) as i32,
+            bottom: vis_h.min(src_tex_h) as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: out_w as i32,
+            bottom: out_h as i32,
+        };
+
+        unsafe {
+            self.video_context
+                .VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            self.video_context
+                .VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            self.video_context
+                .VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            self.video_context
+                .VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+            self.video_context
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+
+            if let Ok(vc1) = self.video_context.cast::<ID3D11VideoContext1>() {
+                let in_cs = if full_range {
+                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                };
+                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, in_cs);
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+            } else {
+                let nom_range = if full_range { 2u32 } else { 1u32 };
+                // Input: YCbCr BT.709 (YCbCr_Matrix=1 at bit 2, Nominal_Range at bits 4..5)
+                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (nom_range << 4),
+                };
+                // Output: Full-range 0-255 RGB BT.709
+                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (2 << 4),
+                };
+                self.video_context
+                    .VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                self.video_context
+                    .VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            }
+        }
+
+        self.enumerator = Some(enumerator);
+        self.processor = Some(processor);
+        self.out_tex = Some(out_tex);
+        self.out_view = Some(out_view);
+        self.staging_ring = staging_ring;
+        self.staging_write_idx = 0;
+        self.out_format = chosen_fmt;
+        self.cfg_src_tex_w = src_tex_w;
+        self.cfg_src_tex_h = src_tex_h;
+        self.cfg_vis_w = vis_w;
+        self.cfg_vis_h = vis_h;
+        self.cfg_out_w = out_w;
+        self.cfg_out_h = out_h;
+        self.cfg_full_range = full_range;
+        Ok(())
+    }
+
+    fn reset_staging_ring(&mut self) {
+        for slot in &mut self.staging_ring {
+            slot.pending_pts = None;
+        }
+        self.staging_write_idx = 0;
+    }
+
+    fn readback_staging_slot(&mut self, slot_idx: usize, mut rgba: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
+        let slot = &self.staging_ring[slot_idx];
+        let out_w = slot.out_w;
+        let out_h = slot.out_h;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(&slot.tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("ID3D11DeviceContext::Map(preview staging) failed")?;
+        }
+
+        let ow = out_w as usize;
+        let oh = out_h as usize;
+        let row_bytes = ow * 4;
+        let pitch = mapped.RowPitch as usize;
+        rgba.resize(ow * oh * 4, 0);
+
+        if !mapped.pData.is_null() && pitch >= row_bytes {
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, pitch * oh) };
+            if self.out_format == DXGI_FORMAT_R8G8B8A8_UNORM {
+                if pitch == row_bytes {
+                    rgba.copy_from_slice(&src_slice[..row_bytes * oh]);
+                } else {
+                    for y in 0..oh {
+                        let s0 = y * pitch;
+                        let d0 = y * row_bytes;
+                        rgba[d0..d0 + row_bytes].copy_from_slice(&src_slice[s0..s0 + row_bytes]);
+                    }
+                }
+            } else {
+                for y in 0..oh {
+                    let src_row = &src_slice[y * pitch..y * pitch + row_bytes];
+                    let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+                    for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                        dp[3] = 255;
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            self.context.Unmap(&slot.tex, 0);
+        }
+        Ok((rgba, out_w, out_h))
+    }
+
+    /// Drains any remaining frames queued inside the 3-slot staging ring in FIFO order at EOS.
+    fn drain_staging_ring(&mut self, take_buf: impl Fn() -> Vec<u8>) -> Vec<DecodedRgbaFrame> {
+        let mut out = Vec::new();
+        let n = self.staging_ring.len();
+        if n == 0 {
+            return out;
+        }
+        for offset in 0..n {
+            let idx = (self.staging_write_idx + offset) % n;
+            if let Some(pts_secs) = self.staging_ring[idx].pending_pts.take() {
+                if let Ok((rgba, width, height)) = self.readback_staging_slot(idx, take_buf()) {
+                    out.push(DecodedRgbaFrame {
+                        width,
+                        height,
+                        rgba,
+                        pts_secs,
+                    });
+                }
+            }
+        }
+        self.staging_write_idx = 0;
+        out
+    }
+
+    /// Converts a DXVA hardware-decoded `IMFSample` directly in VRAM via `ID3D11VideoProcessor`
+    /// to `<= max_width` RGBA and copies into the 3-slot `staging_ring`.
+    /// - When `sync_readback == false` (active playback): copies into slot `write_idx`, flushes
+    ///   asynchronously, and maps the oldest slot submitted 2 frames ago (zero GPU stall!).
+    /// - When `sync_readback == true` (first frame / seek): reads back immediately.
+    #[allow(clippy::too_many_arguments)]
+    fn try_convert_sample_to_rgba(
+        &mut self,
+        sample: &IMFSample,
+        pts_secs: f64,
+        vis_w: u32,
+        vis_h: u32,
+        full_range: bool,
+        max_width: u32,
+        rgba: Vec<u8>,
+        sync_readback: bool,
+    ) -> Result<GpuConvertOutcome> {
+        let buf = match unsafe { sample.GetBufferByIndex(0) } {
+            Ok(b) => b,
+            Err(_) => return Ok(GpuConvertOutcome::NotDxgiSurface),
+        };
+        let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() else {
+            return Ok(GpuConvertOutcome::NotDxgiSurface);
+        };
+        let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex)?;
+        }
+        if raw_tex.is_null() {
+            return Ok(GpuConvertOutcome::NotDxgiSurface);
+        }
+        let src_tex: ID3D11Texture2D = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
+        let subresource_idx = unsafe { dxgi_buf.GetSubresourceIndex().unwrap_or(0) };
+
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut src_desc) };
+        if src_desc.Width < 2 || src_desc.Height < 2 {
+            return Ok(GpuConvertOutcome::NotDxgiSurface);
+        }
+
+        let eff_w = vis_w.clamp(2, src_desc.Width);
+        let eff_h = vis_h.clamp(2, src_desc.Height);
+        let (out_w, out_h) = compute_downscale_size(eff_w, eff_h, max_width);
+        let out_w = (out_w.max(2)) & !1;
+        let out_h = (out_h.max(2)) & !1;
+
+        self.ensure_processor(
+            src_desc.Width,
+            src_desc.Height,
+            eff_w,
+            eff_h,
+            out_w,
+            out_h,
+            full_range,
+        )?;
+
+        if sync_readback {
+            self.reset_staging_ring();
+        }
+
+        let enumerator = self.enumerator.as_ref().context("Missing VP enumerator")?;
+        let processor = self.processor.as_ref().context("Missing VideoProcessor")?;
+        let out_view = self.out_view.as_ref().context("Missing VP output view")?;
+        let out_tex = self.out_tex.as_ref().context("Missing VP output tex")?;
+
+        let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: subresource_idx,
+                },
+            },
+        };
+        let mut in_view_opt = None;
+        unsafe {
+            self.video_device
+                .CreateVideoProcessorInputView(&src_tex, enumerator, &vpiv_desc, Some(&mut in_view_opt))
+                .context("CreateVideoProcessorInputView(preview) failed")?;
+        }
+        let in_view = in_view_opt.context("CreateVideoProcessorInputView returned None")?;
+
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view.clone())),
+            ..Default::default()
+        };
+        let blt_res = unsafe {
+            self.video_context.VideoProcessorBlt(
+                processor,
+                out_view,
+                self.frame_index,
+                &[stream],
+            )
+        };
+        drop(in_view);
+        blt_res.context("VideoProcessorBlt(preview) failed")?;
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let write_idx = self.staging_write_idx;
+        unsafe {
+            self.context.CopyResource(&self.staging_ring[write_idx].tex, out_tex);
+            // Flush asynchronously so GPU starts the DMA transfer immediately while CPU continues.
+            self.context.Flush();
+        }
+        self.staging_ring[write_idx].pending_pts = Some(pts_secs);
+        self.staging_write_idx = (write_idx + 1) % self.staging_ring.len();
+
+        let read_idx = if sync_readback {
+            write_idx
+        } else {
+            self.staging_write_idx
+        };
+        if let Some(ready_pts) = self.staging_ring[read_idx].pending_pts.take() {
+            let (out_rgba, rw, rh) = self.readback_staging_slot(read_idx, rgba)?;
+            Ok(GpuConvertOutcome::Frame {
+                rgba: out_rgba,
+                width: rw,
+                height: rh,
+                pts_secs: ready_pts,
+            })
+        } else {
+            Ok(GpuConvertOutcome::Priming)
+        }
+    }
+}
+
 struct OpenedReader {
+    // Field drop order matters: `reader` MUST drop BEFORE `gpu` so DXVA releases VRAM surfaces
+    // while `ID3D11Device` and `IMFDXGIDeviceManager` are still alive!
     reader: IMFSourceReader,
+    gpu: Option<PreviewGpuPipeline>,
+    hw_decode_active: bool,
     width: u32,
     height: u32,
     stride: i32,
@@ -86,10 +664,40 @@ struct OpenedReader {
 }
 
 fn open_video_reader(path: &Path) -> Result<OpenedReader> {
+    open_video_reader_opts(path, false)
+}
+
+fn open_video_reader_hw(path: &Path) -> Result<OpenedReader> {
+    open_video_reader_opts(path, true)
+}
+
+fn open_video_reader_opts(path: &Path, prefer_hw_dxva: bool) -> Result<OpenedReader> {
     if !path.exists() {
         bail!("Файл не найден: {}", path.display());
     }
 
+    let url = HSTRING::from(path.as_os_str());
+
+    // 1. Hardware DXVA path (`MF_SOURCE_READER_D3D_MANAGER` + `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`):
+    //    decodes 1440p/4K AV1/HEVC/H.264 on GPU instead of CPU (~0.5 ms vs 21 ms per frame!).
+    if prefer_hw_dxva {
+        match PreviewGpuPipeline::new() {
+            Ok(gpu) => {
+                if let Ok(opened) = open_reader_with_dxva(&url, gpu) {
+                    return Ok(opened);
+                }
+                warn!(
+                    path = %path.display(),
+                    "DXVA hardware preview reader unavailable for this clip; falling back to CPU decoder"
+                );
+            }
+            Err(err) => {
+                warn!(error = %err, "Could not initialize D3D11 DXVA device for preview; falling back to CPU");
+            }
+        }
+    }
+
+    // 2. Software / generic Media Foundation path (fallback or single-frame thumbnails).
     let mut attrs_opt: Option<IMFAttributes> = None;
     unsafe {
         MFCreateAttributes(&mut attrs_opt, 2).context("MFCreateAttributes failed")?;
@@ -100,16 +708,82 @@ fn open_video_reader(path: &Path) -> Result<OpenedReader> {
         let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
     }
 
-    let url = HSTRING::from(path.as_os_str());
     let reader = unsafe {
         MFCreateSourceReaderFromURL(&url, &attrs)
             .with_context(|| format!("MFCreateSourceReaderFromURL failed for {}", path.display()))?
     };
 
-    // Request native NV12 first so Media Foundation skips expensive CPU NV12->RGB32 conversion
-    // on EVERY decoded sample (even dropped frames at 90/120 FPS & 2.0x!). Fall back to RGB32
-    // automatically if a source decoder does not output NV12.
-    let is_nv12 = unsafe {
+    let is_nv12 = configure_reader_video_stream(&reader)?;
+    let (width, height, stride, is_full_range) = query_reader_geometry(&reader, is_nv12)?;
+    let duration_secs = query_reader_duration_secs(&reader);
+
+    Ok(OpenedReader {
+        reader,
+        gpu: None,
+        hw_decode_active: false,
+        width,
+        height,
+        stride,
+        is_nv12,
+        is_full_range,
+        duration_secs,
+    })
+}
+
+fn open_reader_with_dxva(url: &HSTRING, gpu: PreviewGpuPipeline) -> Result<OpenedReader> {
+    let mut attrs_opt: Option<IMFAttributes> = None;
+    unsafe {
+        MFCreateAttributes(&mut attrs_opt, 2).context("MFCreateAttributes(DXVA) failed")?;
+    }
+    let attrs = attrs_opt.context("MFCreateAttributes(DXVA) returned None")?;
+    unsafe {
+        attrs
+            .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &gpu.dxgi_manager)
+            .context("Failed to bind MF_SOURCE_READER_D3D_MANAGER")?;
+        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+    }
+
+    let reader = unsafe {
+        MFCreateSourceReaderFromURL(url, &attrs)
+            .context("MFCreateSourceReaderFromURL(DXVA) failed")?
+    };
+
+    // Request native NV12 so DXVA outputs D3D11 NV12 surfaces directly in VRAM without CPU copies.
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader
+            .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
+            .context("Failed to select video stream in DXVA IMFSourceReader")?;
+        let nv12_type = MFCreateMediaType()?;
+        nv12_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        nv12_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        reader
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &nv12_type,
+            )
+            .context("DXVA IMFSourceReader rejected NV12 output")?;
+    }
+
+    let (width, height, stride, is_full_range) = query_reader_geometry(&reader, true)?;
+    let duration_secs = query_reader_duration_secs(&reader);
+
+    Ok(OpenedReader {
+        reader,
+        gpu: Some(gpu),
+        hw_decode_active: true,
+        width,
+        height,
+        stride,
+        is_nv12: true,
+        is_full_range,
+        duration_secs,
+    })
+}
+
+fn configure_reader_video_stream(reader: &IMFSourceReader) -> Result<bool> {
+    unsafe {
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
         reader
             .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
@@ -126,7 +800,7 @@ fn open_video_reader(path: &Path) -> Result<OpenedReader> {
             )
             .is_ok()
         {
-            true
+            Ok(true)
         } else {
             let rgb_type = MFCreateMediaType().context("MFCreateMediaType failed")?;
             rgb_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -138,22 +812,9 @@ fn open_video_reader(path: &Path) -> Result<OpenedReader> {
                     &rgb_type,
                 )
                 .context("Failed to configure MFVideoFormat_RGB32 on IMFSourceReader")?;
-            false
+            Ok(false)
         }
-    };
-
-    let (width, height, stride, is_full_range) = query_reader_geometry(&reader, is_nv12)?;
-    let duration_secs = query_reader_duration_secs(&reader);
-
-    Ok(OpenedReader {
-        reader,
-        width,
-        height,
-        stride,
-        is_nv12,
-        is_full_range,
-        duration_secs,
-    })
+    }
 }
 
 fn query_reader_geometry(reader: &IMFSourceReader, is_nv12: bool) -> Result<(u32, u32, i32, bool)> {
@@ -276,12 +937,123 @@ fn read_next_raw_sample(opened: &mut OpenedReader) -> Result<RawSampleOutcome> {
     Ok(RawSampleOutcome::EndOfStream)
 }
 
-fn decode_raw_sample_to_rgba(
-    opened: &OpenedReader,
+fn decode_raw_sample_to_rgba_into(
+    opened: &mut OpenedReader,
     sample: &IMFSample,
     pts_secs: f64,
     max_width: u32,
-) -> Result<DecodedRgbaFrame> {
+    rgba_buf: Vec<u8>,
+    sync_readback: bool,
+) -> Result<Option<(DecodedRgbaFrame, bool)>> {
+    // Fast path: DXVA D3D11 surface -> GPU `ID3D11VideoProcessor` (`NV12 -> RGBA <= 1280x720`)
+    // using a 3-slot async staging ring so `Map(D3D11_MAP_READ)` never stalls the GPU queue.
+    if let Some(ref mut gpu) = opened.gpu {
+        match gpu.try_convert_sample_to_rgba(
+            sample,
+            pts_secs,
+            opened.width,
+            opened.height,
+            opened.is_full_range,
+            max_width,
+            rgba_buf,
+            sync_readback,
+        ) {
+            Ok(GpuConvertOutcome::Frame {
+                rgba,
+                width: out_w,
+                height: out_h,
+                pts_secs: ready_pts,
+            }) => {
+                return Ok(Some((
+                    DecodedRgbaFrame {
+                        width: out_w,
+                        height: out_h,
+                        rgba,
+                        pts_secs: ready_pts,
+                    },
+                    true,
+                )));
+            }
+            Ok(GpuConvertOutcome::Priming) => {
+                return Ok(None);
+            }
+            Ok(GpuConvertOutcome::NotDxgiSurface) => {
+                let buffer: IMFMediaBuffer = unsafe {
+                    sample
+                        .ConvertToContiguousBuffer()
+                        .context("ConvertToContiguousBuffer failed")?
+                };
+                let (rgba, out_w, out_h) = if opened.is_nv12 {
+                    extract_nv12_to_rgba(
+                        &buffer,
+                        opened.width,
+                        opened.height,
+                        opened.stride,
+                        opened.is_full_range,
+                        max_width,
+                        Vec::new(),
+                    )?
+                } else {
+                    extract_rgba_from_buffer(
+                        &buffer,
+                        opened.width,
+                        opened.height,
+                        opened.stride,
+                        max_width,
+                        Vec::new(),
+                    )?
+                };
+                return Ok(Some((
+                    DecodedRgbaFrame {
+                        width: out_w,
+                        height: out_h,
+                        rgba,
+                        pts_secs,
+                    },
+                    false,
+                )));
+            }
+            Err(err) => {
+                warn!(error = %err, "GPU VideoProcessor preview convert failed; falling back to CPU");
+                opened.gpu = None;
+                let buffer: IMFMediaBuffer = unsafe {
+                    sample
+                        .ConvertToContiguousBuffer()
+                        .context("ConvertToContiguousBuffer failed")?
+                };
+                let (rgba, out_w, out_h) = if opened.is_nv12 {
+                    extract_nv12_to_rgba(
+                        &buffer,
+                        opened.width,
+                        opened.height,
+                        opened.stride,
+                        opened.is_full_range,
+                        max_width,
+                        Vec::new(),
+                    )?
+                } else {
+                    extract_rgba_from_buffer(
+                        &buffer,
+                        opened.width,
+                        opened.height,
+                        opened.stride,
+                        max_width,
+                        Vec::new(),
+                    )?
+                };
+                return Ok(Some((
+                    DecodedRgbaFrame {
+                        width: out_w,
+                        height: out_h,
+                        rgba,
+                        pts_secs,
+                    },
+                    false,
+                )));
+            }
+        }
+    }
+
     let buffer: IMFMediaBuffer = unsafe {
         sample
             .ConvertToContiguousBuffer()
@@ -296,6 +1068,7 @@ fn decode_raw_sample_to_rgba(
             opened.stride,
             opened.is_full_range,
             max_width,
+            rgba_buf,
         )?
     } else {
         extract_rgba_from_buffer(
@@ -304,28 +1077,45 @@ fn decode_raw_sample_to_rgba(
             opened.height,
             opened.stride,
             max_width,
+            rgba_buf,
         )?
     };
 
-    Ok(DecodedRgbaFrame {
-        width: out_w,
-        height: out_h,
-        rgba,
-        pts_secs,
-    })
+    Ok(Some((
+        DecodedRgbaFrame {
+            width: out_w,
+            height: out_h,
+            rgba,
+            pts_secs,
+        },
+        false,
+    )))
+}
+
+fn read_next_rgba_frame_into(
+    opened: &mut OpenedReader,
+    max_width: u32,
+    rgba_buf: Vec<u8>,
+) -> Result<ReadFrameOutcome> {
+    match read_next_raw_sample(opened)? {
+        RawSampleOutcome::Sample { sample, pts_secs } => {
+            if let Some((frame, _)) = decode_raw_sample_to_rgba_into(
+                opened, &sample, pts_secs, max_width, rgba_buf, true,
+            )? {
+                Ok(ReadFrameOutcome::Frame(frame))
+            } else {
+                Ok(ReadFrameOutcome::EndOfStream)
+            }
+        }
+        RawSampleOutcome::EndOfStream => Ok(ReadFrameOutcome::EndOfStream),
+    }
 }
 
 fn read_next_rgba_frame(
     opened: &mut OpenedReader,
     max_width: u32,
 ) -> Result<ReadFrameOutcome> {
-    match read_next_raw_sample(opened)? {
-        RawSampleOutcome::Sample { sample, pts_secs } => {
-            let frame = decode_raw_sample_to_rgba(opened, &sample, pts_secs, max_width)?;
-            Ok(ReadFrameOutcome::Frame(frame))
-        }
-        RawSampleOutcome::EndOfStream => Ok(ReadFrameOutcome::EndOfStream),
-    }
+    read_next_rgba_frame_into(opened, max_width, Vec::new())
 }
 
 #[inline(always)]
@@ -361,6 +1151,7 @@ fn extract_nv12_to_rgba(
     default_stride: i32,
     full_range: bool,
     max_width: u32,
+    mut rgba: Vec<u8>,
 ) -> Result<(Vec<u8>, u32, u32)> {
     let w = width as usize;
     let h = height as usize;
@@ -390,7 +1181,7 @@ fn extract_nv12_to_rgba(
         let (out_w, out_h) = compute_downscale_size(width, height, max_width);
         let ow = out_w as usize;
         let oh = out_h as usize;
-        let mut rgba = vec![0u8; ow * oh * 4];
+        rgba.resize(ow * oh * 4, 0);
 
         // Ultra-fast 2x downscale path (2560x1440 NV12 -> 1280x720 RGBA):
         // NV12 chroma (UV) is ALREADY at 1280x720, so each output pixel reads 1 UV pair + 2x2 Y!
@@ -473,6 +1264,7 @@ fn extract_rgba_from_buffer(
     height: u32,
     default_stride: i32,
     max_width: u32,
+    rgba_buf: Vec<u8>,
 ) -> Result<(Vec<u8>, u32, u32)> {
     let w = width as usize;
     let h = height as usize;
@@ -482,7 +1274,7 @@ fn extract_rgba_from_buffer(
         let mut scanline0 = std::ptr::null_mut();
         let mut pitch = 0i32;
         if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() && !scanline0.is_null() {
-            let result = convert_bgrx_2d_to_rgba(scanline0, pitch, w, h, max_width);
+            let result = convert_bgrx_2d_to_rgba(scanline0, pitch, w, h, max_width, rgba_buf);
             unsafe {
                 let _ = buf2d.Unlock2D();
             }
@@ -501,7 +1293,15 @@ fn extract_rgba_from_buffer(
         let abs_stride = default_stride.unsigned_abs().max(width * 4) as usize;
         let top_down = default_stride >= 0;
         let raw = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, cur_len as usize) };
-        Ok(convert_bgrx_slice_to_rgba(raw, abs_stride, top_down, w, h, max_width))
+        Ok(convert_bgrx_slice_to_rgba(
+            raw,
+            abs_stride,
+            top_down,
+            w,
+            h,
+            max_width,
+            rgba_buf,
+        ))
     } else {
         Err(anyhow::anyhow!("Decoded RGB32 buffer smaller than expected frame"))
     };
@@ -517,11 +1317,12 @@ fn convert_bgrx_2d_to_rgba(
     w: usize,
     h: usize,
     max_width: u32,
+    mut rgba: Vec<u8>,
 ) -> (Vec<u8>, u32, u32) {
     let (out_w, out_h) = compute_downscale_size(w as u32, h as u32, max_width);
     let ow = out_w as usize;
     let oh = out_h as usize;
-    let mut rgba = vec![0u8; ow * oh * 4];
+    rgba.resize(ow * oh * 4, 0);
 
     if ow == w && oh == h {
         for y in 0..h {
@@ -643,11 +1444,12 @@ fn convert_bgrx_slice_to_rgba(
     w: usize,
     h: usize,
     max_width: u32,
+    mut rgba: Vec<u8>,
 ) -> (Vec<u8>, u32, u32) {
     let (out_w, out_h) = compute_downscale_size(w as u32, h as u32, max_width);
     let ow = out_w as usize;
     let oh = out_h as usize;
-    let mut rgba = vec![0u8; ow * oh * 4];
+    rgba.resize(ow * oh * 4, 0);
 
     if ow == w && oh == h {
         for y in 0..h {
@@ -1081,7 +1883,6 @@ enum PreviewCmd {
 }
 
 enum PreviewAudioCmd {
-    Play,
     Pause,
     Seek { secs: f64, playing: bool },
     Stop,
@@ -1092,13 +1893,34 @@ struct SharedPreviewState {
     finished: bool,
     has_audio: bool,
     playback_speed: f32,
+    drift_rate_scale: f64,
     base_pos: f64,
     start_instant: Instant,
+    audio_clock_active: bool,
+    audio_heard_pts: f64,
+    audio_heard_at: Instant,
     duration_secs: f64,
     width: u32,
     height: u32,
     frame_seq: u64,
     error: Option<String>,
+}
+
+impl SharedPreviewState {
+    fn live_audio_pos(&self) -> Option<f64> {
+        if !self.audio_clock_active
+            || !self.playing
+            || self.finished
+            || !speed_allows_audio(self.playback_speed)
+        {
+            return None;
+        }
+        let age = self.audio_heard_at.elapsed().as_secs_f64();
+        if age > 0.25 {
+            return None;
+        }
+        Some((self.audio_heard_pts + age).max(0.0))
+    }
 }
 
 #[inline]
@@ -1110,12 +1932,114 @@ fn speed_allows_audio(speed: f32) -> bool {
 /// Foundation (`IMFSourceReader`). Uses a unified master clock (`base_pos + elapsed * speed`),
 /// pre-conversion drop-to-clock for high-FPS 1440p/4K clips, zero-clone frame channel, and
 /// immediate WASAPI Stop/Reset on pause, seek, speed != 1.0x, or close.
+#[derive(Debug, Clone, Default)]
+pub struct MetricSummary {
+    pub count: u64,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PreviewPerfReport {
+    pub hw_decode_active: bool,
+    pub gpu_convert_active: bool,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub out_width: u32,
+    pub out_height: u32,
+    pub read_sample: MetricSummary,
+    pub convert_rgba: MetricSummary,
+    pub dropped_late: u64,
+    pub dropped_paced: u64,
+    pub dropped_queue: u64,
+    pub av_drift_avg_ms: f64,
+    pub av_drift_max_abs_ms: f64,
+    pub av_drift_samples: u64,
+}
+
+#[derive(Default)]
+struct PerfSamples {
+    hw_decode_active: bool,
+    gpu_convert_active: bool,
+    src_width: u32,
+    src_height: u32,
+    out_width: u32,
+    out_height: u32,
+    read_sample_ms: Vec<f32>,
+    convert_rgba_ms: Vec<f32>,
+    av_drift_ms: Vec<f32>,
+    dropped_late: u64,
+    dropped_paced: u64,
+    dropped_queue: u64,
+}
+
+impl PerfSamples {
+    fn push_capped(vec: &mut Vec<f32>, val_ms: f32) {
+        if vec.len() >= 2048 {
+            vec.drain(0..512);
+        }
+        vec.push(val_ms);
+    }
+
+    fn summarize(samples: &[f32]) -> MetricSummary {
+        if samples.is_empty() {
+            return MetricSummary::default();
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let sum: f64 = sorted.iter().map(|&v| v as f64).sum();
+        let avg_ms = sum / sorted.len() as f64;
+        let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        MetricSummary {
+            count: sorted.len() as u64,
+            avg_ms,
+            p95_ms: sorted[p95_idx] as f64,
+            max_ms: *sorted.last().unwrap_or(&0.0) as f64,
+        }
+    }
+
+    fn report(&self) -> PreviewPerfReport {
+        let (av_drift_avg_ms, av_drift_max_abs_ms) = if self.av_drift_ms.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let sum: f64 = self.av_drift_ms.iter().map(|&v| v as f64).sum();
+            let max_abs = self
+                .av_drift_ms
+                .iter()
+                .map(|v| v.abs() as f64)
+                .fold(0.0f64, f64::max);
+            (sum / self.av_drift_ms.len() as f64, max_abs)
+        };
+        PreviewPerfReport {
+            hw_decode_active: self.hw_decode_active,
+            gpu_convert_active: self.gpu_convert_active,
+            src_width: self.src_width,
+            src_height: self.src_height,
+            out_width: self.out_width,
+            out_height: self.out_height,
+            read_sample: Self::summarize(&self.read_sample_ms),
+            convert_rgba: Self::summarize(&self.convert_rgba_ms),
+            dropped_late: self.dropped_late,
+            dropped_paced: self.dropped_paced,
+            dropped_queue: self.dropped_queue,
+            av_drift_avg_ms,
+            av_drift_max_abs_ms,
+            av_drift_samples: self.av_drift_ms.len() as u64,
+        }
+    }
+}
+
 pub struct VideoPreviewPlayer {
     path: PathBuf,
     cmd_tx: mpsc::Sender<PreviewCmd>,
-    frame_rx: mpsc::Receiver<PreviewFrame>,
+    frame_queue: Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_tx: mpsc::Sender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
+    perf: Arc<Mutex<PerfSamples>>,
     volume_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -1127,11 +2051,12 @@ impl VideoPreviewPlayer {
         path: PathBuf,
         initial_volume: f32,
         initial_muted: bool,
-        on_frame: Arc<dyn Fn() + Send + Sync>,
+        on_state: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PreviewCmd>();
         let (audio_tx, audio_rx) = mpsc::channel::<PreviewAudioCmd>();
-        let (frame_tx, frame_rx) = mpsc::channel::<PreviewFrame>();
+        let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(PREVIEW_QUEUE_CAP + 1)));
+        let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
         let muted = Arc::new(AtomicBool::new(initial_muted));
@@ -1140,21 +2065,26 @@ impl VideoPreviewPlayer {
             finished: false,
             has_audio: false,
             playback_speed: 1.0,
+            drift_rate_scale: 1.0,
             base_pos: 0.0,
             start_instant: Instant::now(),
+            audio_clock_active: false,
+            audio_heard_pts: 0.0,
+            audio_heard_at: Instant::now(),
             duration_secs: 0.0,
             width: 0,
             height: 0,
             frame_seq: 0,
             error: None,
         }));
+        let perf = Arc::new(Mutex::new(PerfSamples::default()));
 
         let audio_path = path.clone();
         let audio_stop = Arc::clone(&stop_flag);
         let audio_shared = Arc::clone(&shared);
         let audio_vol = Arc::clone(&volume_bits);
         let audio_muted = Arc::clone(&muted);
-        let audio_notify = Arc::clone(&on_frame);
+        let audio_notify = Arc::clone(&on_state);
 
         let audio_thread = thread::Builder::new()
             .name("replay-preview-audio".to_string())
@@ -1174,6 +2104,9 @@ impl VideoPreviewPlayer {
         let thread_path = path.clone();
         let thread_stop = Arc::clone(&stop_flag);
         let thread_shared = Arc::clone(&shared);
+        let thread_perf = Arc::clone(&perf);
+        let thread_queue = Arc::clone(&frame_queue);
+        let thread_recycle_tx = recycle_tx.clone();
 
         let thread = thread::Builder::new()
             .name("replay-preview".to_string())
@@ -1182,10 +2115,13 @@ impl VideoPreviewPlayer {
                     thread_path,
                     cmd_rx,
                     audio_tx,
-                    frame_tx,
+                    thread_queue,
+                    recycle_rx,
+                    thread_recycle_tx,
                     thread_stop,
                     thread_shared,
-                    on_frame,
+                    thread_perf,
+                    on_state,
                 );
             })
             .ok();
@@ -1193,9 +2129,11 @@ impl VideoPreviewPlayer {
         Self {
             path,
             cmd_tx,
-            frame_rx,
+            frame_queue,
+            recycle_tx,
             stop_flag,
             shared,
+            perf,
             volume_bits,
             muted,
             thread,
@@ -1236,10 +2174,51 @@ impl VideoPreviewPlayer {
         self.muted.store(muted, Ordering::Relaxed);
     }
 
+    /// Returns a used RGBA pixel buffer back to the decoder pool so playback allocates zero
+    /// multi-megabyte `Vec<u8>` chunks per frame.
+    pub fn recycle_buffer(&self, buf: Vec<u8>) {
+        if !buf.is_empty() {
+            let _ = self.recycle_tx.send(buf);
+        }
+    }
+
+    pub fn perf_report(&self) -> PreviewPerfReport {
+        self.perf.lock().unwrap_or_else(|e| e.into_inner()).report()
+    }
+
+    /// Returns telemetry for the most recent measurement window and resets per-window samples &
+    /// drop counters so periodic UI logs accurately reflect current live performance.
+    pub fn take_perf_window(&self) -> PreviewPerfReport {
+        let mut pf = self.perf.lock().unwrap_or_else(|e| e.into_inner());
+        let rep = pf.report();
+        pf.read_sample_ms.clear();
+        pf.convert_rgba_ms.clear();
+        pf.av_drift_ms.clear();
+        pf.dropped_late = 0;
+        pf.dropped_paced = 0;
+        pf.dropped_queue = 0;
+        rep
+    }
+
+    /// Returns the instantaneous `video_pts - audio_pts` drift in milliseconds when WASAPI audio
+    /// is actively playing at `1.0x`, or `None` if muted/paused/no audio.
+    pub fn current_av_drift_ms(&self) -> Option<f64> {
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let audio_pos = g.live_audio_pos()?;
+        let video_pos = g.base_pos
+            + g.start_instant.elapsed().as_secs_f64()
+                * (g.playback_speed as f64)
+                * g.drift_rate_scale;
+        Some((video_pos - audio_pos) * 1000.0)
+    }
+
     pub fn snapshot(&self) -> PreviewStateSnapshot {
-        let g = self.shared.lock().unwrap();
+        let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let pos = if g.playing && !g.finished {
-            let live = g.base_pos + g.start_instant.elapsed().as_secs_f64() * (g.playback_speed as f64);
+            let live = g.base_pos
+                + g.start_instant.elapsed().as_secs_f64()
+                    * (g.playback_speed as f64)
+                    * g.drift_rate_scale;
             if g.duration_secs > 0.0 {
                 live.clamp(0.0, g.duration_secs)
             } else {
@@ -1262,23 +2241,52 @@ impl VideoPreviewPlayer {
         }
     }
 
-    /// Drains all queued decoded frames (`while let Ok(f) = rx.try_recv()`) and returns ONLY the
-    /// single newest frame (skipping stale intermediate frames without GPU upload).
+    /// Pops at most **1** due frame per UI paint from the bounded 3-frame lookahead queue without
+    /// blocking the UI thread. Only genuinely expired frames (`> 50 ms` behind the master clock)
+    /// are skipped so video never bursts or visually speeds up.
     pub fn drain_latest_frame(&self, logical_pos: f64, playing: bool) -> Option<PreviewFrame> {
-        let mut latest: Option<PreviewFrame> = None;
-        while let Ok(frame) = self.frame_rx.try_recv() {
-            // Always prefer the freshest frame; drop older queued frames immediately.
-            latest = Some(frame);
+        let mut q = self.frame_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return None;
         }
-        // When paused/seeking, always show the frame; while playing, skip a severely stale frame
-        // only if we already displayed something newer (caller keeps previous texture intact).
-        if let Some(ref f) = latest {
-            if playing && f.seq > 1 && f.pts_secs < logical_pos - 0.15 {
-                // Still show if nothing else arrived so playback never freezes on a single frame.
-                return latest;
+        if !playing {
+            // When paused or right after seek, always show the freshest queued frame immediately.
+            let mut latest = q.pop_front();
+            while let Some(next) = q.pop_front() {
+                if let Some(old) = latest.replace(next) {
+                    let _ = self.recycle_tx.send(old.rgba);
+                }
+            }
+            return latest;
+        }
+
+        // Softly discard only genuinely stale frames (> 50 ms behind logical_pos) when newer
+        // frames are already queued behind them.
+        let mut skipped: u64 = 0;
+        while q.len() > 1
+            && q.front()
+                .is_some_and(|f| f.seq != 1 && f.pts_secs < logical_pos - 0.050)
+        {
+            if let Some(stale) = q.pop_front() {
+                skipped += 1;
+                let _ = self.recycle_tx.send(stale.rgba);
             }
         }
-        latest
+        if skipped > 0 {
+            self.perf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dropped_queue += skipped;
+        }
+
+        // Release at most ONE due frame per paint so playback cadence stays rock-steady.
+        if q.front()
+            .is_some_and(|f| f.pts_secs <= logical_pos + 0.004 || f.seq == 1)
+        {
+            q.pop_front()
+        } else {
+            None
+        }
     }
 }
 
@@ -1292,19 +2300,33 @@ impl Drop for VideoPreviewPlayer {
         if let Some(ah) = self.audio_thread.take() {
             let _ = ah.join();
         }
+        if let Ok(mut q) = self.frame_queue.lock() {
+            q.clear();
+        }
     }
 }
 
-fn publish_preview_frame(
+fn clear_frame_queue(
+    frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_tx: &mpsc::Sender<Vec<u8>>,
+) {
+    let mut q = frame_queue.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(f) = q.pop_front() {
+        let _ = recycle_tx.send(f.rgba);
+    }
+}
+
+fn enqueue_preview_frame(
     shared: &Arc<Mutex<SharedPreviewState>>,
-    frame_tx: &mpsc::Sender<PreviewFrame>,
+    frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_tx: &mpsc::Sender<Vec<u8>>,
     frame: DecodedRgbaFrame,
     playing: bool,
     finished: bool,
-    on_frame: &Arc<dyn Fn() + Send + Sync>,
+    notify_ui: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) {
     let seq = {
-        let mut g = shared.lock().unwrap();
+        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
         g.width = frame.width;
         g.height = frame.height;
         if frame.pts_secs > g.duration_secs {
@@ -1319,43 +2341,66 @@ fn publish_preview_frame(
         g.frame_seq = g.frame_seq.saturating_add(1);
         g.frame_seq
     };
-    let _ = frame_tx.send(PreviewFrame {
-        width: frame.width,
-        height: frame.height,
-        rgba: frame.rgba,
-        pts_secs: frame.pts_secs,
-        seq,
-    });
-    on_frame();
+    {
+        let mut q = frame_queue.lock().unwrap_or_else(|e| e.into_inner());
+        while q.len() >= PREVIEW_QUEUE_CAP {
+            if let Some(old) = q.pop_front() {
+                let _ = recycle_tx.send(old.rgba);
+            }
+        }
+        q.push_back(PreviewFrame {
+            width: frame.width,
+            height: frame.height,
+            rgba: frame.rgba,
+            pts_secs: frame.pts_secs,
+            seq,
+        });
+    }
+    if let Some(cb) = notify_ui {
+        cb();
+    }
 }
 
 struct PlaybackClock {
     base_pos: f64,
     start_instant: Instant,
     speed: f32,
+    /// Subtle A/V drift rate trim (`0.985..=1.015`, default `1.0`) — smoothly eliminates
+    /// 30–110 ms drift without ever jumping `base_pos` or visually speeding up video.
+    drift_rate_scale: f64,
+    last_sync_check: Instant,
 }
 
 impl PlaybackClock {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
             base_pos: 0.0,
-            start_instant: Instant::now(),
+            start_instant: now,
             speed: 1.0,
+            drift_rate_scale: 1.0,
+            last_sync_check: now,
         }
     }
 
     #[inline]
     fn current_pos(&self, playing: bool) -> f64 {
         if playing {
-            self.base_pos + self.start_instant.elapsed().as_secs_f64() * (self.speed as f64)
+            self.base_pos
+                + self.start_instant.elapsed().as_secs_f64()
+                    * (self.speed as f64)
+                    * self.drift_rate_scale
         } else {
             self.base_pos
         }
     }
 
     fn reset_at(&mut self, pos: f64) {
+        let now = Instant::now();
         self.base_pos = pos.max(0.0);
-        self.start_instant = Instant::now();
+        self.start_instant = now;
+        self.drift_rate_scale = 1.0;
+        self.last_sync_check = now;
     }
 
     fn set_speed(&mut self, new_speed: f32, playing: bool) -> f64 {
@@ -1363,80 +2408,201 @@ impl PlaybackClock {
         self.base_pos = now_pos;
         self.start_instant = Instant::now();
         self.speed = new_speed.clamp(0.25, 2.0);
+        self.drift_rate_scale = 1.0;
         now_pos
     }
 
+    fn set_drift_rate_scale(&mut self, new_scale: f64, playing: bool) -> bool {
+        if (self.drift_rate_scale - new_scale).abs() < 0.0005 {
+            return false;
+        }
+        let now_pos = self.current_pos(playing);
+        self.base_pos = now_pos;
+        self.start_instant = Instant::now();
+        self.drift_rate_scale = new_scale;
+        true
+    }
+
     fn sync_to_shared(&self, shared: &Arc<Mutex<SharedPreviewState>>, playing: bool, finished: bool) {
-        let mut g = shared.lock().unwrap();
+        let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
         g.base_pos = self.base_pos;
         g.start_instant = self.start_instant;
         g.playback_speed = self.speed;
+        g.drift_rate_scale = self.drift_rate_scale;
         g.playing = playing;
         g.finished = finished;
+        if !playing || finished || !speed_allows_audio(self.speed) {
+            g.audio_clock_active = false;
+        }
+    }
+
+    /// Keeps video smoothly locked to the EMA-filtered WASAPI audio clock at `1.0x`:
+    /// - `|drift| <= 28 ms` (deadband): untouched (`1.0x`), zero micro-speedup/jitter.
+    /// - `28..=110 ms`: imperceptible `±1.5%` rate slope (`0.985` / `1.015`), zero clock jumps.
+    /// - `> 110 ms`: hard resync to recover from genuine desync.
+    fn sync_with_audio_master(
+        &mut self,
+        shared: &Arc<Mutex<SharedPreviewState>>,
+        perf: &Arc<Mutex<PerfSamples>>,
+        playing: bool,
+        finished: bool,
+    ) {
+        if !playing || finished || !speed_allows_audio(self.speed) {
+            return;
+        }
+        if self.last_sync_check.elapsed() < Duration::from_millis(40) {
+            return;
+        }
+        self.last_sync_check = Instant::now();
+
+        let audio_pos_opt = {
+            let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.live_audio_pos()
+        };
+        let Some(audio_pos) = audio_pos_opt else {
+            if self.set_drift_rate_scale(1.0, true) {
+                self.sync_to_shared(shared, true, false);
+            }
+            return;
+        };
+
+        let video_pos = self.current_pos(true);
+        let drift_secs = video_pos - audio_pos;
+        let drift_ms = drift_secs * 1000.0;
+        {
+            let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+            PerfSamples::push_capped(&mut pf.av_drift_ms, drift_ms as f32);
+        }
+
+        if drift_secs.abs() > 0.110 {
+            // Hard resync only on genuine large desync (> 110 ms).
+            self.reset_at(audio_pos);
+            self.sync_to_shared(shared, true, false);
+        } else if drift_secs.abs() > 0.028 {
+            // Gentle ±1.5% speed slope for 28..110 ms drift (smooth, invisible convergence).
+            let target_scale = if drift_secs > 0.0 { 0.985 } else { 1.015 };
+            if self.set_drift_rate_scale(target_scale, true) {
+                self.sync_to_shared(shared, true, false);
+            }
+        } else if self.set_drift_rate_scale(1.0, true) {
+            // Inside ±28 ms deadband: lock cleanly at exact 1.000x.
+            self.sync_to_shared(shared, true, false);
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_preview_thread(
     path: PathBuf,
     cmd_rx: mpsc::Receiver<PreviewCmd>,
     audio_tx: mpsc::Sender<PreviewAudioCmd>,
-    frame_tx: mpsc::Sender<PreviewFrame>,
+    frame_queue: Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_rx: mpsc::Receiver<Vec<u8>>,
+    recycle_tx: mpsc::Sender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
-    on_frame: Arc<dyn Fn() + Send + Sync>,
+    perf: Arc<Mutex<PerfSamples>>,
+    on_state: Arc<dyn Fn() + Send + Sync>,
 ) {
     let _mf = match MfWorkerGuard::init() {
         Ok(g) => g,
         Err(err) => {
-            shared.lock().unwrap().error = Some(format!("Ошибка Media Foundation: {err:#}"));
+            shared.lock().unwrap_or_else(|e| e.into_inner()).error =
+                Some(format!("Ошибка Media Foundation: {err:#}"));
             let _ = audio_tx.send(PreviewAudioCmd::Stop);
-            on_frame();
+            on_state();
             return;
         }
     };
 
-    let mut opened = match open_video_reader(&path) {
+    let mut opened = match open_video_reader_hw(&path) {
         Ok(r) => r,
         Err(err) => {
-            shared.lock().unwrap().error = Some(format!("Не удалось открыть видео: {err:#}"));
-            shared.lock().unwrap().playing = false;
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.error = Some(format!("Не удалось открыть видео: {err:#}"));
+            g.playing = false;
+            drop(g);
             let _ = audio_tx.send(PreviewAudioCmd::Stop);
-            on_frame();
+            on_state();
             return;
         }
     };
 
     {
-        let mut g = shared.lock().unwrap();
-        g.duration_secs = opened.duration_secs;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).duration_secs = opened.duration_secs;
+        let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+        pf.hw_decode_active = opened.hw_decode_active;
+        pf.src_width = opened.width;
+        pf.src_height = opened.height;
     }
+
+    let take_buf = |rx: &mpsc::Receiver<Vec<u8>>| -> Vec<u8> { rx.try_recv().unwrap_or_default() };
 
     let mut playing = true;
     let mut finished = false;
     let mut clock = PlaybackClock::new();
-    let mut last_display_wall = Instant::now() - Duration::from_secs(1);
+    let mut last_queued_pts: f64 = -1.0;
+    let mut last_notified_seq: u64 = 0;
 
-    // Decode first frame immediately so UI paints right away.
-    match read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH) {
+    // Wake `egui` strictly once per video frame when the head of `frame_queue` reaches its PTS,
+    // avoiding 165/240 Hz idle OpenGL repaints on high-refresh monitors.
+    let notify_due_ui_frame = |frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
+                               logical_pos: f64,
+                               last_notified_seq: &mut u64,
+                               on_state: &Arc<dyn Fn() + Send + Sync>|
+     -> Option<f64> {
+        let front_info = {
+            let q = frame_queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.front().map(|f| (f.seq, f.pts_secs))
+        };
+        if let Some((seq, pts)) = front_info {
+            if pts <= logical_pos + 0.003 {
+                if seq != *last_notified_seq {
+                    *last_notified_seq = seq;
+                    on_state();
+                }
+                return Some(0.0);
+            }
+            return Some(pts - logical_pos);
+        }
+        None
+    };
+
+    // Decode first frame immediately so UI paints right away, then start WASAPI audio from
+    // the exact same `frame.pts_secs` so video and audio launch in lockstep.
+    match read_next_rgba_frame_into(&mut opened, PREVIEW_MAX_WIDTH, take_buf(&recycle_rx)) {
         Ok(ReadFrameOutcome::Frame(frame)) => {
+            last_queued_pts = frame.pts_secs;
             clock.reset_at(frame.pts_secs);
             clock.sync_to_shared(&shared, playing, false);
-            publish_preview_frame(&shared, &frame_tx, frame, playing, false, &on_frame);
-            last_display_wall = Instant::now();
+            let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                secs: frame.pts_secs,
+                playing: true,
+            });
+            enqueue_preview_frame(
+                &shared,
+                &frame_queue,
+                &recycle_tx,
+                frame,
+                playing,
+                false,
+                Some(&on_state),
+            );
         }
         Ok(ReadFrameOutcome::EndOfStream) => {
             playing = false;
             finished = true;
             clock.sync_to_shared(&shared, false, true);
             let _ = audio_tx.send(PreviewAudioCmd::Pause);
-            on_frame();
+            on_state();
         }
         Err(err) => {
-            let mut g = shared.lock().unwrap();
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
             g.playing = false;
             g.error = Some(format!("Ошибка декодирования: {err:#}"));
+            drop(g);
             let _ = audio_tx.send(PreviewAudioCmd::Stop);
-            on_frame();
+            on_state();
             return;
         }
     }
@@ -1533,52 +2699,215 @@ fn run_preview_thread(
         }
 
         if let Some(target_secs) = pending_seek {
+            clear_frame_queue(&frame_queue, &recycle_tx);
+            if let Some(ref mut gpu) = opened.gpu {
+                gpu.reset_staging_ring();
+            }
+            last_notified_seq = 0;
             let clamped = if opened.duration_secs > 0.0 {
                 target_secs.clamp(0.0, (opened.duration_secs - 0.05).max(0.0))
             } else {
                 target_secs.max(0.0)
             };
             let audio_play = playing && speed_allows_audio(clock.speed);
-            let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                secs: clamped,
-                playing: audio_play,
-            });
             if let Err(err) = seek_reader_secs(&opened.reader, clamped) {
                 warn!(error = %err, target_secs = clamped, "Preview seek failed");
+                let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                    secs: clamped,
+                    playing: audio_play,
+                });
             } else if let Ok(ReadFrameOutcome::Frame(frame)) =
-                read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH)
+                read_next_rgba_frame_into(&mut opened, PREVIEW_MAX_WIDTH, take_buf(&recycle_rx))
             {
+                // Seek audio to the EXACT keyframe `frame.pts_secs` where video actually landed!
+                last_queued_pts = frame.pts_secs;
                 clock.reset_at(frame.pts_secs);
                 clock.sync_to_shared(&shared, playing, false);
-                publish_preview_frame(&shared, &frame_tx, frame, playing, false, &on_frame);
-                last_display_wall = Instant::now();
+                let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                    secs: frame.pts_secs,
+                    playing: audio_play,
+                });
+                enqueue_preview_frame(
+                    &shared,
+                    &frame_queue,
+                    &recycle_tx,
+                    frame,
+                    playing,
+                    false,
+                    Some(&on_state),
+                );
+            } else {
+                let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                    secs: clamped,
+                    playing: audio_play,
+                });
             }
             continue;
         }
 
         if playing != prev_playing || speed_changed {
+            if !playing {
+                clear_frame_queue(&frame_queue, &recycle_tx);
+                if let Some(ref mut gpu) = opened.gpu {
+                    gpu.reset_staging_ring();
+                }
+                last_notified_seq = 0;
+            }
             clock.sync_to_shared(&shared, playing, finished);
             if !playing || !speed_allows_audio(clock.speed) {
                 let _ = audio_tx.send(PreviewAudioCmd::Pause);
-            } else if speed_changed {
+            } else {
+                // Always seek audio to exact current video clock on Resume or Speed -> 1.0x!
                 let _ = audio_tx.send(PreviewAudioCmd::Seek {
                     secs: clock.current_pos(true),
                     playing: true,
                 });
-            } else {
-                let _ = audio_tx.send(PreviewAudioCmd::Play);
             }
-            on_frame();
+            on_state();
         }
 
         if !playing {
             continue;
         }
 
-        // Two-stage read: read raw IMFSample first, then apply Drop-to-Clock BEFORE touching CPU
-        // BGRX->RGBA conversion or GPU texture upload!
-        match read_next_raw_sample(&mut opened) {
+        // Phase-lock video clock to live WASAPI audio master clock (when playing at 1.0x).
+        clock.sync_with_audio_master(&shared, &perf, playing, finished);
+
+        // Before checking whether the 3-frame lookahead queue is full:
+        // 1) Evict any genuinely expired head frame (`pts < logical_pos - 35 ms`) so a brief UI
+        //    hitch can never stall the decoder with stale frames.
+        // 2) Wake `egui` strictly at the PTS of the front frame (60 Hz instead of 165 Hz).
+        let now_pos = clock.current_pos(true);
+        let q_len = {
+            let mut q = frame_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut evicted = 0u64;
+            while q.len() > 1
+                && q.front()
+                    .is_some_and(|f| f.pts_secs < now_pos - 0.035)
+            {
+                if let Some(stale) = q.pop_front() {
+                    let _ = recycle_tx.send(stale.rgba);
+                    evicted += 1;
+                }
+            }
+            if evicted > 0 {
+                perf.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .dropped_queue += evicted;
+            }
+            q.len()
+        };
+        let due_delta = notify_due_ui_frame(&frame_queue, now_pos, &mut last_notified_seq, &on_state);
+
+        if q_len >= PREVIEW_QUEUE_CAP {
+            let sleep_ms = match due_delta {
+                Some(d) if d <= 0.002 => 2u64,
+                Some(d) => ((d / clock.speed as f64) * 1000.0).clamp(1.0, 5.0) as u64,
+                None => 3u64,
+            };
+            match cmd_rx.recv_timeout(Duration::from_millis(sleep_ms)) {
+                Ok(cmd) => {
+                    let prev_p = playing;
+                    let mut sc = false;
+                    handle_cmd(
+                        cmd,
+                        &mut playing,
+                        &mut finished,
+                        &mut pending_seek,
+                        &mut stop_now,
+                        &mut sc,
+                        &mut clock,
+                    );
+                    if stop_now || stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Some(target_secs) = pending_seek {
+                        clear_frame_queue(&frame_queue, &recycle_tx);
+                        if let Some(ref mut gpu) = opened.gpu {
+                            gpu.reset_staging_ring();
+                        }
+                        last_notified_seq = 0;
+                        let clamped = if opened.duration_secs > 0.0 {
+                            target_secs.clamp(0.0, (opened.duration_secs - 0.05).max(0.0))
+                        } else {
+                            target_secs.max(0.0)
+                        };
+                        let audio_play = playing && speed_allows_audio(clock.speed);
+                        let _ = seek_reader_secs(&opened.reader, clamped);
+                        if let Ok(ReadFrameOutcome::Frame(frame)) = read_next_rgba_frame_into(
+                            &mut opened,
+                            PREVIEW_MAX_WIDTH,
+                            take_buf(&recycle_rx),
+                        ) {
+                            last_queued_pts = frame.pts_secs;
+                            clock.reset_at(frame.pts_secs);
+                            clock.sync_to_shared(&shared, playing, false);
+                            let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                                secs: frame.pts_secs,
+                                playing: audio_play,
+                            });
+                            enqueue_preview_frame(
+                                &shared,
+                                &frame_queue,
+                                &recycle_tx,
+                                frame,
+                                playing,
+                                false,
+                                Some(&on_state),
+                            );
+                        } else {
+                            let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                                secs: clamped,
+                                playing: audio_play,
+                            });
+                        }
+                    } else if playing != prev_p || sc {
+                        if !playing {
+                            clear_frame_queue(&frame_queue, &recycle_tx);
+                            if let Some(ref mut gpu) = opened.gpu {
+                                gpu.reset_staging_ring();
+                            }
+                            last_notified_seq = 0;
+                        }
+                        clock.sync_to_shared(&shared, playing, finished);
+                        if !playing || !speed_allows_audio(clock.speed) {
+                            let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                        } else {
+                            let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                                secs: clock.current_pos(true),
+                                playing: true,
+                            });
+                        }
+                        on_state();
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let wake_pos = clock.current_pos(true);
+                    let _ = notify_due_ui_frame(
+                        &frame_queue,
+                        wake_pos,
+                        &mut last_notified_seq,
+                        &on_state,
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
+        }
+
+        // Two-stage read: read raw IMFSample first, then apply gentle drop-to-clock BEFORE
+        // pixel conversion! Never seeks on lag and keeps a smooth ~60 Hz display cadence.
+        let t_read = Instant::now();
+        let raw_res = read_next_raw_sample(&mut opened);
+        let read_ms = t_read.elapsed().as_secs_f32() * 1000.0;
+        match raw_res {
             Ok(RawSampleOutcome::Sample { sample, pts_secs }) => {
+                {
+                    let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+                    PerfSamples::push_capped(&mut pf.read_sample_ms, read_ms);
+                    pf.src_width = opened.width;
+                    pf.src_height = opened.height;
+                }
                 let mut logical_pos = clock.current_pos(true);
 
                 // Re-anchor cleanly if source timestamps jump backwards unexpectedly.
@@ -1586,121 +2915,67 @@ fn run_preview_thread(
                     clock.reset_at(pts_secs);
                     clock.sync_to_shared(&shared, playing, false);
                     logical_pos = pts_secs;
+                    last_queued_pts = -1.0;
                 }
 
-                // DROP-TO-CLOCK: if this frame is already > 20 ms behind logical playback time,
-                // discard IMFSample immediately with zero pixel conversion & zero GPU upload!
-                if pts_secs < logical_pos - 0.020 {
+                // Gentle drop-to-clock: drop genuinely expired frames (> 35 ms behind master clock)
+                // without converting pixels or seeking.
+                if pts_secs < logical_pos - 0.035 {
+                    perf.lock().unwrap_or_else(|e| e.into_inner()).dropped_late += 1;
                     continue;
                 }
 
-                // Cap UI frame conversion/upload at ~60 Hz wall time so 90/120 FPS clips (and 2.0x)
-                // stay smooth without wasting CPU converting 180-240 frames/sec.
-                if pts_secs <= logical_pos + 0.004
-                    && last_display_wall.elapsed() < Duration::from_millis(14)
+                // Pace converted output to ~60 Hz wall cadence (`14 ms * speed` in media time) so
+                // 90/120 FPS clips and 2.0x speed never waste GPU/CPU on redundant frames.
+                let min_pts_step = 0.014 * (clock.speed as f64);
+                if last_queued_pts >= 0.0
+                    && pts_secs > last_queued_pts
+                    && (pts_secs - last_queued_pts) < min_pts_step
+                    && (opened.duration_secs <= 0.0 || pts_secs < opened.duration_secs - 0.05)
                 {
+                    perf.lock().unwrap_or_else(|e| e.into_inner()).dropped_paced += 1;
                     continue;
                 }
 
-                // If the frame is in the future relative to `logical_pos`, wait in short chunks
-                // (scaled by `1 / speed`) while staying instantaneously responsive to commands.
-                if pts_secs > logical_pos + 0.002 {
-                    let prev_playing_wait = playing;
-                    let mut wait_speed_changed = false;
-                    loop {
-                        if stop_flag.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let cur = clock.current_pos(playing);
-                        let rem_pts = pts_secs - cur;
-                        if rem_pts <= 0.002 {
-                            break;
-                        }
-                        let rem_wall_ms = ((rem_pts / clock.speed as f64) * 1000.0)
-                            .clamp(1.0, 10.0) as u64;
-                        match cmd_rx.recv_timeout(Duration::from_millis(rem_wall_ms)) {
-                            Ok(cmd) => {
-                                handle_cmd(
-                                    cmd,
-                                    &mut playing,
-                                    &mut finished,
-                                    &mut pending_seek,
-                                    &mut stop_now,
-                                    &mut wait_speed_changed,
-                                    &mut clock,
-                                );
-                                if stop_now || pending_seek.is_some() || !playing {
-                                    break;
-                                }
-                                if wait_speed_changed {
-                                    clock.sync_to_shared(&shared, playing, finished);
-                                    if !speed_allows_audio(clock.speed) {
-                                        let _ = audio_tx.send(PreviewAudioCmd::Pause);
-                                    } else {
-                                        let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                                            secs: clock.current_pos(true),
-                                            playing: true,
-                                        });
-                                    }
-                                    wait_speed_changed = false;
-                                    on_frame();
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                stop_now = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if stop_now || stop_flag.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if let Some(target_secs) = pending_seek {
-                        let clamped = if opened.duration_secs > 0.0 {
-                            target_secs.clamp(0.0, (opened.duration_secs - 0.05).max(0.0))
-                        } else {
-                            target_secs.max(0.0)
-                        };
-                        let audio_play = playing && speed_allows_audio(clock.speed);
-                        let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                            secs: clamped,
-                            playing: audio_play,
-                        });
-                        let _ = seek_reader_secs(&opened.reader, clamped);
-                        if let Ok(ReadFrameOutcome::Frame(seek_frame)) =
-                            read_next_rgba_frame(&mut opened, PREVIEW_MAX_WIDTH)
+                let t_conv = Instant::now();
+                let conv_res = decode_raw_sample_to_rgba_into(
+                    &mut opened,
+                    &sample,
+                    pts_secs,
+                    PREVIEW_MAX_WIDTH,
+                    take_buf(&recycle_rx),
+                    false,
+                );
+                let conv_ms = t_conv.elapsed().as_secs_f32() * 1000.0;
+                match conv_res {
+                    Ok(Some((frame, used_gpu_convert))) => {
                         {
-                            clock.reset_at(seek_frame.pts_secs);
-                            clock.sync_to_shared(&shared, playing, false);
-                            publish_preview_frame(
-                                &shared,
-                                &frame_tx,
-                                seek_frame,
-                                playing,
-                                false,
-                                &on_frame,
-                            );
-                            last_display_wall = Instant::now();
+                            let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+                            pf.gpu_convert_active = used_gpu_convert;
+                            PerfSamples::push_capped(&mut pf.convert_rgba_ms, conv_ms);
+                            pf.out_width = frame.width;
+                            pf.out_height = frame.height;
                         }
-                        continue;
+                        last_queued_pts = pts_secs;
+                        enqueue_preview_frame(
+                            &shared,
+                            &frame_queue,
+                            &recycle_tx,
+                            frame,
+                            playing,
+                            false,
+                            None,
+                        );
+                        let _ = notify_due_ui_frame(
+                            &frame_queue,
+                            clock.current_pos(true),
+                            &mut last_notified_seq,
+                            &on_state,
+                        );
                     }
-                    if !playing {
-                        if prev_playing_wait {
-                            clock.sync_to_shared(&shared, false, finished);
-                            let _ = audio_tx.send(PreviewAudioCmd::Pause);
-                            on_frame();
-                        }
-                        continue;
-                    }
-                }
-
-                // Frame is on time: convert BGRX -> RGBA (1280x720 2x2 box fast-path) and emit.
-                match decode_raw_sample_to_rgba(&opened, &sample, pts_secs, PREVIEW_MAX_WIDTH) {
-                    Ok(frame) => {
-                        publish_preview_frame(&shared, &frame_tx, frame, playing, false, &on_frame);
-                        last_display_wall = Instant::now();
+                    Ok(None) => {
+                        // 3-slot staging ring priming (first 2 frames): keep feeding immediately.
+                        last_queued_pts = pts_secs;
                     }
                     Err(err) => {
                         warn!(error = %err, "Skipped malformed preview frame");
@@ -1708,25 +2983,147 @@ fn run_preview_thread(
                 }
             }
             Ok(RawSampleOutcome::EndOfStream) => {
+                // Flush the remaining 1–2 frames from the 3-slot async staging ring before EOF.
+                if let Some(ref mut gpu) = opened.gpu {
+                    let tail_frames = gpu.drain_staging_ring(|| take_buf(&recycle_rx));
+                    for frame in tail_frames {
+                        last_queued_pts = last_queued_pts.max(frame.pts_secs);
+                        enqueue_preview_frame(
+                            &shared,
+                            &frame_queue,
+                            &recycle_tx,
+                            frame,
+                            playing,
+                            false,
+                            None,
+                        );
+                    }
+                }
+
+                // Wait until the last buffered lookahead frames finish presenting on the UI clock
+                // before marking EOF so the final ~50 ms of the clip is never cut off early!
+                let end_pts = opened.duration_secs.max(last_queued_pts.max(0.0));
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let cur = clock.current_pos(true);
+                    let _ = notify_due_ui_frame(&frame_queue, cur, &mut last_notified_seq, &on_state);
+                    let remaining_pts = end_pts - cur;
+                    let q_empty = frame_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    if q_empty && remaining_pts <= 0.015 {
+                        break;
+                    }
+                    let wait_ms = ((remaining_pts.max(0.004) / clock.speed as f64) * 1000.0)
+                        .clamp(2.0, 6.0) as u64;
+                    match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                        Ok(PreviewCmd::Stop) => {
+                            stop_now = true;
+                            break;
+                        }
+                        Ok(PreviewCmd::Seek(secs)) => {
+                            pending_seek = Some(secs);
+                            break;
+                        }
+                        Ok(PreviewCmd::Pause | PreviewCmd::TogglePlay) => {
+                            let pos = clock.current_pos(true);
+                            clock.reset_at(pos);
+                            playing = false;
+                            clear_frame_queue(&frame_queue, &recycle_tx);
+                            if let Some(ref mut gpu) = opened.gpu {
+                                gpu.reset_staging_ring();
+                            }
+                            last_notified_seq = 0;
+                            clock.sync_to_shared(&shared, false, false);
+                            let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                            on_state();
+                            break;
+                        }
+                        Ok(PreviewCmd::SetSpeed(s)) => {
+                            clock.set_speed(s, true);
+                            clock.sync_to_shared(&shared, true, false);
+                            if !speed_allows_audio(clock.speed) {
+                                let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                            }
+                            on_state();
+                        }
+                        Ok(PreviewCmd::Play) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            stop_now = true;
+                            break;
+                        }
+                    }
+                }
+
+                if stop_now || stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Some(target_secs) = pending_seek {
+                    clear_frame_queue(&frame_queue, &recycle_tx);
+                    if let Some(ref mut gpu) = opened.gpu {
+                        gpu.reset_staging_ring();
+                    }
+                    last_notified_seq = 0;
+                    let clamped = if opened.duration_secs > 0.0 {
+                        target_secs.clamp(0.0, (opened.duration_secs - 0.05).max(0.0))
+                    } else {
+                        target_secs.max(0.0)
+                    };
+                    let audio_play = playing && speed_allows_audio(clock.speed);
+                    let _ = seek_reader_secs(&opened.reader, clamped);
+                    if let Ok(ReadFrameOutcome::Frame(frame)) = read_next_rgba_frame_into(
+                        &mut opened,
+                        PREVIEW_MAX_WIDTH,
+                        take_buf(&recycle_rx),
+                    ) {
+                        last_queued_pts = frame.pts_secs;
+                        clock.reset_at(frame.pts_secs);
+                        clock.sync_to_shared(&shared, playing, false);
+                        let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                            secs: frame.pts_secs,
+                            playing: audio_play,
+                        });
+                        enqueue_preview_frame(
+                            &shared,
+                            &frame_queue,
+                            &recycle_tx,
+                            frame,
+                            playing,
+                            false,
+                            Some(&on_state),
+                        );
+                    } else {
+                        let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                            secs: clamped,
+                            playing: audio_play,
+                        });
+                    }
+                    continue;
+                }
+                if !playing {
+                    continue;
+                }
+
                 playing = false;
                 finished = true;
-                let end_pos = opened.duration_secs.max(clock.current_pos(false));
-                clock.reset_at(end_pos);
+                clock.reset_at(end_pts);
                 clock.sync_to_shared(&shared, false, true);
                 let _ = audio_tx.send(PreviewAudioCmd::Pause);
-                on_frame();
+                on_state();
             }
             Err(err) => {
-                let mut g = shared.lock().unwrap();
+                let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
                 g.playing = false;
                 g.error = Some(format!("Ошибка декодирования кадра: {err:#}"));
+                drop(g);
                 let _ = audio_tx.send(PreviewAudioCmd::Pause);
-                on_frame();
+                on_state();
                 break;
             }
         }
     }
 
+    clear_frame_queue(&frame_queue, &recycle_tx);
     let _ = audio_tx.send(PreviewAudioCmd::Stop);
     // Explicitly drop IMFSourceReader BEFORE MfWorkerGuard calls MFShutdown/CoUninitialize.
     drop(opened);
@@ -1801,8 +3198,9 @@ fn open_wasapi_render_client() -> Result<(IAudioClient, IAudioRenderClient, u32)
         cbSize: 0,
     };
 
-    // 120 ms shared-mode render buffer with automatic Windows PCM/SRC conversion.
-    let buffer_duration_hns = 1_200_000i64;
+    // 150 ms shared-mode render buffer prevents underruns/crackling (including Bluetooth headsets)
+    // while `audio_heard_pts = last_submitted_end_pts - padding_secs` keeps A/V sync exact.
+    let buffer_duration_hns = 1_500_000i64;
     let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     unsafe {
         audio_client
@@ -1831,8 +3229,18 @@ fn open_wasapi_render_client() -> Result<(IAudioClient, IAudioRenderClient, u32)
     Ok((audio_client, render_client, buffer_frames))
 }
 
-fn read_audio_samples_f32(reader: &IMFSourceReader, dst: &mut VecDeque<f32>) -> Result<bool> {
+enum AudioReadOutcome {
+    Samples { pts_secs: f64, frames: usize },
+    Empty,
+    EndOfStream,
+}
+
+fn read_audio_samples_f32(
+    reader: &IMFSourceReader,
+    dst: &mut VecDeque<f32>,
+) -> Result<AudioReadOutcome> {
     let mut flags = 0u32;
+    let mut timestamp_hns = 0i64;
     let mut sample_opt = None;
     unsafe {
         reader
@@ -1841,16 +3249,16 @@ fn read_audio_samples_f32(reader: &IMFSourceReader, dst: &mut VecDeque<f32>) -> 
                 0,
                 None,
                 Some(&mut flags),
-                None,
+                Some(&mut timestamp_hns),
                 Some(&mut sample_opt),
             )
             .context("Audio IMFSourceReader::ReadSample failed")?;
     }
     if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-        return Ok(false);
+        return Ok(AudioReadOutcome::EndOfStream);
     }
     let Some(sample) = sample_opt else {
-        return Ok(true);
+        return Ok(AudioReadOutcome::Empty);
     };
     let buffer: IMFMediaBuffer = unsafe {
         sample
@@ -1864,19 +3272,30 @@ fn read_audio_samples_f32(reader: &IMFSourceReader, dst: &mut VecDeque<f32>) -> 
             .Lock(&mut data_ptr, None, Some(&mut cur_len))
             .context("Audio IMFMediaBuffer::Lock failed")?;
     }
+    let mut pushed_samples = 0usize;
     if !data_ptr.is_null() && cur_len >= 4 {
         let bytes = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, cur_len as usize) };
         for chunk in bytes.chunks_exact(4) {
             dst.push_back(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            pushed_samples += 1;
         }
     }
     unsafe {
         let _ = buffer.Unlock();
     }
-    Ok(true)
+    let frames = pushed_samples / (PREVIEW_AUDIO_CHANNELS as usize);
+    Ok(AudioReadOutcome::Samples {
+        pts_secs: (timestamp_hns.max(0) as f64) / 10_000_000.0,
+        frames,
+    })
 }
 
-fn stop_and_reset_wasapi(audio_client: &IAudioClient, started: &mut bool, queue: &mut VecDeque<f32>) {
+fn stop_and_reset_wasapi(
+    audio_client: &IAudioClient,
+    started: &mut bool,
+    queue: &mut VecDeque<f32>,
+    shared: &Arc<Mutex<SharedPreviewState>>,
+) {
     if *started {
         unsafe {
             let _ = audio_client.Stop();
@@ -1887,6 +3306,10 @@ fn stop_and_reset_wasapi(audio_client: &IAudioClient, started: &mut bool, queue:
         let _ = audio_client.Reset();
     }
     queue.clear();
+    shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .audio_clock_active = false;
 }
 
 fn run_preview_audio_thread(
@@ -1921,14 +3344,26 @@ fn run_preview_audio_thread(
     };
 
     {
-        shared.lock().unwrap().has_audio = true;
+        shared.lock().unwrap_or_else(|e| e.into_inner()).has_audio = true;
     }
     on_state();
 
-    let mut playing = true;
+    // Start paused until the video thread decodes frame 0 and sends `Seek { secs: frame0.pts, playing: true }`
+    // so both tracks launch from the exact same timestamp with zero initial A/V offset!
+    let mut playing = false;
     let mut eof = false;
     let mut wasapi_started = false;
     let mut pcm_queue: VecDeque<f32> = VecDeque::with_capacity(PREVIEW_AUDIO_RATE as usize);
+    let mut queue_head_pts: Option<f64> = None;
+    let mut last_submitted_end_pts: f64 = 0.0;
+    let mut seek_trim_target: Option<f64> = None;
+    // Monotonic EMA-smoothed WASAPI heard position to filter 10-15 ms GetCurrentPadding steps.
+    // Used ONLY for video clock estimation — never alters the continuous PCM stream.
+    let mut smoothed_heard_pts: Option<(f64, Instant)> = None;
+    let mut last_underrun_warn: Option<Instant> = None;
+
+    let channels = PREVIEW_AUDIO_CHANNELS as usize;
+    let sample_rate_f64 = PREVIEW_AUDIO_RATE as f64;
 
     while !stop_flag.load(Ordering::SeqCst) {
         let mut stop_now = false;
@@ -1937,28 +3372,33 @@ fn run_preview_audio_thread(
                       playing: &mut bool,
                       eof: &mut bool,
                       wasapi_started: &mut bool,
-                      pcm_queue: &mut VecDeque<f32>| match cmd {
+                      pcm_queue: &mut VecDeque<f32>,
+                      queue_head_pts: &mut Option<f64>,
+                      last_submitted_end_pts: &mut f64,
+                      seek_trim_target: &mut Option<f64>| match cmd {
             PreviewAudioCmd::Stop => *stop_now = true,
-            PreviewAudioCmd::Play => {
-                *playing = true;
-            }
             PreviewAudioCmd::Pause => {
                 *playing = false;
-                stop_and_reset_wasapi(&audio_client, wasapi_started, pcm_queue);
+                *queue_head_pts = None;
+                *seek_trim_target = None;
+                stop_and_reset_wasapi(&audio_client, wasapi_started, pcm_queue, &shared);
             }
             PreviewAudioCmd::Seek {
                 secs,
                 playing: want_play,
             } => {
-                stop_and_reset_wasapi(&audio_client, wasapi_started, pcm_queue);
+                stop_and_reset_wasapi(&audio_client, wasapi_started, pcm_queue, &shared);
                 let _ = seek_reader_secs(&reader, secs);
+                *queue_head_pts = None;
+                *last_submitted_end_pts = secs.max(0.0);
+                *seek_trim_target = Some(secs.max(0.0));
                 *eof = false;
                 *playing = want_play;
             }
         };
 
         if !playing || eof {
-            match cmd_rx.recv_timeout(Duration::from_millis(25)) {
+            match cmd_rx.recv_timeout(Duration::from_millis(12)) {
                 Ok(cmd) => handle(
                     cmd,
                     &mut stop_now,
@@ -1966,6 +3406,9 @@ fn run_preview_audio_thread(
                     &mut eof,
                     &mut wasapi_started,
                     &mut pcm_queue,
+                    &mut queue_head_pts,
+                    &mut last_submitted_end_pts,
+                    &mut seek_trim_target,
                 ),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1979,6 +3422,9 @@ fn run_preview_audio_thread(
                 &mut eof,
                 &mut wasapi_started,
                 &mut pcm_queue,
+                &mut queue_head_pts,
+                &mut last_submitted_end_pts,
+                &mut seek_trim_target,
             );
         }
         if stop_now || stop_flag.load(Ordering::SeqCst) {
@@ -1989,13 +3435,53 @@ fn run_preview_audio_thread(
         }
 
         let padding = unsafe { audio_client.GetCurrentPadding().unwrap_or(buffer_frames) };
+        if wasapi_started && padding == 0 {
+            if last_underrun_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                last_underrun_warn = Some(Instant::now());
+                warn!(
+                    buffer_frames,
+                    pcm_queue_frames = pcm_queue.len() / channels,
+                    "Preview WASAPI audio buffer underrun detected (padding == 0)"
+                );
+            }
+        }
         let avail_frames = buffer_frames.saturating_sub(padding);
-        let needed_samples = (avail_frames as usize) * (PREVIEW_AUDIO_CHANNELS as usize);
+        let needed_samples = (avail_frames as usize) * channels;
 
         while !eof && pcm_queue.len() < needed_samples {
             match read_audio_samples_f32(&reader, &mut pcm_queue) {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(AudioReadOutcome::Samples { pts_secs, frames }) => {
+                    if frames == 0 {
+                        continue;
+                    }
+                    if queue_head_pts.is_none() {
+                        queue_head_pts = Some(pts_secs);
+                    }
+                    // Trim any pre-roll AAC samples ONLY once right after Start/Seek (never mid-stream).
+                    if !wasapi_started {
+                        if let Some(target) = seek_trim_target {
+                            let head = queue_head_pts.unwrap_or(pts_secs);
+                            if head + (pcm_queue.len() / channels) as f64 / sample_rate_f64
+                                <= target + 0.001
+                            {
+                                pcm_queue.clear();
+                                queue_head_pts = None;
+                            } else {
+                                if head < target - 0.001 {
+                                    let skip_frames =
+                                        ((target - head) * sample_rate_f64).round() as usize;
+                                    let max_frames = pcm_queue.len() / channels;
+                                    let drop_f = skip_frames.min(max_frames);
+                                    pcm_queue.drain(0..drop_f * channels);
+                                    queue_head_pts = Some(head + drop_f as f64 / sample_rate_f64);
+                                }
+                                seek_trim_target = None;
+                            }
+                        }
+                    }
+                }
+                Ok(AudioReadOutcome::Empty) => {}
+                Ok(AudioReadOutcome::EndOfStream) => {
                     eof = true;
                     break;
                 }
@@ -2006,7 +3492,49 @@ fn run_preview_audio_thread(
             }
         }
 
-        let ready_frames = (pcm_queue.len() / PREVIEW_AUDIO_CHANNELS as usize) as u32;
+        // Wait for initial audio-start gap (e.g. a lossless-trimmed clip whose video keyframe
+        // begins earlier than the first audio sample) STRICTLY ONCE before starting WASAPI!
+        // Once `wasapi_started == true`, NEVER stop, pause, or reset WASAPI mid-stream.
+        if !wasapi_started {
+            if let Some(head_pts) = queue_head_pts {
+                let cur_video_pos = {
+                    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.playing && !g.finished {
+                        g.base_pos
+                            + g.start_instant.elapsed().as_secs_f64()
+                                * (g.playback_speed as f64)
+                                * g.drift_rate_scale
+                    } else {
+                        g.base_pos
+                    }
+                };
+                if head_pts > cur_video_pos + 0.045 {
+                    let wait_ms =
+                        ((head_pts - cur_video_pos - 0.010) * 1000.0).clamp(2.0, 10.0) as u64;
+                    match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                        Ok(cmd) => handle(
+                            cmd,
+                            &mut stop_now,
+                            &mut playing,
+                            &mut eof,
+                            &mut wasapi_started,
+                            &mut pcm_queue,
+                            &mut queue_head_pts,
+                            &mut last_submitted_end_pts,
+                            &mut seek_trim_target,
+                        ),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    if stop_now || stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let ready_frames = (pcm_queue.len() / channels) as u32;
         let to_write = avail_frames.min(ready_frames);
         if to_write > 0 {
             let gain = if muted.load(Ordering::Relaxed) {
@@ -2015,16 +3543,26 @@ fn run_preview_audio_thread(
                 f32::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
             };
             if let Ok(dst_ptr) = unsafe { render_client.GetBuffer(to_write) } {
-                let sample_count = (to_write as usize) * (PREVIEW_AUDIO_CHANNELS as usize);
+                let sample_count = (to_write as usize) * channels;
                 let dst_slice =
                     unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, sample_count) };
                 for slot in dst_slice.iter_mut() {
                     let s = pcm_queue.pop_front().unwrap_or(0.0);
-                    *slot = (s * gain).clamp(-1.0, 1.0);
+                    *slot = if s.is_finite() {
+                        (s * gain).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
                 unsafe {
                     let _ = render_client.ReleaseBuffer(to_write, 0);
                 }
+                let dur_written = to_write as f64 / sample_rate_f64;
+                let head = queue_head_pts.unwrap_or(last_submitted_end_pts);
+                let new_head = head + dur_written;
+                queue_head_pts = Some(new_head);
+                last_submitted_end_pts = new_head;
+
                 if !wasapi_started {
                     if unsafe { audio_client.Start() }.is_ok() {
                         wasapi_started = true;
@@ -2033,7 +3571,39 @@ fn run_preview_audio_thread(
             }
         }
 
-        match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+        // Reset EMA audio clock whenever WASAPI stops/resets on Pause or Seek.
+        if !wasapi_started {
+            smoothed_heard_pts = None;
+        }
+
+        // Publish EMA-smoothed live WASAPI playback position (filtering 10–15 ms hardware
+        // `GetCurrentPadding()` staircase steps against monotonic `Instant`).
+        if wasapi_started {
+            let cur_padding = unsafe { audio_client.GetCurrentPadding().unwrap_or(0) };
+            let raw_heard =
+                (last_submitted_end_pts - (cur_padding as f64 / sample_rate_f64)).max(0.0);
+            let now = Instant::now();
+            let filtered_heard = match smoothed_heard_pts {
+                Some((prev_pts, prev_t)) => {
+                    let dt = now.duration_since(prev_t).as_secs_f64().clamp(0.0, 0.25);
+                    let predicted = prev_pts + dt;
+                    let err = raw_heard - predicted;
+                    if err.abs() > 0.120 {
+                        raw_heard
+                    } else {
+                        (predicted + err * 0.08).max(prev_pts)
+                    }
+                }
+                None => raw_heard,
+            };
+            smoothed_heard_pts = Some((filtered_heard, now));
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.audio_clock_active = true;
+            g.audio_heard_pts = filtered_heard;
+            g.audio_heard_at = now;
+        }
+
+        match cmd_rx.recv_timeout(Duration::from_millis(5)) {
             Ok(cmd) => handle(
                 cmd,
                 &mut stop_now,
@@ -2041,13 +3611,16 @@ fn run_preview_audio_thread(
                 &mut eof,
                 &mut wasapi_started,
                 &mut pcm_queue,
+                &mut queue_head_pts,
+                &mut last_submitted_end_pts,
+                &mut seek_trim_target,
             ),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    stop_and_reset_wasapi(&audio_client, &mut wasapi_started, &mut pcm_queue);
+    stop_and_reset_wasapi(&audio_client, &mut wasapi_started, &mut pcm_queue, &shared);
     drop(render_client);
     drop(audio_client);
     drop(reader);

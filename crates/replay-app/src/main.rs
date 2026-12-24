@@ -826,51 +826,113 @@ fn run_headless_regression_test(
 fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
     use replay_media::VideoPreviewPlayer;
 
-    info!(path = %path.display(), "Running headless VideoPreviewPlayer timing test (1.0x / 0.5x / 2.0x)");
+    info!(path = %path.display(), "Running headless VideoPreviewPlayer timing benchmark (1.0x / 0.5x / 2.0x)");
     for speed in [1.0f32, 0.5, 2.0] {
+        // Keep WASAPI audio active (at volume 0.0 so test is silent) to measure real A/V sync drift!
         let player = VideoPreviewPlayer::open(
             path.to_path_buf(),
             0.0,
-            true,
+            false,
             Arc::new(|| {}),
         );
         if (speed - 1.0).abs() >= 0.01 {
             player.set_speed(speed);
         }
         let start = Instant::now();
+        let mut last_drift_log = Instant::now();
         let mut drained_frames = 0u64;
-        let max_wait = Duration::from_secs(12);
+        let mut color_img_ms: Vec<f32> = Vec::with_capacity(512);
+        let mut tick_intervals_ms: Vec<f32> = Vec::with_capacity(512);
+        let mut last_tick = Instant::now();
+        let max_wait = Duration::from_secs(6);
+        let mut last_snap = player.snapshot();
         while start.elapsed() < max_wait {
+            let tick_dt = last_tick.elapsed().as_secs_f32() * 1000.0;
+            last_tick = Instant::now();
+            if drained_frames > 0 {
+                tick_intervals_ms.push(tick_dt);
+            }
             let snap = player.snapshot();
-            if player.drain_latest_frame(snap.position_secs, snap.playing).is_some() {
+            last_snap = snap.clone();
+            if let Some(frame) = player.drain_latest_frame(snap.position_secs, snap.playing) {
+                let t_ci = Instant::now();
+                let _img = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                color_img_ms.push(t_ci.elapsed().as_secs_f32() * 1000.0);
                 drained_frames += 1;
+                player.recycle_buffer(frame.rgba);
+            }
+            if (speed - 1.0).abs() < 0.01 && last_drift_log.elapsed() >= Duration::from_secs(2) {
+                last_drift_log = Instant::now();
+                if let Some(drift_ms) = player.current_av_drift_ms() {
+                    info!(
+                        pos_secs = format_args!("{:.2}", snap.position_secs),
+                        av_drift_ms = format_args!("{:+.1}", drift_ms),
+                        "Live preview A/V drift sample"
+                    );
+                }
             }
             if let Some(err) = snap.error {
                 bail!("Preview error at {speed}x: {err}");
             }
             if snap.finished {
-                let wall = start.elapsed().as_secs_f64();
-                let expected = if snap.duration_secs > 0.0 {
-                    snap.duration_secs / speed as f64
-                } else {
-                    0.0
-                };
-                info!(
-                    speed = format_args!("{speed:.2}x"),
-                    clip_duration_secs = format_args!("{:.2}", snap.duration_secs),
-                    expected_wall_secs = format_args!("{:.2}", expected),
-                    actual_wall_secs = format_args!("{:.2}", wall),
-                    final_pos_secs = format_args!("{:.2}", snap.position_secs),
-                    rendered_frames = drained_frames,
-                    output_res = format_args!("{}x{}", snap.width, snap.height),
-                    has_audio = snap.has_audio,
-                    "Preview speed test completed"
-                );
                 break;
             }
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        {
+            let snap = last_snap;
+            let wall = start.elapsed().as_secs_f64();
+            let perf = player.perf_report();
+            let (ci_avg, ci_p95, ci_max) = summarize_f32_ms(&color_img_ms);
+            let (ti_avg, ti_p95, ti_max) = summarize_f32_ms(&tick_intervals_ms);
+            info!(
+                speed = format_args!("{speed:.2}x"),
+                hw_decode = perf.hw_decode_active,
+                gpu_convert = perf.gpu_convert_active,
+                src_res = format_args!("{}x{}", perf.src_width, perf.src_height),
+                out_res = format_args!("{}x{}", perf.out_width, perf.out_height),
+                clip_dur = format_args!("{:.2}s", snap.duration_secs),
+                pos_reached = format_args!("{:.2}s", snap.position_secs),
+                wall = format_args!("{:.2}s", wall),
+                eff_fps = format_args!("{:.1}", drained_frames as f64 / wall.max(0.01)),
+                rendered = drained_frames,
+                dropped_late = perf.dropped_late,
+                dropped_paced = perf.dropped_paced,
+                dropped_queue = perf.dropped_queue,
+                read_sample_ms = format_args!(
+                    "avg={:.2} p95={:.2} max={:.2}",
+                    perf.read_sample.avg_ms, perf.read_sample.p95_ms, perf.read_sample.max_ms
+                ),
+                convert_rgba_ms = format_args!(
+                    "avg={:.2} p95={:.2} max={:.2}",
+                    perf.convert_rgba.avg_ms, perf.convert_rgba.p95_ms, perf.convert_rgba.max_ms
+                ),
+                color_image_ms = format_args!("avg={ci_avg:.2} p95={ci_p95:.2} max={ci_max:.2}"),
+                tick_interval_ms = format_args!("avg={ti_avg:.2} p95={ti_p95:.2} max={ti_max:.2}"),
+                av_drift_ms = format_args!(
+                    "avg={:+.1} max_abs={:.1} (n={})",
+                    perf.av_drift_avg_ms, perf.av_drift_max_abs_ms, perf.av_drift_samples
+                ),
+                "Preview benchmark completed"
+            );
         }
         drop(player);
     }
     Ok(())
+}
+
+fn summarize_f32_ms(samples: &[f32]) -> (f64, f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut s = samples.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let avg = s.iter().map(|&v| v as f64).sum::<f64>() / s.len() as f64;
+    let p95_idx = ((s.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(s.len() - 1);
+    (avg, s[p95_idx] as f64, *s.last().unwrap_or(&0.0) as f64)
 }
