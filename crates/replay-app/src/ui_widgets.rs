@@ -754,6 +754,7 @@ pub enum MiniIcon {
     External,
     Scissors { active: bool },
     Compress,
+    Camera,
 }
 
 pub fn mini_icon_button(ui: &mut egui::Ui, icon: MiniIcon, tooltip: &str) -> egui::Response {
@@ -948,6 +949,20 @@ pub fn draw_mini_icon(p: &egui::Painter, c: Pos2, icon: MiniIcon, color: Color32
             p.line_segment([Pos2::new(c.x + 5.8, c.y), Pos2::new(c.x + 2.0, c.y)], st);
             p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x + 3.9, c.y - 2.3)], st);
             p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x + 3.9, c.y + 2.3)], st);
+        }
+        MiniIcon::Camera => {
+            // Crisp minimalist camera outline for "Сохранить кадр (PNG)"
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - 6.0, c.y - 2.6),
+                Pos2::new(c.x + 6.0, c.y + 4.8),
+            );
+            p.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Middle);
+            // Top viewfinder hump
+            p.line_segment([Pos2::new(c.x - 2.6, c.y - 2.6), Pos2::new(c.x - 1.6, c.y - 4.8)], st);
+            p.line_segment([Pos2::new(c.x - 1.6, c.y - 4.8), Pos2::new(c.x + 1.6, c.y - 4.8)], st);
+            p.line_segment([Pos2::new(c.x + 1.6, c.y - 4.8), Pos2::new(c.x + 2.6, c.y - 2.6)], st);
+            // Lens circle
+            p.circle_stroke(Pos2::new(c.x, c.y + 1.1), 2.3, st);
         }
     }
 }

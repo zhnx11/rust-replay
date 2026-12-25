@@ -13,8 +13,9 @@ pub mod preview;
 pub use audio_encoder::AacEncoder;
 #[cfg(target_os = "windows")]
 pub use clip_ops::{
-    ClipOpResult, CompressMode, CompressPlan, CompressRequest, TrimRequest, compress_clip,
-    compute_compress_plan, trim_clip_lossless, unique_sibling_path,
+    AudioMixSettings, ClipOpResult, CompressBackend, CompressMode, CompressPlan, CompressRequest,
+    TrimRequest, compress_clip, compress_clip_legacy_for_benchmark, compute_compress_plan,
+    detect_ffmpeg_svtav1_path, trim_clip_lossless, unique_sibling_path,
 };
 #[cfg(target_os = "windows")]
 pub use encoder::{
@@ -30,5 +31,5 @@ pub use muxer::{
 pub use preview::{
     MetricSummary, PreviewFrame, PreviewFramePayload, PreviewPerfReport, PreviewStateSnapshot,
     ReadyThumbnail, SHARED_VRAM_SLOTS, SharedAdapterLuid, SharedSlotLease, ThumbnailService,
-    VideoPreviewPlayer,
+    VideoPreviewPlayer, extract_clip_waveform, save_clip_frame_png,
 };

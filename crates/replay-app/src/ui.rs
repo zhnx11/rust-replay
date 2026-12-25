@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,16 +42,17 @@ use replay_core::{
     SavedReplayInfo, ScaleMode,
 };
 use replay_media::{
-    ClipOpResult, CompressMode, CompressRequest, Mp4ClipMeta, PreviewFramePayload, ThumbnailService,
-    TrimRequest, VideoPreviewPlayer, collect_mp4_files, compress_clip, compute_compress_plan,
-    peek_mp4_metadata, trim_clip_lossless, unique_sibling_path,
+    AudioMixSettings, ClipOpResult, CompressBackend, CompressMode, CompressRequest, Mp4ClipMeta,
+    PreviewFramePayload, ThumbnailService, TrimRequest, VideoPreviewPlayer, collect_mp4_files,
+    compress_clip, compute_compress_plan, detect_ffmpeg_svtav1_path, extract_clip_waveform,
+    peek_mp4_metadata, save_clip_frame_png, trim_clip_lossless, unique_sibling_path,
 };
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
 use crate::overlay::{OverlayAction, OverlayManager, ToastKind};
 use crate::platform::{
     apply_autostart, copy_file_to_clipboard, delete_file_to_recycle_bin, get_disk_space_bytes,
-    open_url_in_browser, parse_hotkey, play_save_sound,
+    open_url_in_browser, parse_hotkey, play_save_sound, trim_process_working_set,
 };
 use crate::updater::{
     AvailableUpdate, DownloadProgress, UpdateCheckOutcome, apply_staged_update_and_relaunch,
@@ -184,6 +185,9 @@ struct ActivePreview {
     player: VideoPreviewPlayer,
     texture: Option<egui::TextureHandle>,
     display_tex_info: Option<(egui::TextureId, Vec2)>,
+    waveform: Arc<Mutex<Option<Vec<f32>>>>,
+    waveform_cancel: Arc<AtomicBool>,
+    saving_frame: bool,
     trim_enabled: bool,
     trim_in: f64,
     trim_out: f64,
@@ -218,6 +222,11 @@ struct CompressModalState {
     src_width: u32,
     src_height: u32,
     has_audio: bool,
+    audio_track_count: u8,
+    game_volume: f32,
+    mic_volume: f32,
+    mic_muted: bool,
+    use_ffmpeg_svtav1: bool,
     preset: CompressPreset,
     use_target_size: bool,
     quality_pct: u32,
@@ -258,6 +267,7 @@ enum UiCommand {
         src_path: PathBuf,
         result: Result<ClipOpResult, String>,
     },
+    FrameSaved(Result<(PathBuf, u32, u32), String>),
     Exit,
 }
 
@@ -585,6 +595,7 @@ struct ReplayApp {
 
     // Window & transient feedback state
     window_visible: bool,
+    tray_idle_active: bool,
     is_restarting: bool,
     exiting: bool,
     ui_feedback: Option<(String, bool, Instant)>,
@@ -759,6 +770,7 @@ impl ReplayApp {
             save_menu_item,
             toggle_menu_item,
             window_visible: false,
+            tray_idle_active: false,
             is_restarting: false,
             exiting: false,
             ui_feedback: None,
@@ -886,12 +898,33 @@ impl ReplayApp {
                 format_bytes_human(clip.size_bytes)
             ),
         };
+        let waveform = Arc::new(Mutex::new(None));
+        let waveform_cancel = Arc::new(AtomicBool::new(false));
+        {
+            let wf_path = clip.path.clone();
+            let wf_slot = Arc::clone(&waveform);
+            let wf_cancel = Arc::clone(&waveform_cancel);
+            let wf_ctx = self.ctx.clone();
+            let _ = thread::Builder::new()
+                .name("clip-waveform".to_string())
+                .spawn(move || {
+                    if let Ok(bins) = extract_clip_waveform(&wf_path, 200, &wf_cancel) {
+                        if !wf_cancel.load(Ordering::Relaxed) && !bins.is_empty() {
+                            *wf_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(bins);
+                            wf_ctx.request_repaint();
+                        }
+                    }
+                });
+        }
         self.active_preview = Some(ActivePreview {
             clip,
             header_meta_line,
             player,
             texture: None,
             display_tex_info: None,
+            waveform,
+            waveform_cancel,
+            saving_frame: false,
             trim_enabled: false,
             trim_in: 0.0,
             trim_out: initial_out,
@@ -899,6 +932,52 @@ impl ReplayApp {
             active_trim_drag: None,
             telemetry: UiPreviewTelemetry::new(),
         });
+    }
+
+    fn start_save_frame_png(&mut self, clip_path: PathBuf, position_secs: f64) {
+        if let Some(ref mut active) = self.active_preview {
+            if active.saving_frame {
+                return;
+            }
+            active.saving_frame = true;
+        }
+        let total_s = position_secs.max(0.0).round() as u32;
+        let suffix = format!("_{:02}-{:02}", total_s / 60, total_s % 60);
+        let stem = clip_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "clip".to_string());
+        let parent = clip_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut dst_path = parent.join(format!("{stem}{suffix}.png"));
+        if dst_path.exists() {
+            for idx in 2..1000 {
+                let candidate = parent.join(format!("{stem}{suffix}_{idx}.png"));
+                if !candidate.exists() {
+                    dst_path = candidate;
+                    break;
+                }
+            }
+        }
+        let tx = self.cmd_tx.clone();
+        let ctx = self.ctx.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("clip-frame-png".to_string())
+            .spawn(move || {
+                let res = save_clip_frame_png(&clip_path, position_secs, &dst_path)
+                    .map(|(w, h)| (dst_path, w, h))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(UiCommand::FrameSaved(res));
+                ctx.request_repaint();
+            })
+        {
+            if let Some(ref mut active) = self.active_preview {
+                active.saving_frame = false;
+            }
+            self.set_feedback(format!("Не удалось запустить экспорт кадра: {err}"), true);
+        }
     }
 
     /// Deterministically cancels active clip jobs, stops preview/hotkeys/overlay/bridge/tray,
@@ -917,11 +996,38 @@ impl ReplayApp {
         self.engine.stop();
     }
 
-    /// Immediately stops the background `IMFSourceReader` thread and frees the preview texture.
+    /// Immediately stops the background `IMFSourceReader` thread, cancels waveform extraction,
+    /// and frees the preview texture.
     fn close_preview(&mut self) {
-        if self.active_preview.take().is_some() {
+        if let Some(active) = self.active_preview.take() {
+            active.waveform_cancel.store(true, Ordering::Relaxed);
             self.zero_copy_presenter.mark_slots_stale();
         }
+    }
+
+    /// Releases non-essential UI textures, preview decoder/waveform, modal state, and VRAM
+    /// interop slots when hiding the window into the system tray, then trims the Windows
+    /// process Working Set. Idempotent while hidden — runs strictly once per hide-to-tray.
+    /// The active capture `ReplayEngine` and `RingBuffer` stay untouched.
+    fn enter_tray_idle_mode(&mut self, gl: Option<&eframe::glow::Context>) {
+        if self.tray_idle_active {
+            return;
+        }
+        self.tray_idle_active = true;
+        self.close_preview();
+        self.compress_modal = None;
+        let cleared_thumbs = self.thumb_textures.len();
+        self.thumb_textures.clear();
+        self.thumb_service.clear_tracking();
+        let _ = self.thumb_service.poll_ready();
+        if let Some(gl) = gl {
+            self.zero_copy_presenter.release_clip_slots_if_stale(gl);
+        }
+        trim_process_working_set();
+        info!(
+            cleared_thumbs,
+            "Entered tray idle mode (released UI textures & trimmed working set)"
+        );
     }
 
     fn open_compress_modal(
@@ -933,19 +1039,22 @@ impl ReplayApp {
         trim_range: Option<(f64, f64)>,
     ) {
         let (mut w, mut h, mut dur) = (src_width, src_height, clip.duration_secs);
-        if w == 0 || h == 0 || dur <= 0.1 {
-            if let Some(meta) = peek_mp4_metadata(&clip.path) {
-                if w == 0 {
-                    w = meta.width;
-                }
-                if h == 0 {
-                    h = meta.height;
-                }
-                if dur <= 0.1 {
-                    dur = meta.duration_secs;
-                }
+        let mut audio_track_count = if has_audio { 1u8 } else { 0u8 };
+        if let Some(meta) = peek_mp4_metadata(&clip.path) {
+            if w == 0 {
+                w = meta.width;
+            }
+            if h == 0 {
+                h = meta.height;
+            }
+            if dur <= 0.1 {
+                dur = meta.duration_secs;
+            }
+            if meta.audio_track_count > 0 {
+                audio_track_count = meta.audio_track_count;
             }
         }
+        let has_audio = has_audio || audio_track_count > 0;
         if w == 0 {
             w = 1920;
         }
@@ -969,6 +1078,11 @@ impl ReplayApp {
             src_width: w,
             src_height: h,
             has_audio,
+            audio_track_count,
+            game_volume: 1.0,
+            mic_volume: 1.0,
+            mic_muted: false,
+            use_ffmpeg_svtav1: false,
             preset: CompressPreset::Balanced,
             use_target_size: false,
             quality_pct: 65,
@@ -1104,12 +1218,24 @@ impl ReplayApp {
             modal.has_audio,
             mode,
         );
+        let audio_mix = AudioMixSettings {
+            game_volume: modal.game_volume.clamp(0.0, 1.5),
+            mic_volume: modal.mic_volume.clamp(0.0, 1.5),
+            mic_muted: modal.mic_muted,
+        };
+        let backend = if modal.use_ffmpeg_svtav1 && detect_ffmpeg_svtav1_path().is_some() {
+            CompressBackend::FfmpegSvtAv1
+        } else {
+            CompressBackend::HardwareGpu
+        };
         let req = CompressRequest {
             src_path: src_path.clone(),
             dst_path,
             in_secs,
             out_secs,
             plan,
+            audio_mix,
+            backend,
         };
         let tx = self.cmd_tx.clone();
         let ctx_prog = self.ctx.clone();
@@ -1352,6 +1478,7 @@ impl ReplayApp {
                     self.available_windows = enumerate_windows();
                     self.refresh_library();
                     self.window_visible = true;
+                    self.tray_idle_active = false;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1618,6 +1745,27 @@ impl ReplayApp {
                                 }
                             }
                             self.set_feedback(format!("Ошибка обработки клипа: {err}"), true);
+                        }
+                    }
+                }
+                UiCommand::FrameSaved(res) => {
+                    if let Some(ref mut active) = self.active_preview {
+                        active.saving_frame = false;
+                    }
+                    match res {
+                        Ok((saved_path, w, h)) => {
+                            let fname = saved_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "frame.png".to_string());
+                            self.set_feedback(
+                                format!("Кадр сохранён: {fname} ({w}x{h})"),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to save full-resolution PNG frame");
+                            self.set_feedback(format!("Ошибка сохранения кадра: {err}"), true);
                         }
                     }
                 }
@@ -1930,16 +2078,17 @@ impl eframe::App for ReplayApp {
             }
         }
 
+        if !self.window_visible && !self.tray_idle_active && !self.exiting {
+            self.enter_tray_idle_mode(frame.gl().map(|v| &**v));
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) && !self.exiting {
             if self.active_config.minimize_to_tray_on_close {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.window_visible = false;
                 self.binding_hotkey = None;
-                self.close_preview();
-                if let Some(gl) = frame.gl() {
-                    self.zero_copy_presenter.release_clip_slots_if_stale(gl);
-                }
+                self.enter_tray_idle_mode(frame.gl().map(|v| &**v));
                 info!("Window hidden to system tray on close (X)");
             } else {
                 info!("Exiting application on close (X) per user setting");
@@ -1989,11 +2138,13 @@ impl eframe::App for ReplayApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.window_visible = false;
             self.binding_hotkey = None;
-            self.close_preview();
+            self.enter_tray_idle_mode(frame.gl().map(|v| &**v));
         }
 
         self.handle_hotkey_capture(&ctx);
-        self.poll_background_thumbnails(&ctx);
+        if self.window_visible {
+            self.poll_background_thumbnails(&ctx);
+        }
 
         if let Some(fresh_status) = self.engine.status_if_changed(&mut self.cached_status_ver) {
             self.cached_status = fresh_status;
@@ -3126,10 +3277,15 @@ impl ReplayApp {
         let mut delete_now = false;
         let mut copy_now = false;
         let mut open_compress_now = false;
+        let mut save_frame_now = false;
         let mut reveal_now = false;
         let mut external_now = false;
         let mut trim_save_req: Option<(f64, f64, bool)> = None;
         let job_busy = self.clip_job.is_some();
+        let saving_frame = self
+            .active_preview
+            .as_ref()
+            .is_some_and(|a| a.saving_frame);
 
         // Top preview header bar (reads `&active.clip` in-place with zero per-frame String/PathBuf clones)
         ui.horizontal(|ui| {
@@ -3211,6 +3367,23 @@ impl ReplayApp {
                     copy_now = true;
                 }
 
+                // Save current frame as full-resolution PNG
+                if ui
+                    .add_enabled_ui(!saving_frame, |ui| {
+                        preview_toolbar_button(
+                            ui,
+                            MiniIcon::Camera,
+                            if saving_frame { "PNG..." } else { "Кадр" },
+                            false,
+                            "Сохранить текущий кадр в PNG в полном разрешении рядом с клипом",
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    save_frame_now = true;
+                }
+
                 // Compress Clip button
                 if preview_toolbar_button(
                     ui,
@@ -3255,7 +3428,7 @@ impl ReplayApp {
         ui.add_space(10.0);
 
         // Video stage (reserving extra height when Trim timeline + action row are open)
-        let controls_reserve = if trim_enabled { 130.0 } else { 62.0 };
+        let controls_reserve = if trim_enabled { 142.0 } else { 70.0 };
         let stage_h = (ui.available_height() - controls_reserve).max(170.0);
         let stage_w = ui.available_width();
         let (stage_rect, stage_resp) =
@@ -3342,11 +3515,11 @@ impl ReplayApp {
                 let mut pos = snap.position_secs.clamp(0.0, total_dur);
 
                 if trim_enabled {
-                    // Interactive Trim In/Out range bar overlaid on timeline
+                    // Interactive Trim In/Out range bar overlaid on timeline with audio waveform
                     if let Some(ref mut active) = self.active_preview {
                         let track_w = ui.available_width();
                         let (track_rect, track_resp) =
-                            ui.allocate_exact_size(Vec2::new(track_w, 26.0), Sense::click_and_drag());
+                            ui.allocate_exact_size(Vec2::new(track_w, 34.0), Sense::click_and_drag());
                         let pad_x = 6.0;
                         let inner_left = track_rect.left() + pad_x;
                         let inner_w = (track_rect.width() - pad_x * 2.0).max(20.0);
@@ -3405,10 +3578,27 @@ impl ReplayApp {
                             active.active_trim_drag = None;
                         }
 
-                        // Paint trim track with dimmed edges, active range, handles, and playhead
+                        // Paint trim track with waveform bars, dimmed edges, active range, handles, and playhead
                         let tp = ui.painter();
                         let rail = track_rect.shrink2(Vec2::new(0.0, 2.0));
                         tp.rect_filled(rail, CornerRadius::same(5), BG_BASE);
+
+                        let wf_guard = active.waveform.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref peaks) = *wf_guard {
+                            paint_waveform_bars(
+                                tp,
+                                Rect::from_min_max(
+                                    Pos2::new(inner_left, rail.top() + 3.0),
+                                    Pos2::new(inner_left + inner_w, rail.bottom() - 3.0),
+                                ),
+                                peaks,
+                                None,
+                                Color32::from_rgba_unmultiplied(255, 165, 140, 115),
+                                Color32::from_rgba_unmultiplied(156, 163, 175, 95),
+                            );
+                        }
+                        drop(wf_guard);
+
                         tp.rect_stroke(
                             rail,
                             CornerRadius::same(5),
@@ -3627,15 +3817,97 @@ impl ReplayApp {
                         snap.has_audio && (snap.playback_speed - 1.0).abs() < 0.01;
                     let right_controls_w = if audio_at_normal_speed { 294.0 } else { 276.0 };
                     let slider_w = (ui.available_width() - right_controls_w).max(80.0);
-                    ui.style_mut().spacing.slider_width = slider_w;
-                    let seek_resp = ui.add(
-                        egui::Slider::new(&mut pos, 0.0..=total_dur)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    );
-                    if seek_resp.changed() {
-                        if let Some(ref active) = self.active_preview {
-                            active.player.seek(pos);
+                    if !trim_enabled {
+                        let (scrub_rect, scrub_resp) = ui.allocate_exact_size(
+                            Vec2::new(slider_w, 26.0),
+                            Sense::click_and_drag(),
+                        );
+                        if scrub_resp.clicked() || scrub_resp.dragged() {
+                            if let Some(pointer) = scrub_resp.interact_pointer_pos() {
+                                let frac = ((pointer.x - scrub_rect.left())
+                                    / scrub_rect.width().max(1.0))
+                                .clamp(0.0, 1.0) as f64;
+                                pos = frac * total_dur;
+                                if let Some(ref active) = self.active_preview {
+                                    active.player.seek(pos);
+                                }
+                            }
+                        }
+                        if ui.is_rect_visible(scrub_rect) {
+                            let sp = ui.painter();
+                            let rail = scrub_rect.shrink2(Vec2::new(0.0, 1.0));
+                            sp.rect_filled(rail, CornerRadius::same(5), BG_BASE);
+                            let frac = (pos / total_dur).clamp(0.0, 1.0) as f32;
+                            let play_x = rail.left() + rail.width() * frac;
+
+                            let has_wf = if let Some(ref active) = self.active_preview {
+                                let g = active.waveform.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(ref peaks) = *g {
+                                    paint_waveform_bars(
+                                        sp,
+                                        rail.shrink2(Vec2::new(4.0, 3.0)),
+                                        peaks,
+                                        Some(play_x),
+                                        ACCENT_BRAND,
+                                        Color32::from_rgba_unmultiplied(156, 163, 175, 85),
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !has_wf {
+                                // Clean horizontal progress line while waveform loads or clip has no audio
+                                let mid_y = rail.center().y;
+                                let bar_h = 4.0;
+                                let full_bar = Rect::from_min_max(
+                                    Pos2::new(rail.left() + 6.0, mid_y - bar_h * 0.5),
+                                    Pos2::new(rail.right() - 6.0, mid_y + bar_h * 0.5),
+                                );
+                                sp.rect_filled(full_bar, CornerRadius::same(2), BG_ELEVATED);
+                                let fill_x = full_bar.left() + full_bar.width() * frac;
+                                if fill_x > full_bar.left() + 1.0 {
+                                    sp.rect_filled(
+                                        Rect::from_min_max(
+                                            full_bar.min,
+                                            Pos2::new(fill_x, full_bar.bottom()),
+                                        ),
+                                        CornerRadius::same(2),
+                                        ACCENT_BRAND,
+                                    );
+                                }
+                            }
+                            sp.rect_stroke(
+                                rail,
+                                CornerRadius::same(5),
+                                Stroke::new(
+                                    1.0,
+                                    if scrub_resp.hovered() || scrub_resp.dragged() {
+                                        BORDER_HOVER
+                                    } else {
+                                        BORDER_SUBTLE
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            sp.line_segment(
+                                [Pos2::new(play_x, rail.top() + 1.0), Pos2::new(play_x, rail.bottom() - 1.0)],
+                                Stroke::new(2.0, Color32::WHITE),
+                            );
+                        }
+                    } else {
+                        ui.style_mut().spacing.slider_width = slider_w;
+                        let seek_resp = ui.add(
+                            egui::Slider::new(&mut pos, 0.0..=total_dur)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                        if seek_resp.changed() {
+                            if let Some(ref active) = self.active_preview {
+                                active.player.seek(pos);
+                            }
                         }
                     }
 
@@ -3750,6 +4022,11 @@ impl ReplayApp {
                 });
             });
 
+        if save_frame_now {
+            if let Some(path) = self.active_preview.as_ref().map(|a| a.clip.path.clone()) {
+                self.start_save_frame_png(path, snap.position_secs);
+            }
+        }
         if reveal_now {
             if let Some(ref active) = self.active_preview {
                 reveal_file_in_explorer(&active.clip.path);
@@ -4014,6 +4291,126 @@ impl ReplayApp {
                         format_clip_duration_tenths(trim_span),
                     );
                     if toggle_switch(ui, &mut modal.use_trim_range, &lbl, false).changed() {
+                        modal.finished_output = None;
+                    }
+                }
+
+                // Multi-track Audio Export Balance (shown automatically when clip has >= 2 audio tracks)
+                if modal.audio_track_count >= 2 {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(BG_SUBBAR)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Баланс звука при экспорте (2 дорожки)")
+                                    .family(semibold_family())
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Игра").size(11.5).color(TEXT_PRIMARY));
+                                ui.add_space(4.0);
+                                let mut game_pct = (modal.game_volume * 100.0).round() as u32;
+                                ui.style_mut().spacing.slider_width = 160.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut game_pct, 0..=150)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    )
+                                    .changed()
+                                {
+                                    modal.game_volume = game_pct as f32 / 100.0;
+                                    modal.finished_output = None;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{game_pct}%"))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                            });
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Микрофон").size(11.5).color(TEXT_PRIMARY));
+                                let mut mic_pct = if modal.mic_muted {
+                                    0u32
+                                } else {
+                                    (modal.mic_volume * 100.0).round() as u32
+                                };
+                                ui.style_mut().spacing.slider_width = 132.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut mic_pct, 0..=150)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    )
+                                    .changed()
+                                {
+                                    modal.mic_volume = mic_pct as f32 / 100.0;
+                                    modal.mic_muted = mic_pct == 0;
+                                    modal.finished_output = None;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if mini_icon_button(
+                                        ui,
+                                        MiniIcon::Mic {
+                                            muted: modal.mic_muted,
+                                        },
+                                        if modal.mic_muted {
+                                            "Включить микрофон в экспорте"
+                                        } else {
+                                            "Вырезать микрофон из сжатого клипа"
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        modal.mic_muted = !modal.mic_muted;
+                                        if !modal.mic_muted && modal.mic_volume <= 0.01 {
+                                            modal.mic_volume = 1.0;
+                                        }
+                                        modal.finished_output = None;
+                                    }
+                                    ui.label(
+                                        RichText::new(if modal.mic_muted {
+                                            "Выкл".to_string()
+                                        } else {
+                                            format!("{mic_pct}%")
+                                        })
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(if modal.mic_muted {
+                                            ACCENT_RED
+                                        } else {
+                                            TEXT_SECONDARY
+                                        }),
+                                    );
+                                });
+                            });
+                        });
+                }
+
+                // Optional Ultra-Quality CPU SVT-AV1 mode (shown ONLY if ffmpeg with libsvtav1 is installed)
+                if detect_ffmpeg_svtav1_path().is_some() {
+                    ui.add_space(10.0);
+                    if toggle_switch(
+                        ui,
+                        &mut modal.use_ffmpeg_svtav1,
+                        "Ультра-качество (SVT-AV1, CPU)",
+                        false,
+                    )
+                    .on_hover_text(
+                        "Использует найденный ffmpeg (libsvtav1) для максимальной чёткости на мегабайт (медленнее аппаратного GPU-сжатия)",
+                    )
+                    .changed()
+                    {
                         modal.finished_output = None;
                     }
                 }
@@ -6299,6 +6696,45 @@ fn scan_library_clips(
     games.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     (clips, games, total_bytes)
+}
+
+fn paint_waveform_bars(
+    painter: &egui::Painter,
+    rect: Rect,
+    peaks: &[f32],
+    playhead_x: Option<f32>,
+    played_color: Color32,
+    unplayed_color: Color32,
+) {
+    if peaks.is_empty() || rect.width() < 8.0 || rect.height() < 4.0 {
+        return;
+    }
+    let max_bars = ((rect.width() / 3.0).floor() as usize).clamp(16, peaks.len());
+    let step_w = rect.width() / max_bars as f32;
+    let bar_w = (step_w * 0.65).clamp(1.2, 3.0);
+    let mid_y = rect.center().y;
+    let half_h = rect.height() * 0.5;
+
+    for i in 0..max_bars {
+        let s0 = i * peaks.len() / max_bars;
+        let s1 = ((i + 1) * peaks.len() / max_bars).max(s0 + 1).min(peaks.len());
+        let peak = peaks[s0..s1]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+            .clamp(0.0, 1.0);
+        let h = (peak * half_h).max(1.2);
+        let cx = rect.left() + (i as f32 + 0.5) * step_w;
+        let col = match playhead_x {
+            Some(px) if cx <= px => played_color,
+            _ => unplayed_color,
+        };
+        let bar = Rect::from_min_max(
+            Pos2::new(cx - bar_w * 0.5, mid_y - h),
+            Pos2::new(cx + bar_w * 0.5, mid_y + h),
+        );
+        painter.rect_filled(bar, CornerRadius::same(1), col);
+    }
 }
 
 fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {

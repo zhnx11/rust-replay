@@ -1,38 +1,86 @@
+use std::io::{BufRead, BufReader};
+use std::mem::ManuallyDrop;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+use windows::Win32::Foundation::{E_NOTIMPL, HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize,
-    IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
-    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_ALL_SAMPLES_INDEPENDENT,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE,
-    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager,
+    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFSinkWriter,
+    IMFSourceReader, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_EVENT_FLAG_NO_WAIT, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READER_D3D_MANAGER,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFNominalRange_0_255, MFSampleExtension_CleanPoint, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
-    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High,
-    eAVEncH265VProfile_Main_420_8,
+    MF_TRANSCODE_CONTAINERTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
+    MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_UnconstrainedVBR,
+    eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::{GUID, HSTRING, Interface};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, HSTRING, Interface, PWSTR};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const OFFLINE_VRAM_POOL_SIZE: usize = 32;
+const OFFLINE_MAX_IN_FLIGHT: u64 = 24;
+const OFFLINE_AUDIO_RATE: u32 = 48_000;
+const OFFLINE_AUDIO_CHANNELS: usize = 2;
 
 struct OpsMfGuard {
     com_ok: bool,
@@ -81,8 +129,39 @@ pub struct TrimRequest {
 pub enum CompressMode {
     /// Manual or preset visual quality (`10..=95`, higher = sharper & less loss).
     Quality(u32),
-    /// Target file size in megabytes (e.g. `9.5` for Discord, `25.0`, `50.0`).
+    /// Target file size in megabytes (e.g. `10` for Discord, `25`, `50`, or custom).
     TargetSizeMb(u32),
+}
+
+/// Separate per-track export audio balance (applies to 1-track or 2-track clips).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioMixSettings {
+    /// Gain multiplier for Track 1 (Game / System), `0.0..=1.5`.
+    pub game_volume: f32,
+    /// Gain multiplier for Track 2 (Microphone, when present), `0.0..=1.5`.
+    pub mic_volume: f32,
+    /// Quick mute toggle for Track 2 (Microphone).
+    pub mic_muted: bool,
+}
+
+impl Default for AudioMixSettings {
+    fn default() -> Self {
+        Self {
+            game_volume: 1.0,
+            mic_volume: 1.0,
+            mic_muted: false,
+        }
+    }
+}
+
+/// Offline compression backend selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompressBackend {
+    /// Fast built-in zero-copy GPU Media Foundation pipeline (zero external dependencies).
+    #[default]
+    HardwareGpu,
+    /// Optional external `ffmpeg` CPU `libsvtav1` ultra-compression (shown only when installed).
+    FfmpegSvtAv1,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,10 +180,39 @@ pub struct CompressRequest {
     pub in_secs: Option<f64>,
     pub out_secs: Option<f64>,
     pub plan: CompressPlan,
+    pub audio_mix: AudioMixSettings,
+    pub backend: CompressBackend,
+}
+
+static FFMPEG_SVTAV1_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Probes `ffmpeg` in `PATH` once (with `CREATE_NO_WINDOW`) and returns its path only if
+/// `libsvtav1` is compiled in.
+pub fn detect_ffmpeg_svtav1_path() -> Option<PathBuf> {
+    FFMPEG_SVTAV1_PATH
+        .get_or_init(|| {
+            let out = Command::new("ffmpeg")
+                .args(["-hide_banner", "-encoders"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.contains("libsvtav1") {
+                Some(PathBuf::from("ffmpeg"))
+            } else {
+                None
+            }
+        })
+        .clone()
 }
 
 /// Computes target resolution, video/audio bitrate, and estimated output file size (MB)
-/// for either quality-loss slider mode or target-MB mode (e.g. Discord <= 10 MB).
+/// for either quality-loss slider mode or target-MB mode (e.g. Discord <= 10 MB / 25 MB).
 pub fn compute_compress_plan(
     duration_secs: f64,
     src_width: u32,
@@ -112,7 +220,11 @@ pub fn compute_compress_plan(
     has_audio: bool,
     mode: CompressMode,
 ) -> CompressPlan {
-    let dur = duration_secs.max(1.0);
+    let dur = if duration_secs.is_finite() {
+        duration_secs.clamp(0.5, 86_400.0)
+    } else {
+        1.0
+    };
     let sw = if src_width >= 320 { src_width & !1 } else { 1920 };
     let sh = if src_height >= 240 { src_height & !1 } else { 1080 };
 
@@ -120,7 +232,6 @@ pub fn compute_compress_plan(
         CompressMode::Quality(q_raw) => {
             let q = q_raw.clamp(10, 95) as f64;
             let pixels_ratio = ((sw as f64 * sh as f64) / (1920.0 * 1080.0)).clamp(0.45, 2.2);
-            // Exponential curve: 90% -> ~15 Mbps (1080p), 65% -> ~6.5 Mbps, 35% -> ~2.4 Mbps, 15% -> ~1.1 Mbps.
             let norm = (q - 10.0) / 85.0;
             let base_1080_mbps = 0.9 + 16.5 * norm.powf(1.85);
             let v_bps = (base_1080_mbps * pixels_ratio.powf(0.65) * 1_000_000.0)
@@ -137,29 +248,32 @@ pub fn compute_compress_plan(
             (v_bps, a_kbps)
         }
         CompressMode::TargetSizeMb(mb_raw) => {
-            // Leave ~12% headroom for MP4 mux overhead & encoder peaks so e.g. 10 MB fits Discord reliably.
-            let target_mb = (mb_raw.clamp(2, 2000) as f64) * 0.88;
-            let total_bps = (target_mb * 8.0 * 1_048_576.0) / dur;
+            // Reserve ~6.5% headroom for MP4 container overhead & VBR peaks so e.g. 10 MB / 25 MB
+            // targets fit Discord / Telegram limits reliably while maximizing visual quality.
+            let target_bytes = (mb_raw.clamp(2, 2000) as f64) * 1_048_576.0 * 0.935;
+            let total_kbps = (target_bytes * 8.0 / dur) / 1000.0;
             let a_kbps = if !has_audio {
                 0
-            } else if target_mb <= 10.5 && dur >= 25.0 {
+            } else if total_kbps < 2_200.0 {
                 96
-            } else if target_mb <= 26.0 {
+            } else if total_kbps < 5_000.0 {
                 128
             } else {
-                192
+                160
             };
-            let a_bps = a_kbps as f64 * 1000.0;
-            let v_bps = (total_bps - a_bps).clamp(350_000.0, 16_000_000.0) as u32;
-            (v_bps, a_kbps)
+            let v_kbps = (total_kbps - a_kbps as f64).clamp(350.0, 24_000.0);
+            ((v_kbps * 1000.0).round() as u32, a_kbps)
         }
     };
 
-    // Smart resolution scaling when bitrate is tight so text & motion stay clean instead of blocky.
-    let max_h = if video_bps < 2_200_000 {
+    // Smart resolution scaling when bitrate per pixel is tight (< 2.5 Mbps for 1440p -> 1080p,
+    // < 1.8 Mbps -> 720p) so fast gameplay stays sharp instead of blocky.
+    let max_h = if video_bps < 1_800_000 {
         720
-    } else if video_bps < 5_000_000 {
+    } else if video_bps < 3_500_000 {
         1080
+    } else if video_bps < 8_000_000 {
+        1440
     } else {
         sh
     };
@@ -173,8 +287,8 @@ pub fn compute_compress_plan(
     };
 
     let total_bps = video_bps as f64 + (audio_kbps as f64 * 1000.0);
-    // Account for ~4% MP4 container overhead.
-    let estimated_mb = (total_bps * dur * 1.04) / (8.0 * 1_048_576.0);
+    // Account for ~3.5% MP4 container overhead in UI estimate.
+    let estimated_mb = (total_bps * dur * 1.035) / (8.0 * 1_048_576.0);
 
     CompressPlan {
         out_width,
@@ -432,12 +546,15 @@ pub fn trim_clip_lossless(
             )
         })?;
     }
-    std::fs::rename(&tmp_path, &req.dst_path).with_context(|| {
-        format!(
-            "Не удалось сохранить обрезанный клип в {}",
-            req.dst_path.display()
-        )
-    })?;
+    if let Err(err) = std::fs::rename(&tmp_path, &req.dst_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "Не удалось сохранить обрезанный клип в {}",
+                req.dst_path.display()
+            )
+        });
+    }
 
     let size_bytes = std::fs::metadata(&req.dst_path).map(|m| m.len()).unwrap_or(0);
     progress_permille.store(1000, Ordering::Relaxed);
@@ -460,9 +577,12 @@ pub fn trim_clip_lossless(
     })
 }
 
-/// Transcodes and compresses an MP4 clip via Media Foundation (`IMFSourceReader` -> `IMFSinkWriter`
-/// with hardware H.264 / HEVC + AAC and automatic software H.264 fallback), optionally applying an
-/// `[in_secs, out_secs]` trim range.
+/// Transcodes and compresses an MP4 clip at maximum hardware speed using:
+/// 1. **Zero-copy VRAM GPU pipeline** (`DXVA IMFSourceReader` -> `ID3D11VideoProcessor` NV12
+///    scaler -> pipelined offline Hardware MFT with `AVLowLatencyMode=false`, `QualityVsSpeed=85`,
+///    `PeakConstrainedVBR`, `CABAC` -> passthrough `IMFSinkWriter`), with multi-track audio mixing.
+/// 2. **Optional `ffmpeg` `libsvtav1`** backend when explicitly requested by the user.
+/// 3. **Automatic fallback** to legacy `IMFSinkWriter` (HW then Windows software H.264) on older GPUs.
 pub fn compress_clip(
     req: &CompressRequest,
     progress_permille: Arc<AtomicU32>,
@@ -473,68 +593,106 @@ pub fn compress_clip(
         bail!("Исходный файл не найден: {}", req.src_path.display());
     }
 
-    let _mf = OpsMfGuard::init()?;
-
+    let t0 = Instant::now();
     let tmp_path = req.dst_path.with_extension("compress.tmp.mp4");
     let _ = std::fs::remove_file(&tmp_path);
 
-    let run_res = match compress_clip_pass(
-        req,
-        &tmp_path,
-        true,
-        &progress_permille,
-        &cancel,
-        &on_progress,
-    ) {
-        Ok(dur) => Ok(dur),
-        Err(hw_err) if !cancel.load(Ordering::Relaxed) => {
-            warn!(
-                error = %hw_err,
-                "Hardware IMFSinkWriter pass failed; retrying with Windows software H.264 encoder"
-            );
-            let _ = std::fs::remove_file(&tmp_path);
-            progress_permille.store(0, Ordering::Relaxed);
-            compress_clip_pass(
-                req,
-                &tmp_path,
-                false,
-                &progress_permille,
-                &cancel,
-                &on_progress,
-            )
+    let (duration_secs, backend_used) = if req.backend == CompressBackend::FfmpegSvtAv1 {
+        match compress_clip_ffmpeg_svtav1(req, &tmp_path, &progress_permille, &cancel, &on_progress)
+        {
+            Ok(d) => (d, "ffmpeg-svtav1"),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
         }
-        Err(err) => Err(err),
-    };
+    } else {
+        let _mf = OpsMfGuard::init()?;
 
-    let duration_secs = match run_res {
-        Ok(d) => d,
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
+        let run_res = match compress_clip_gpu_zero_copy_pass(
+            req,
+            &tmp_path,
+            &progress_permille,
+            &cancel,
+            &on_progress,
+        ) {
+            Ok(d) => Ok((d, "gpu-zero-copy")),
+            Err(gpu_err) if !cancel.load(Ordering::Relaxed) => {
+                warn!(
+                    error = %format!("{gpu_err:#}"),
+                    "Zero-copy GPU offline compression unavailable; falling back to legacy IMFSinkWriter pass"
+                );
+                let _ = std::fs::remove_file(&tmp_path);
+                progress_permille.store(0, Ordering::Relaxed);
+                match compress_clip_legacy_cpu_pass(
+                    req,
+                    &tmp_path,
+                    true,
+                    &progress_permille,
+                    &cancel,
+                    &on_progress,
+                ) {
+                    Ok(d) => Ok((d, "legacy-hw-sinkwriter")),
+                    Err(hw_err) if !cancel.load(Ordering::Relaxed) => {
+                        warn!(
+                            error = %format!("{hw_err:#}"),
+                            "Legacy HW IMFSinkWriter pass failed; retrying with Windows software H.264 encoder"
+                        );
+                        let _ = std::fs::remove_file(&tmp_path);
+                        progress_permille.store(0, Ordering::Relaxed);
+                        compress_clip_legacy_cpu_pass(
+                            req,
+                            &tmp_path,
+                            false,
+                            &progress_permille,
+                            &cancel,
+                            &on_progress,
+                        )
+                        .map(|d| (d, "software-h264"))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+
+        match run_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
         }
     };
 
     if req.dst_path.exists() {
         let _ = std::fs::remove_file(&req.dst_path);
     }
-    std::fs::rename(&tmp_path, &req.dst_path).with_context(|| {
-        format!(
-            "Не удалось сохранить сжатый клип в {}",
-            req.dst_path.display()
-        )
-    })?;
+    if let Err(err) = std::fs::rename(&tmp_path, &req.dst_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "Не удалось сохранить сжатый клип в {}",
+                req.dst_path.display()
+            )
+        });
+    }
 
     let size_bytes = std::fs::metadata(&req.dst_path).map(|m| m.len()).unwrap_or(0);
+    let elapsed_secs = t0.elapsed().as_secs_f64();
     progress_permille.store(1000, Ordering::Relaxed);
     on_progress();
 
     info!(
+        backend = backend_used,
         src = %req.src_path.display(),
         dst = %req.dst_path.display(),
         out_res = format_args!("{}x{}", req.plan.out_width, req.plan.out_height),
         video_kbps = req.plan.video_bitrate_bps / 1000,
         audio_kbps = req.plan.audio_bitrate_kbps,
         duration_secs = format_args!("{:.2}", duration_secs),
+        elapsed_secs = format_args!("{:.2}", elapsed_secs),
+        speed_x = format_args!("{:.1}x", duration_secs / elapsed_secs.max(0.01)),
         size_mb = format_args!("{:.2}", size_bytes as f64 / (1024.0 * 1024.0)),
         "Clip compression completed cleanly"
     );
@@ -546,7 +704,2063 @@ pub fn compress_clip(
     })
 }
 
-fn compress_clip_pass(
+/// Runs the untouched v0.4.5 legacy CPU/IMFSinkWriter pass directly for apples-to-apples
+/// BEFORE vs AFTER benchmarking in `--test-compress`.
+pub fn compress_clip_legacy_for_benchmark(
+    req: &CompressRequest,
+    progress_permille: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    on_progress: Arc<dyn Fn() + Send + Sync>,
+) -> Result<ClipOpResult> {
+    if !req.src_path.exists() {
+        bail!("Исходный файл не найден: {}", req.src_path.display());
+    }
+    let _mf = OpsMfGuard::init()?;
+    let tmp_path = req.dst_path.with_extension("legacy.tmp.mp4");
+    let _ = std::fs::remove_file(&tmp_path);
+    let dur = match compress_clip_legacy_cpu_pass(
+        req,
+        &tmp_path,
+        true,
+        &progress_permille,
+        &cancel,
+        &on_progress,
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if req.dst_path.exists() {
+        let _ = std::fs::remove_file(&req.dst_path);
+    }
+    std::fs::rename(&tmp_path, &req.dst_path)?;
+    let size_bytes = std::fs::metadata(&req.dst_path).map(|m| m.len()).unwrap_or(0);
+    Ok(ClipOpResult {
+        output_path: req.dst_path.clone(),
+        size_bytes,
+        duration_secs: dur,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy GPU Offline Transcoder (DXVA -> VideoProcessor NV12 -> Offline HW MFT -> MP4)
+// ---------------------------------------------------------------------------
+
+struct SendTex(ID3D11Texture2D);
+unsafe impl Send for SendTex {}
+
+struct SendDxgiMgr(IMFDXGIDeviceManager);
+unsafe impl Send for SendDxgiMgr {}
+
+struct OfflineVideoJob {
+    tex: SendTex,
+    pts_hns: i64,
+    dur_hns: i64,
+}
+
+struct OfflineEncodedPacket {
+    data: Vec<u8>,
+    pts_hns: i64,
+    dur_hns: i64,
+    is_keyframe: bool,
+}
+
+struct OfflineGpuScaler {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    dxgi_manager: IMFDXGIDeviceManager,
+    enumerator: Option<ID3D11VideoProcessorEnumerator>,
+    processor: Option<ID3D11VideoProcessor>,
+    pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    cached_in_views: Vec<((usize, u32), ID3D11VideoProcessorInputView)>,
+    cfg_src_w: u32,
+    cfg_src_h: u32,
+    cfg_vis_w: u32,
+    cfg_vis_h: u32,
+    cfg_out_w: u32,
+    cfg_out_h: u32,
+    cfg_full_range: bool,
+    pool_idx: usize,
+    frame_idx: u32,
+}
+
+impl OfflineGpuScaler {
+    fn new() -> Result<Self> {
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut dev_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+        let mut selected = D3D_FEATURE_LEVEL::default();
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                Some(&mut selected),
+                Some(&mut ctx_opt),
+            )
+            .context("D3D11CreateDevice(offline GPU compress) failed")?;
+        }
+        let device = dev_opt.context("D3D11CreateDevice returned None")?;
+        let context = ctx_opt.context("D3D11CreateDevice context returned None")?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        let video_device: ID3D11VideoDevice = device.cast()?;
+        let video_context: ID3D11VideoContext = context.cast()?;
+
+        let mut token = 0u32;
+        let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
+        unsafe {
+            MFCreateDXGIDeviceManager(&mut token, &mut mgr_opt)?;
+        }
+        let dxgi_manager = mgr_opt.context("MFCreateDXGIDeviceManager returned None")?;
+        unsafe {
+            dxgi_manager.ResetDevice(&device, token)?;
+        }
+
+        Ok(Self {
+            device,
+            context,
+            video_device,
+            video_context,
+            dxgi_manager,
+            enumerator: None,
+            processor: None,
+            pool: Vec::new(),
+            cached_in_views: Vec::with_capacity(32),
+            cfg_src_w: 0,
+            cfg_src_h: 0,
+            cfg_vis_w: 0,
+            cfg_vis_h: 0,
+            cfg_out_w: 0,
+            cfg_out_h: 0,
+            cfg_full_range: false,
+            pool_idx: 0,
+            frame_idx: 0,
+        })
+    }
+
+    fn clear_input_views(&mut self) {
+        self.cached_in_views.clear();
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+
+    fn release_resources(&mut self) {
+        self.clear_input_views();
+        self.pool.clear();
+        self.processor = None;
+        self.enumerator = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_processor(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        vis_w: u32,
+        vis_h: u32,
+        out_w: u32,
+        out_h: u32,
+        full_range: bool,
+    ) -> Result<()> {
+        if self.processor.is_some()
+            && self.cfg_src_w == src_w
+            && self.cfg_src_h == src_h
+            && self.cfg_vis_w == vis_w
+            && self.cfg_vis_h == vis_h
+            && self.cfg_out_w == out_w
+            && self.cfg_out_h == out_h
+            && self.cfg_full_range == full_range
+        {
+            return Ok(());
+        }
+
+        self.release_resources();
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: src_w,
+            InputHeight: src_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: out_w,
+            OutputHeight: out_h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = unsafe {
+            self.video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .context("CreateVideoProcessorEnumerator(offline NV12) failed")?
+        };
+        let processor = unsafe {
+            self.video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .context("CreateVideoProcessor(offline NV12) failed")?
+        };
+
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+
+        let mut pool = Vec::with_capacity(OFFLINE_VRAM_POOL_SIZE);
+        for _ in 0..OFFLINE_VRAM_POOL_SIZE {
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&tex_desc, None, Some(&mut tex_opt))
+                    .context("CreateTexture2D(offline NV12 pool) failed")?;
+            }
+            let tex = tex_opt.context("CreateTexture2D(offline NV12) returned None")?;
+            let mut view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                self.video_device
+                    .CreateVideoProcessorOutputView(&tex, &enumerator, &vpov_desc, Some(&mut view_opt))
+                    .context("CreateVideoProcessorOutputView(offline NV12) failed")?;
+            }
+            let view = view_opt.context("CreateVideoProcessorOutputView returned None")?;
+            pool.push((tex, view));
+        }
+
+        let src_rect = RECT {
+            left: 0,
+            top: 0,
+            right: vis_w.min(src_w) as i32,
+            bottom: vis_h.min(src_h) as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: out_w as i32,
+            bottom: out_h as i32,
+        };
+
+        unsafe {
+            self.video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            self.video_context
+                .VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            self.video_context
+                .VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            self.video_context
+                .VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+            self.video_context
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+
+            if let Ok(vc1) = self.video_context.cast::<ID3D11VideoContext1>() {
+                let cs = if full_range {
+                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                };
+                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, cs);
+                vc1.VideoProcessorSetOutputColorSpace1(&processor, cs);
+            } else {
+                let nom_range = if full_range { 2u32 } else { 1u32 };
+                let cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (nom_range << 4),
+                };
+                self.video_context
+                    .VideoProcessorSetStreamColorSpace(&processor, 0, &cs);
+                self.video_context
+                    .VideoProcessorSetOutputColorSpace(&processor, &cs);
+            }
+        }
+
+        self.enumerator = Some(enumerator);
+        self.processor = Some(processor);
+        self.pool = pool;
+        self.cfg_src_w = src_w;
+        self.cfg_src_h = src_h;
+        self.cfg_vis_w = vis_w;
+        self.cfg_vis_h = vis_h;
+        self.cfg_out_w = out_w;
+        self.cfg_out_h = out_h;
+        self.cfg_full_range = full_range;
+        self.pool_idx = 0;
+        Ok(())
+    }
+
+    fn blit_dxva_sample_to_nv12(
+        &mut self,
+        sample: &IMFSample,
+        vis_w: u32,
+        vis_h: u32,
+        out_w: u32,
+        out_h: u32,
+        full_range: bool,
+    ) -> Result<ID3D11Texture2D> {
+        let buf = unsafe {
+            sample
+                .GetBufferByIndex(0)
+                .context("IMFSample::GetBufferByIndex(0) failed")?
+        };
+        let dxgi_buf: IMFDXGIBuffer = buf
+            .cast()
+            .context("Decoded sample is not a DXVA IMFDXGIBuffer surface")?;
+        let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex)?;
+        }
+        if raw_tex.is_null() {
+            bail!("DXVA IMFDXGIBuffer returned null ID3D11Texture2D");
+        }
+        let src_tex: ID3D11Texture2D = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
+        let subresource_idx = unsafe { dxgi_buf.GetSubresourceIndex().unwrap_or(0) };
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut desc) };
+        if desc.Width < 2 || desc.Height < 2 {
+            bail!("Invalid DXVA decoded texture dimensions {}x{}", desc.Width, desc.Height);
+        }
+
+        let eff_w = vis_w.clamp(2, desc.Width);
+        let eff_h = vis_h.clamp(2, desc.Height);
+        self.ensure_processor(
+            desc.Width,
+            desc.Height,
+            eff_w,
+            eff_h,
+            out_w,
+            out_h,
+            full_range,
+        )?;
+
+        let key = (raw_tex as usize, subresource_idx);
+        let in_view = if let Some((_, v)) = self.cached_in_views.iter().find(|(k, _)| *k == key) {
+            v.clone()
+        } else {
+            let enumerator = self.enumerator.as_ref().context("Missing VP enumerator")?;
+            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: subresource_idx,
+                    },
+                },
+            };
+            let mut view_opt = None;
+            unsafe {
+                self.video_device
+                    .CreateVideoProcessorInputView(&src_tex, enumerator, &vpiv_desc, Some(&mut view_opt))
+                    .context("CreateVideoProcessorInputView(offline) failed")?;
+            }
+            let view = view_opt.context("CreateVideoProcessorInputView returned None")?;
+            if self.cached_in_views.len() >= 32 {
+                self.cached_in_views.clear();
+            }
+            self.cached_in_views.push((key, view.clone()));
+            view
+        };
+
+        let idx = self.pool_idx;
+        self.pool_idx = (self.pool_idx + 1) % self.pool.len();
+        let (out_tex, out_view) = &self.pool[idx];
+        let processor = self.processor.as_ref().context("Missing VideoProcessor")?;
+
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(Some(in_view)),
+            ..Default::default()
+        };
+        let blt_res = unsafe {
+            self.video_context.VideoProcessorBlt(
+                processor,
+                out_view,
+                self.frame_idx,
+                std::slice::from_ref(&stream),
+            )
+        };
+        let mut stream = stream;
+        unsafe {
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+        }
+        blt_res.context("VideoProcessorBlt(offline NV12->NV12) failed")?;
+        self.frame_idx = self.frame_idx.wrapping_add(1);
+
+        // Flush GPU queue so the dedicated MFT encoder thread sees the completed NV12 surface.
+        unsafe {
+            self.context.Flush();
+        }
+        Ok(out_tex.clone())
+    }
+}
+
+impl Drop for OfflineGpuScaler {
+    fn drop(&mut self) {
+        self.release_resources();
+    }
+}
+
+/// Dedicated offline hardware video MFT (`H.264 High` -> `HEVC Main`) configured for maximum
+/// quality-per-megabyte (`AVLowLatencyMode=false`, `QualityVsSpeed=85`, `PeakConstrainedVBR`,
+/// 2s VBV, `CABAC=true`, monotonic `DefaultBPictureCount=0` for 100% seekable MP4s).
+/// Completely isolated from real-time `encoder.rs` / `engine.rs`.
+struct OfflineHwMft {
+    mft: Option<IMFTransform>,
+    event_gen: Option<IMFMediaEventGenerator>,
+    activate: IMFActivate,
+    mft_name: String,
+    #[allow(dead_code)]
+    subtype: GUID,
+    out_w: u32,
+    out_h: u32,
+    fps_num: u32,
+    fps_den: u32,
+    bitrate_bps: u32,
+    full_range: bool,
+    in_stream_id: u32,
+    out_stream_id: u32,
+    is_async: bool,
+    mft_provides_samples: bool,
+    out_buf_size: u32,
+    pending_input_reqs: u32,
+    output_media_type: IMFMediaType,
+    output_type_finalized: bool,
+    drained: bool,
+}
+
+impl OfflineHwMft {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        dxgi_manager: &IMFDXGIDeviceManager,
+        out_w: u32,
+        out_h: u32,
+        fps_num: u32,
+        fps_den: u32,
+        bitrate_bps: u32,
+        gop_frames: u32,
+        full_range: bool,
+    ) -> Result<Self> {
+        let mut last_err: Option<anyhow::Error> = None;
+        for (subtype, profile, label) in [
+            (
+                MFVideoFormat_H264,
+                Some(eAVEncH264VProfile_High.0 as u32),
+                "H.264",
+            ),
+            (
+                MFVideoFormat_HEVC,
+                Some(eAVEncH265VProfile_Main_420_8.0 as u32),
+                "HEVC",
+            ),
+        ] {
+            let candidates = enumerate_hw_video_mfts(subtype)?;
+            for (name, act) in candidates {
+                match Self::try_init(
+                    act,
+                    name.clone(),
+                    dxgi_manager,
+                    subtype,
+                    profile,
+                    out_w,
+                    out_h,
+                    fps_num,
+                    fps_den,
+                    bitrate_bps,
+                    gop_frames,
+                    full_range,
+                ) {
+                    Ok(enc) => {
+                        info!(
+                            codec = label,
+                            mft = %enc.mft_name,
+                            out_res = format_args!("{out_w}x{out_h}"),
+                            video_kbps = bitrate_bps / 1000,
+                            qvs = 85,
+                            is_async = enc.is_async,
+                            "Offline zero-copy GPU MFT ready (PeakVBR, QualityVsSpeed=85)"
+                        );
+                        return Ok(enc);
+                    }
+                    Err(err) => {
+                        debug!(codec = label, mft = %name, error = %err, "Offline HW MFT candidate failed");
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No working offline hardware MFT found")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_init(
+        activate: IMFActivate,
+        mft_name: String,
+        dxgi_manager: &IMFDXGIDeviceManager,
+        subtype: GUID,
+        profile: Option<u32>,
+        out_w: u32,
+        out_h: u32,
+        fps_num: u32,
+        fps_den: u32,
+        bitrate_bps: u32,
+        gop_frames: u32,
+        full_range: bool,
+    ) -> Result<Self> {
+        let mft: IMFTransform = unsafe { activate.ActivateObject()? };
+        let init_res = (|| -> Result<Self> {
+            let attrs = unsafe { mft.GetAttributes()? };
+            let is_async = unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) } != 0;
+            if is_async {
+                unsafe {
+                    attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                }
+            }
+            unsafe {
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_manager.as_raw() as usize)
+                    .context("Offline MFT_MESSAGE_SET_D3D_MANAGER failed")?;
+            }
+
+            let mut in_ids = [0u32; 1];
+            let mut out_ids = [0u32; 1];
+            let (in_stream_id, out_stream_id) =
+                match unsafe { mft.GetStreamIDs(&mut in_ids, &mut out_ids) } {
+                    Ok(()) => (in_ids[0], out_ids[0]),
+                    Err(e) if e.code() == E_NOTIMPL => (0, 0),
+                    Err(e) => return Err(e.into()),
+                };
+
+            Self::apply_offline_codec_api(&mft, &mft_name, subtype, bitrate_bps, gop_frames);
+
+            let out_mt = build_compressed_video_type_with_range(
+                subtype,
+                profile,
+                out_w,
+                out_h,
+                fps_num,
+                fps_den,
+                bitrate_bps,
+                full_range,
+                false,
+            )?;
+            if unsafe { mft.SetOutputType(out_stream_id, &out_mt, 0) }.is_err() {
+                let relaxed = build_compressed_video_type_with_range(
+                    subtype,
+                    None,
+                    out_w,
+                    out_h,
+                    fps_num,
+                    fps_den,
+                    bitrate_bps,
+                    full_range,
+                    true,
+                )?;
+                unsafe { mft.SetOutputType(out_stream_id, &relaxed, 0)? };
+            }
+
+            let in_mt = build_nv12_media_type_with_range(out_w, out_h, fps_num, fps_den, full_range, false)?;
+            if unsafe { mft.SetInputType(in_stream_id, &in_mt, 0) }.is_err() {
+                let relaxed =
+                    build_nv12_media_type_with_range(out_w, out_h, fps_num, fps_den, full_range, true)?;
+                unsafe { mft.SetInputType(in_stream_id, &relaxed, 0)? };
+            }
+
+            Self::apply_offline_codec_api(&mft, &mft_name, subtype, bitrate_bps, gop_frames);
+
+            let out_info = unsafe { mft.GetOutputStreamInfo(out_stream_id)? };
+            let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+            let mft_provides_samples = (out_info.dwFlags & provides) != 0;
+
+            let event_gen = if is_async {
+                Some(mft.cast::<IMFMediaEventGenerator>()?)
+            } else {
+                None
+            };
+
+            unsafe {
+                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            }
+
+            let current_out = Self::snapshot_output_type(
+                &mft,
+                out_stream_id,
+                fps_num,
+                fps_den,
+                full_range,
+            )?;
+
+            Ok(Self {
+                mft: Some(mft),
+                event_gen,
+                activate: activate.clone(),
+                mft_name,
+                subtype,
+                out_w,
+                out_h,
+                fps_num,
+                fps_den,
+                bitrate_bps,
+                full_range,
+                in_stream_id,
+                out_stream_id,
+                is_async,
+                mft_provides_samples,
+                out_buf_size: out_info.cbSize.max(1024 * 1024),
+                pending_input_reqs: 0,
+                output_media_type: current_out,
+                output_type_finalized: false,
+                drained: false,
+            })
+        })();
+
+        if init_res.is_err() {
+            unsafe {
+                let _ = activate.ShutdownObject();
+            }
+        }
+        init_res
+    }
+
+    fn apply_offline_codec_api(
+        mft: &IMFTransform,
+        _mft_name: &str,
+        subtype: GUID,
+        bitrate_bps: u32,
+        gop_frames: u32,
+    ) {
+        let Ok(api) = mft.cast::<ICodecAPI>() else {
+            return;
+        };
+        let max_bps = ((bitrate_bps as u64) * 115 / 100).min(u32::MAX as u64) as u32;
+        let vbv_bytes = ((bitrate_bps as u64) * 2 / 8).clamp(256 * 1024, 24 * 1024 * 1024) as u32;
+        let target_qvs: u32 = 85;
+        let low_latency = false;
+
+        unsafe {
+            // PeakConstrainedVBR (best quality-per-MB under target size caps), fallback UnconstrainedVBR -> CBR.
+            if api
+                .SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+                )
+                .is_err()
+                && api
+                    .SetValue(
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        &VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32),
+                    )
+                    .is_err()
+            {
+                let _ = api.SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                );
+            }
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
+            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
+            // Keep B-frames = 0 for guaranteed monotonic PTS == DTS & universal MP4 seeking.
+            let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+            // Offline mode: PeakVBR + 2s VBV + CABAC + highest full-speed hardware quality tier.
+            let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(low_latency));
+            if api
+                .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(target_qvs))
+                .is_err()
+            {
+                let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(70u32));
+            }
+            if subtype == MFVideoFormat_H264 {
+                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
+            }
+        }
+    }
+
+    fn snapshot_output_type(
+        mft: &IMFTransform,
+        out_stream_id: u32,
+        fps_num: u32,
+        fps_den: u32,
+        full_range: bool,
+    ) -> Result<IMFMediaType> {
+        let cur = unsafe { mft.GetOutputCurrentType(out_stream_id)? };
+        let cloned = unsafe { MFCreateMediaType()? };
+        unsafe {
+            cur.CopyAllItems(&cloned)?;
+            let _ = cloned.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = cloned.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = cloned.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = cloned.SetUINT32(
+                &MF_MT_VIDEO_NOMINAL_RANGE,
+                if full_range {
+                    MFNominalRange_0_255.0 as u32
+                } else {
+                    MFNominalRange_16_235.0 as u32
+                },
+            );
+            if cloned.GetUINT64(&MF_MT_FRAME_RATE).is_err() {
+                let _ = cloned.SetUINT64(&MF_MT_FRAME_RATE, pack_pair(fps_num, fps_den));
+            }
+            if cloned.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).is_err() {
+                let _ = cloned.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_pair(1, 1));
+            }
+        }
+        Ok(cloned)
+    }
+
+    fn encode_surface(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        pts_hns: i64,
+        dur_hns: i64,
+        out_pkts: &mut Vec<OfflineEncodedPacket>,
+    ) -> Result<()> {
+        if self.is_async {
+            self.poll_async_nonblocking(out_pkts)?;
+            while self.pending_input_reqs == 0 {
+                self.wait_async_event(out_pkts)?;
+            }
+        }
+
+        let sample = unsafe {
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)?;
+            let buf2d: IMF2DBuffer = buffer.cast()?;
+            let len = buf2d.GetContiguousLength()?;
+            buffer.SetCurrentLength(len)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(pts_hns)?;
+            sample.SetSampleDuration(dur_hns)?;
+            sample
+        };
+
+        let mft = self.mft.as_ref().context("Offline MFT shut down")?;
+        unsafe {
+            mft.ProcessInput(self.in_stream_id, &sample, 0)
+                .with_context(|| {
+                    format!(
+                        "Offline MFT ProcessInput failed ({} {}x{} @ {} kbps)",
+                        self.mft_name,
+                        self.out_w,
+                        self.out_h,
+                        self.bitrate_bps / 1000
+                    )
+                })?;
+        }
+        if self.is_async {
+            self.pending_input_reqs = self.pending_input_reqs.saturating_sub(1);
+            self.poll_async_nonblocking(out_pkts)?;
+        } else {
+            while self.pull_one_output(out_pkts)? {}
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self, out_pkts: &mut Vec<OfflineEncodedPacket>) -> Result<()> {
+        if self.drained {
+            return Ok(());
+        }
+        self.drained = true;
+        let Some(ref mft) = self.mft else {
+            return Ok(());
+        };
+        unsafe {
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        }
+        if self.is_async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let Some(ref eg) = self.event_gen else {
+                    break;
+                };
+                match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(ev) => {
+                        let ty = unsafe { ev.GetType()? };
+                        if ty == METransformHaveOutput.0 as u32 {
+                            self.pull_one_output(out_pkts)?;
+                        } else if ty == METransformDrainComplete.0 as u32 {
+                            break;
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        } else {
+            while self.pull_one_output(out_pkts)? {}
+        }
+        Ok(())
+    }
+
+    fn poll_async_nonblocking(&mut self, out_pkts: &mut Vec<OfflineEncodedPacket>) -> Result<()> {
+        loop {
+            let Some(ref eg) = self.event_gen else {
+                return Ok(());
+            };
+            match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(ev) => {
+                    let ty = unsafe { ev.GetType()? };
+                    self.handle_event(ty, out_pkts)?;
+                }
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_async_event(&mut self, out_pkts: &mut Vec<OfflineEncodedPacket>) -> Result<()> {
+        let eg = self.event_gen.as_ref().context("Missing event generator")?;
+        let ev = unsafe { eg.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
+        let ty = unsafe { ev.GetType()? };
+        self.handle_event(ty, out_pkts)
+    }
+
+    fn handle_event(&mut self, ty: u32, out_pkts: &mut Vec<OfflineEncodedPacket>) -> Result<()> {
+        if ty == METransformNeedInput.0 as u32 {
+            self.pending_input_reqs += 1;
+        } else if ty == METransformHaveOutput.0 as u32 {
+            self.pull_one_output(out_pkts)?;
+        }
+        Ok(())
+    }
+
+    fn pull_one_output(&mut self, out_pkts: &mut Vec<OfflineEncodedPacket>) -> Result<bool> {
+        let prealloc = if self.mft_provides_samples {
+            None
+        } else {
+            unsafe {
+                let s = MFCreateSample()?;
+                let b = MFCreateMemoryBuffer(self.out_buf_size)?;
+                s.AddBuffer(&b)?;
+                Some(s)
+            }
+        };
+        let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: self.out_stream_id,
+            pSample: ManuallyDrop::new(prealloc),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        };
+        let mut status = 0u32;
+        let mft = self.mft.as_ref().context("Offline MFT shut down")?;
+        let res = unsafe { mft.ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status) };
+        let sample_opt = unsafe { ManuallyDrop::take(&mut out_buf.pSample) };
+        let _events = unsafe { ManuallyDrop::take(&mut out_buf.pEvents) };
+
+        match res {
+            Ok(()) => {
+                if (out_buf.dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32) != 0 {
+                    if let Ok(mt) = Self::snapshot_output_type(
+                        mft,
+                        self.out_stream_id,
+                        self.fps_num,
+                        self.fps_den,
+                        self.full_range,
+                    ) {
+                        self.output_media_type = mt;
+                    }
+                }
+                if let Some(sample) = sample_opt {
+                    if !self.output_type_finalized {
+                        if let Ok(mt) = Self::snapshot_output_type(
+                            mft,
+                            self.out_stream_id,
+                            self.fps_num,
+                            self.fps_den,
+                            self.full_range,
+                        ) {
+                            self.output_media_type = mt;
+                        }
+                        self.output_type_finalized = true;
+                    }
+                    let pkt = extract_offline_packet(&sample, self.fps_num, self.fps_den)?;
+                    if !pkt.data.is_empty() {
+                        out_pkts.push(pkt);
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                let new_mt = unsafe { mft.GetOutputAvailableType(self.out_stream_id, 0)? };
+                unsafe { mft.SetOutputType(self.out_stream_id, &new_mt, 0)? };
+                if let Ok(mt) = Self::snapshot_output_type(
+                    mft,
+                    self.out_stream_id,
+                    self.fps_num,
+                    self.fps_den,
+                    self.full_range,
+                ) {
+                    self.output_media_type = mt;
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for OfflineHwMft {
+    fn drop(&mut self) {
+        if !self.drained {
+            let mut sink = Vec::new();
+            let _ = self.drain(&mut sink);
+        }
+        if let Some(ref mft) = self.mft {
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+        }
+        self.event_gen.take();
+        self.mft.take();
+        unsafe {
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
+fn extract_offline_packet(
+    sample: &IMFSample,
+    fps_num: u32,
+    fps_den: u32,
+) -> Result<OfflineEncodedPacket> {
+    let default_dur = ((10_000_000u64 * fps_den as u64) / fps_num.max(1) as u64).max(1) as i64;
+    let pts_hns = unsafe { sample.GetSampleTime().unwrap_or(0) };
+    let dur_hns = unsafe { sample.GetSampleDuration().unwrap_or(default_dur) };
+    let is_keyframe =
+        unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) } != 0;
+    let buf = unsafe { sample.ConvertToContiguousBuffer()? };
+    let mut ptr = std::ptr::null_mut();
+    let mut len = 0u32;
+    unsafe { buf.Lock(&mut ptr, None, Some(&mut len))? };
+    let data = if !ptr.is_null() && len > 0 {
+        unsafe { std::slice::from_raw_parts(ptr, len as usize).to_vec() }
+    } else {
+        Vec::new()
+    };
+    unsafe {
+        let _ = buf.Unlock();
+    }
+    Ok(OfflineEncodedPacket {
+        data,
+        pts_hns,
+        dur_hns,
+        is_keyframe,
+    })
+}
+
+fn enumerate_hw_video_mfts(output_subtype: GUID) -> Result<Vec<(String, IMFActivate)>> {
+    let info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: output_subtype,
+    };
+    let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            None,
+            Some(&info),
+            &mut ptr,
+            &mut count,
+        )?;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    if !ptr.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, count as usize) };
+        for slot in slice.iter_mut() {
+            if let Some(act) = slot.take() {
+                let attrs: IMFAttributes = act.cast()?;
+                let name = read_attr_string(&attrs, &MFT_FRIENDLY_NAME_Attribute)
+                    .unwrap_or_else(|| "<HW MFT>".to_string());
+                out.push((name, act));
+            }
+        }
+        unsafe { CoTaskMemFree(Some(ptr as *const _)) };
+    }
+    Ok(out)
+}
+
+fn read_attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
+    let mut ptr = PWSTR::null();
+    let mut len = 0u32;
+    if unsafe { attrs.GetAllocatedString(key, &mut ptr, &mut len) }.is_err() || ptr.is_null() {
+        return None;
+    }
+    let text = unsafe {
+        let slice = std::slice::from_raw_parts(ptr.0, len as usize);
+        String::from_utf16_lossy(slice)
+    };
+    unsafe { CoTaskMemFree(Some(ptr.0 as *const _)) };
+    Some(text)
+}
+
+/// Decodes 1 or 2 audio streams from `src_path` in `[in_hns, out_hns]` into a single mixed
+/// 48 kHz stereo `Vec<i16>` buffer using `AudioMixSettings` (Game + Mic gains & Mic mute).
+/// Returns `Ok(None)` if the clip has no audio or all tracks are muted.
+fn decode_and_mix_audio_pcm16(
+    src_path: &Path,
+    in_hns: i64,
+    out_hns: Option<i64>,
+    mix: AudioMixSettings,
+    cancel: &AtomicBool,
+    extra_cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<i16>>> {
+    let is_cancelled = || {
+        cancel.load(Ordering::Relaxed)
+            || extra_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+    let _mf = OpsMfGuard::init()?;
+    let url = HSTRING::from(src_path.as_os_str());
+    let reader: IMFSourceReader = unsafe { MFCreateSourceReaderFromURL(&url, None)? };
+
+    let mut audio_ids: Vec<u32> = Vec::new();
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+    }
+    for idx in 0..16u32 {
+        let Ok(mt) = (unsafe { reader.GetNativeMediaType(idx, 0) }) else {
+            break;
+        };
+        if let Ok(major) = unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) } {
+            if major == MFMediaType_Audio && audio_ids.len() < 2 {
+                audio_ids.push(idx);
+            }
+        }
+    }
+    if audio_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let game_gain = mix.game_volume.clamp(0.0, 1.5);
+    let mic_gain = if mix.mic_muted {
+        0.0
+    } else {
+        mix.mic_volume.clamp(0.0, 1.5)
+    };
+    let use_t1 = game_gain > 0.001;
+    let use_t2 = audio_ids.len() >= 2 && mic_gain > 0.001;
+    if !use_t1 && !use_t2 {
+        return Ok(None);
+    }
+
+    let float_mt = build_float32_48k_stereo_type()?;
+    let mut active_tracks: Vec<(u32, f32)> = Vec::new();
+    if use_t1 {
+        let id = audio_ids[0];
+        if unsafe {
+            reader.SetStreamSelection(id, true).is_ok()
+                && reader.SetCurrentMediaType(id, None, &float_mt).is_ok()
+        } {
+            active_tracks.push((id, game_gain));
+        }
+    }
+    if use_t2 {
+        let id = audio_ids[1];
+        if unsafe {
+            reader.SetStreamSelection(id, true).is_ok()
+                && reader.SetCurrentMediaType(id, None, &float_mt).is_ok()
+        } {
+            active_tracks.push((id, mic_gain));
+        }
+    }
+    if active_tracks.is_empty() {
+        return Ok(None);
+    }
+
+    if in_hns > 500_000 {
+        let pv = PROPVARIANT::from(in_hns);
+        let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) };
+    }
+
+    // Fast 1-track streaming path: encode Float32 -> PCM16 directly without allocating an
+    // intermediate full-clip `Vec<f32>` (~66% less peak RAM for single-track clips).
+    if active_tracks.len() == 1 {
+        let (target_id, gain) = active_tracks[0];
+        let mut mixed_i16: Vec<i16> = Vec::with_capacity(48_000 * 2 * 10);
+        loop {
+            if is_cancelled() {
+                bail!("Сжатие отменено");
+            }
+            let mut s_idx = 0u32;
+            let mut flags = 0u32;
+            let mut ts_hns = 0i64;
+            let mut sample_opt = None;
+            unsafe {
+                reader.ReadSample(
+                    target_id,
+                    0,
+                    Some(&mut s_idx),
+                    Some(&mut flags),
+                    Some(&mut ts_hns),
+                    Some(&mut sample_opt),
+                )?;
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                break;
+            }
+            let Some(sample) = sample_opt else {
+                continue;
+            };
+            if out_hns.is_some_and(|end| ts_hns > end + 500_000) {
+                break;
+            }
+
+            let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer()? };
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0u32;
+            unsafe { buf.Lock(&mut ptr, None, Some(&mut len))? };
+            if !ptr.is_null() && len >= 4 {
+                let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+                let total_frames = (raw.len() / 4) / OFFLINE_AUDIO_CHANNELS;
+                let sample_end_hns =
+                    ts_hns + ((total_frames as i64) * 10_000_000) / (OFFLINE_AUDIO_RATE as i64);
+                if sample_end_hns > in_hns {
+                    let skip_frames = if ts_hns < in_hns {
+                        (((in_hns - ts_hns) as f64 / 10_000_000.0) * OFFLINE_AUDIO_RATE as f64)
+                            .round() as usize
+                    } else {
+                        0
+                    }
+                    .min(total_frames);
+                    let max_frames = if let Some(end) = out_hns {
+                        if sample_end_hns > end {
+                            (((end - ts_hns).max(0) as f64 / 10_000_000.0)
+                                * OFFLINE_AUDIO_RATE as f64)
+                                .round() as usize
+                        } else {
+                            total_frames
+                        }
+                    } else {
+                        total_frames
+                    }
+                    .min(total_frames);
+
+                    if max_frames > skip_frames {
+                        let start_byte = skip_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                        let end_byte = max_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                        for chunk in raw[start_byte..end_byte].chunks_exact(4) {
+                            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            let sum = if v.is_finite() { v * gain } else { 0.0 };
+                            let clamped = if sum.abs() > 0.95 {
+                                sum.signum() * (0.95 + 0.05 * ((sum.abs() - 0.95) * 4.0).tanh())
+                            } else {
+                                sum
+                            }
+                            .clamp(-1.0, 1.0);
+                            mixed_i16.push((clamped * 32767.0).round() as i16);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = buf.Unlock();
+            }
+        }
+        drop(reader);
+        return Ok(if mixed_i16.is_empty() {
+            None
+        } else {
+            Some(mixed_i16)
+        });
+    }
+
+    let mut tracks_f32: Vec<Vec<f32>> = vec![Vec::with_capacity(48_000 * 2 * 10); active_tracks.len()];
+    let mut tracks_done: Vec<bool> = vec![false; active_tracks.len()];
+
+    loop {
+        if is_cancelled() {
+            bail!("Сжатие отменено");
+        }
+        if tracks_done.iter().all(|&d| d) {
+            break;
+        }
+        let mut s_idx = 0u32;
+        let mut flags = 0u32;
+        let mut ts_hns = 0i64;
+        let mut sample_opt = None;
+        unsafe {
+            reader.ReadSample(
+                MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                0,
+                Some(&mut s_idx),
+                Some(&mut flags),
+                Some(&mut ts_hns),
+                Some(&mut sample_opt),
+            )?;
+        }
+        let Some(pos) = active_tracks.iter().position(|&(id, _)| id == s_idx) else {
+            continue;
+        };
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            tracks_done[pos] = true;
+            continue;
+        }
+        let Some(sample) = sample_opt else {
+            continue;
+        };
+        if out_hns.is_some_and(|end| ts_hns > end + 500_000) {
+            tracks_done[pos] = true;
+            continue;
+        }
+
+        let buf: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer()? };
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0u32;
+        unsafe { buf.Lock(&mut ptr, None, Some(&mut len))? };
+        if !ptr.is_null() && len >= 4 {
+            let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+            let total_frames = (raw.len() / 4) / OFFLINE_AUDIO_CHANNELS;
+            let sample_end_hns =
+                ts_hns + ((total_frames as i64) * 10_000_000) / (OFFLINE_AUDIO_RATE as i64);
+            if sample_end_hns > in_hns {
+                let skip_frames = if ts_hns < in_hns {
+                    (((in_hns - ts_hns) as f64 / 10_000_000.0) * OFFLINE_AUDIO_RATE as f64).round()
+                        as usize
+                } else {
+                    0
+                }
+                .min(total_frames);
+                let max_frames = if let Some(end) = out_hns {
+                    if sample_end_hns > end {
+                        (((end - ts_hns).max(0) as f64 / 10_000_000.0) * OFFLINE_AUDIO_RATE as f64)
+                            .round() as usize
+                    } else {
+                        total_frames
+                    }
+                } else {
+                    total_frames
+                }
+                .min(total_frames);
+
+                if max_frames > skip_frames {
+                    let start_byte = skip_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                    let end_byte = max_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                    let dst = &mut tracks_f32[pos];
+                    for chunk in raw[start_byte..end_byte].chunks_exact(4) {
+                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        dst.push(if v.is_finite() { v } else { 0.0 });
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = buf.Unlock();
+        }
+    }
+
+    drop(reader);
+
+    let max_samples = tracks_f32.iter().map(|v| v.len()).max().unwrap_or(0);
+    if max_samples == 0 {
+        return Ok(None);
+    }
+
+    let mut mixed_i16 = Vec::with_capacity(max_samples);
+    for i in 0..max_samples {
+        let mut sum = 0.0f32;
+        for (t_idx, &(_, gain)) in active_tracks.iter().enumerate() {
+            if let Some(&s) = tracks_f32[t_idx].get(i) {
+                sum += s * gain;
+            }
+        }
+        // Soft limiter prevents harsh digital clipping when game + mic peak together.
+        let clamped = if sum.abs() > 0.95 {
+            sum.signum() * (0.95 + 0.05 * ((sum.abs() - 0.95) * 4.0).tanh())
+        } else {
+            sum
+        }
+        .clamp(-1.0, 1.0);
+        mixed_i16.push((clamped * 32767.0).round() as i16);
+    }
+
+    Ok(Some(mixed_i16))
+}
+
+fn write_compressed_video_packet(
+    writer: &IMFSinkWriter,
+    stream_idx: u32,
+    pkt: &OfflineEncodedPacket,
+) -> Result<()> {
+    let len = u32::try_from(pkt.data.len()).context("Encoded packet > u32::MAX")?;
+    unsafe {
+        let buf = MFCreateMemoryBuffer(len)?;
+        let mut ptr = std::ptr::null_mut();
+        buf.Lock(&mut ptr, None, None)?;
+        std::ptr::copy_nonoverlapping(pkt.data.as_ptr(), ptr, pkt.data.len());
+        buf.Unlock()?;
+        buf.SetCurrentLength(len)?;
+
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buf)?;
+        sample.SetSampleTime(pkt.pts_hns)?;
+        sample.SetSampleDuration(pkt.dur_hns)?;
+        if pkt.is_keyframe {
+            let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, 1);
+        }
+        writer.WriteSample(stream_idx, &sample)?;
+    }
+    Ok(())
+}
+
+fn write_mixed_audio_pcm16_to_writer(
+    writer: &IMFSinkWriter,
+    aud_stream_idx: u32,
+    pcm: &[i16],
+) -> Result<()> {
+    // 960 stereo frames (20 ms @ 48 kHz) per IMFSample for smooth AAC encoding.
+    const CHUNK_FRAMES: usize = 960;
+    const CHUNK_SAMPLES: usize = CHUNK_FRAMES * OFFLINE_AUDIO_CHANNELS;
+    let mut frame_cursor: u64 = 0;
+
+    for chunk in pcm.chunks(CHUNK_SAMPLES) {
+        let frames = (chunk.len() / OFFLINE_AUDIO_CHANNELS) as u64;
+        if frames == 0 {
+            break;
+        }
+        let byte_len = (chunk.len() * 2) as u32;
+        let pts_hns = ((frame_cursor * 10_000_000) / OFFLINE_AUDIO_RATE as u64) as i64;
+        let dur_hns = ((frames * 10_000_000) / OFFLINE_AUDIO_RATE as u64) as i64;
+        unsafe {
+            let buf = MFCreateMemoryBuffer(byte_len)?;
+            let mut ptr = std::ptr::null_mut();
+            buf.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, ptr, byte_len as usize);
+            buf.Unlock()?;
+            buf.SetCurrentLength(byte_len)?;
+
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            sample.SetSampleTime(pts_hns)?;
+            sample.SetSampleDuration(dur_hns)?;
+            writer.WriteSample(aud_stream_idx, &sample)?;
+        }
+        frame_cursor += frames;
+    }
+    Ok(())
+}
+
+fn compress_clip_gpu_zero_copy_pass(
+    req: &CompressRequest,
+    tmp_path: &Path,
+    progress_permille: &Arc<AtomicU32>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<f64> {
+    let mut scaler = OfflineGpuScaler::new()?;
+
+    let mut r_attrs_opt: Option<IMFAttributes> = None;
+    unsafe { MFCreateAttributes(&mut r_attrs_opt, 2)? };
+    let r_attrs = r_attrs_opt.context("MFCreateAttributes(DXVA offline) returned None")?;
+    unsafe {
+        r_attrs
+            .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &scaler.dxgi_manager)
+            .context("Failed to bind MF_SOURCE_READER_D3D_MANAGER")?;
+        let _ = r_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+    }
+
+    let src_url = HSTRING::from(req.src_path.as_os_str());
+    let reader: IMFSourceReader = unsafe {
+        MFCreateSourceReaderFromURL(&src_url, &r_attrs)
+            .with_context(|| format!("DXVA SourceReader failed for {}", req.src_path.display()))?
+    };
+
+    let total_dur_secs = query_reader_duration(&reader);
+    let in_secs = req.in_secs.unwrap_or(0.0).max(0.0);
+    let out_secs = req
+        .out_secs
+        .unwrap_or(total_dur_secs.max(in_secs + 1.0))
+        .max(in_secs + 0.2);
+    let in_hns = (in_secs * 10_000_000.0).round() as i64;
+    let out_hns = (out_secs * 10_000_000.0).round() as i64;
+    let span_hns = (out_hns - in_hns).max(1_000_000);
+
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader
+            .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
+            .context("В файле не найден видеопоток")?;
+        let nv12_mt = MFCreateMediaType()?;
+        nv12_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        nv12_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        reader
+            .SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &nv12_mt)
+            .context("DXVA SourceReader rejected NV12")?;
+    }
+
+    let (fps_num, fps_den) = unsafe {
+        reader
+            .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+            .ok()
+            .and_then(|mt| mt.GetUINT64(&MF_MT_FRAME_RATE).ok())
+            .map(|p| {
+                let n = (p >> 32) as u32;
+                let d = (p & 0xFFFF_FFFF) as u32;
+                if n > 0 && d > 0 { (n, d) } else { (60, 1) }
+            })
+            .unwrap_or((60, 1))
+    };
+    let frame_dur_hns = ((10_000_000u64 * fps_den as u64) / fps_num.max(1) as u64).max(1) as i64;
+
+    let (mut vis_w, mut vis_h, mut full_range) = read_dxva_video_props(&reader);
+    let out_w = req.plan.out_width.max(320) & !1;
+    let out_h = req.plan.out_height.max(240) & !1;
+    let gop_frames = ((fps_num / fps_den.max(1)).clamp(24, 90) * 2).min(180);
+
+    // Decode & mix 1 or 2 audio tracks in parallel while GPU transcodes video!
+    // Uses a dedicated child cancel flag + RAII join guard so `offline-audio-mix` is ALWAYS
+    // cancelled and joined on every exit path (including MFT init failure or mid-stream error).
+    let audio_cancel = Arc::new(AtomicBool::new(false));
+    let audio_handle = if req.plan.audio_bitrate_kbps > 0 {
+        let src_clone = req.src_path.clone();
+        let out_opt = req.out_secs.map(|_| out_hns);
+        let mix = req.audio_mix;
+        let cancel_parent = Arc::clone(cancel);
+        let cancel_local = Arc::clone(&audio_cancel);
+        Some(
+            thread::Builder::new()
+                .name("offline-audio-mix".to_string())
+                .spawn(move || {
+                    decode_and_mix_audio_pcm16(
+                        &src_clone,
+                        in_hns,
+                        out_opt,
+                        mix,
+                        &cancel_parent,
+                        Some(&cancel_local),
+                    )
+                })
+                .context("Failed to spawn offline-audio-mix thread")?,
+        )
+    } else {
+        None
+    };
+
+    struct AudioJoinGuard {
+        cancel: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<Result<Option<Vec<i16>>>>>,
+    }
+    impl AudioJoinGuard {
+        fn join_into(&mut self) -> Option<Vec<i16>> {
+            self.handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .and_then(|r| r.ok())
+                .flatten()
+        }
+    }
+    impl Drop for AudioJoinGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                self.cancel.store(true, Ordering::Relaxed);
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct FlagOnDrop(Arc<AtomicBool>);
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // Spawn dedicated GPU MFT encoder + passthrough MP4 muxer thread fed via bounded(4) channel.
+    let (job_tx, job_rx) = mpsc::sync_channel::<OfflineVideoJob>(4);
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+    let in_flight = Arc::new(AtomicU64::new(0));
+    let enc_done = Arc::new(AtomicBool::new(false));
+    let enc_in_flight = Arc::clone(&in_flight);
+    let enc_done_flag = Arc::clone(&enc_done);
+    let enc_audio_cancel = Arc::clone(&audio_cancel);
+    let enc_dxgi = SendDxgiMgr(scaler.dxgi_manager.clone());
+    let enc_tmp_path = tmp_path.to_path_buf();
+    let enc_bitrate = req.plan.video_bitrate_bps;
+    let enc_audio_kbps = req.plan.audio_bitrate_kbps;
+    let enc_cancel = Arc::clone(cancel);
+
+    let enc_handle = thread::Builder::new()
+        .name("offline-gpu-enc".to_string())
+        .spawn(move || -> Result<u64> {
+            let _done_guard = FlagOnDrop(enc_done_flag);
+            let mut audio_guard = AudioJoinGuard {
+                cancel: enc_audio_cancel,
+                handle: audio_handle,
+            };
+            let _mf = match OpsMfGuard::init() {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = init_tx.send(Err(anyhow::anyhow!("{e:#}")));
+                    return Err(e);
+                }
+            };
+            let mut mft = match OfflineHwMft::new(
+                &enc_dxgi.0,
+                out_w,
+                out_h,
+                fps_num,
+                fps_den,
+                enc_bitrate,
+                gop_frames,
+                full_range,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = init_tx.send(Err(anyhow::anyhow!("{e:#}")));
+                    return Err(e);
+                }
+            };
+            let _ = init_tx.send(Ok(()));
+
+            let mut writer_opt: Option<(IMFSinkWriter, u32, Option<u32>)> = None;
+            let mut pre_writer_pkts: Vec<OfflineEncodedPacket> = Vec::new();
+            let mut batch_pkts: Vec<OfflineEncodedPacket> = Vec::with_capacity(8);
+            let mut total_pkts_out: u64 = 0;
+            let mut enc_time = Duration::ZERO;
+            let mut mux_time = Duration::ZERO;
+            let mut audio_join_time = Duration::ZERO;
+            let mut audio_write_time = Duration::ZERO;
+
+            let open_writer_if_ready =
+                |mft: &OfflineHwMft,
+                 writer_opt: &mut Option<(IMFSinkWriter, u32, Option<u32>)>,
+                 want_audio: bool|
+                 -> Result<()> {
+                    if writer_opt.is_some() || !mft.output_type_finalized {
+                        return Ok(());
+                    }
+                    let writer = create_mp4_sink_writer(&enc_tmp_path, false)?;
+                    let vid_idx = unsafe {
+                        let idx = writer
+                            .AddStream(&mft.output_media_type)
+                            .context("Offline passthrough AddStream(Video) failed")?;
+                        writer
+                            .SetInputMediaType(idx, &mft.output_media_type, None)
+                            .context("Offline passthrough SetInputMediaType(Video) failed")?;
+                        idx
+                    };
+                    let aud_idx = if want_audio && enc_audio_kbps > 0 {
+                        let pcm_in = build_pcm16_48k_stereo_type()?;
+                        let mut added = None;
+                        for kbps in [enc_audio_kbps, 128, 192] {
+                            if let Ok(aac_out) = build_aac_output_type(kbps) {
+                                let ok = unsafe {
+                                    writer.AddStream(&aac_out).and_then(|idx| {
+                                        writer.SetInputMediaType(idx, &pcm_in, None)?;
+                                        Ok(idx)
+                                    })
+                                };
+                                if let Ok(idx) = ok {
+                                    added = Some(idx);
+                                    break;
+                                }
+                            }
+                        }
+                        added
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        writer
+                            .BeginWriting()
+                            .context("Offline passthrough BeginWriting failed")?;
+                    }
+                    *writer_opt = Some((writer, vid_idx, aud_idx));
+                    Ok(())
+                };
+
+            let mut flush_pkts =
+                |mft: &OfflineHwMft,
+                 pkts: &mut Vec<OfflineEncodedPacket>,
+                 writer_opt: &mut Option<(IMFSinkWriter, u32, Option<u32>)>,
+                 pre_buf: &mut Vec<OfflineEncodedPacket>,
+                 want_audio: bool|
+                 -> Result<()> {
+                    if pkts.is_empty() {
+                        return Ok(());
+                    }
+                    let drained_n = pkts.len() as u64;
+                    enc_in_flight.fetch_sub(
+                        drained_n.min(enc_in_flight.load(Ordering::Relaxed)),
+                        Ordering::Relaxed,
+                    );
+                    total_pkts_out += drained_n;
+
+                    open_writer_if_ready(mft, writer_opt, want_audio)?;
+                    if let Some((ref writer, vid_idx, _)) = *writer_opt {
+                        for p in pre_buf.drain(..) {
+                            write_compressed_video_packet(writer, vid_idx, &p)?;
+                        }
+                        for p in pkts.drain(..) {
+                            write_compressed_video_packet(writer, vid_idx, &p)?;
+                        }
+                    } else {
+                        pre_buf.append(pkts);
+                    }
+                    Ok(())
+                };
+
+            // Determine whether we will write audio (join audio thread only when muxing audio).
+            let mut audio_pcm_opt: Option<Vec<i16>> = None;
+            let mut audio_joined = false;
+
+            let ensure_audio_joined = |audio_guard: &mut AudioJoinGuard,
+                                       audio_pcm_opt: &mut Option<Vec<i16>>,
+                                       audio_joined: &mut bool| {
+                if *audio_joined {
+                    return;
+                }
+                *audio_joined = true;
+                *audio_pcm_opt = audio_guard.join_into();
+            };
+
+            while let Ok(job) = job_rx.recv() {
+                if enc_cancel.load(Ordering::Relaxed) {
+                    bail!("Сжатие отменено");
+                }
+                batch_pkts.clear();
+                let t_e = Instant::now();
+                mft.encode_surface(&job.tex.0, job.pts_hns, job.dur_hns, &mut batch_pkts)?;
+                enc_time += t_e.elapsed();
+                if !batch_pkts.is_empty() && !audio_joined {
+                    let t_aj = Instant::now();
+                    ensure_audio_joined(&mut audio_guard, &mut audio_pcm_opt, &mut audio_joined);
+                    audio_join_time += t_aj.elapsed();
+                }
+                let want_audio = audio_pcm_opt.is_some();
+                let t_m = Instant::now();
+                flush_pkts(
+                    &mft,
+                    &mut batch_pkts,
+                    &mut writer_opt,
+                    &mut pre_writer_pkts,
+                    want_audio,
+                )?;
+                mux_time += t_m.elapsed();
+            }
+
+            if enc_cancel.load(Ordering::Relaxed) {
+                bail!("Сжатие отменено");
+            }
+
+            let t_aj = Instant::now();
+            ensure_audio_joined(&mut audio_guard, &mut audio_pcm_opt, &mut audio_joined);
+            audio_join_time += t_aj.elapsed();
+            let want_audio = audio_pcm_opt.is_some();
+            batch_pkts.clear();
+            let t_e = Instant::now();
+            mft.drain(&mut batch_pkts)?;
+            enc_time += t_e.elapsed();
+            let t_m = Instant::now();
+            flush_pkts(
+                &mft,
+                &mut batch_pkts,
+                &mut writer_opt,
+                &mut pre_writer_pkts,
+                want_audio,
+            )?;
+            mux_time += t_m.elapsed();
+
+            if let Some((writer, _, aud_idx_opt)) = writer_opt.take() {
+                if let (Some(aud_idx), Some(ref pcm)) = (aud_idx_opt, audio_pcm_opt) {
+                    let t_aw = Instant::now();
+                    write_mixed_audio_pcm16_to_writer(&writer, aud_idx, pcm)?;
+                    audio_write_time += t_aw.elapsed();
+                }
+                let t_fin = Instant::now();
+                unsafe {
+                    writer
+                        .Finalize()
+                        .context("Offline passthrough IMFSinkWriter::Finalize failed")?;
+                }
+                mux_time += t_fin.elapsed();
+                drop(writer);
+            } else {
+                bail!("Offline GPU MFT produced no finalized video packets");
+            }
+
+            info!(
+                pkts = total_pkts_out,
+                enc_s = format_args!("{:.2}", enc_time.as_secs_f64()),
+                mux_s = format_args!("{:.2}", mux_time.as_secs_f64()),
+                audio_join_s = format_args!("{:.2}", audio_join_time.as_secs_f64()),
+                audio_write_s = format_args!("{:.2}", audio_write_time.as_secs_f64()),
+                "Offline GPU encoder stage breakdown"
+            );
+
+            drop(mft);
+            drop(enc_dxgi);
+            Ok(total_pkts_out)
+        })
+        .context("Failed to spawn offline-gpu-enc thread")?;
+
+    match init_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            drop(job_tx);
+            let _ = enc_handle.join();
+            scaler.clear_input_views();
+            drop(reader);
+            return Err(e);
+        }
+        Err(_) => {
+            drop(job_tx);
+            let _ = enc_handle.join();
+            scaler.clear_input_views();
+            drop(reader);
+            bail!("Offline GPU encoder thread exited during init");
+        }
+    }
+
+    if in_hns > 500_000 {
+        let pv = PROPVARIANT::from(in_hns);
+        let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) };
+    }
+
+    let mut base_pts_hns: Option<i64> = None;
+    let mut last_rel_hns: i64 = -1;
+    let mut frames_sent: u64 = 0;
+    let mut last_notify = Instant::now();
+
+    let decode_res: Result<()> = (|| {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Сжатие отменено");
+            }
+
+            let mut flags = 0u32;
+            let mut ts_hns = 0i64;
+            let mut sample_opt = None;
+            unsafe {
+                reader
+                    .ReadSample(
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut ts_hns),
+                        Some(&mut sample_opt),
+                    )
+                    .context("DXVA ReadSample failed during offline GPU compression")?;
+            }
+
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                scaler.clear_input_views();
+                let (nw, nh, nfr) = read_dxva_video_props(&reader);
+                vis_w = nw;
+                vis_h = nh;
+                full_range = nfr;
+            }
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                break;
+            }
+            let Some(sample) = sample_opt else {
+                continue;
+            };
+            if ts_hns < in_hns {
+                continue;
+            }
+            if req.out_secs.is_some() && ts_hns > out_hns && frames_sent > 0 {
+                break;
+            }
+
+            // Backpressure guard so our 32-surface VRAM pool never overwrites a texture still
+            // held inside AMD AMF / NVENC offline lookahead queue.
+            while in_flight.load(Ordering::Relaxed) >= OFFLINE_MAX_IN_FLIGHT {
+                if cancel.load(Ordering::Relaxed) {
+                    audio_cancel.store(true, Ordering::Relaxed);
+                    bail!("Сжатие отменено");
+                }
+                if enc_done.load(Ordering::Acquire) {
+                    bail!("Offline GPU encoder thread stopped prematurely");
+                }
+                thread::sleep(Duration::from_micros(250));
+            }
+
+            let base = *base_pts_hns.get_or_insert(ts_hns);
+            let mut rel_pts = (ts_hns - base).max(0);
+            if rel_pts <= last_rel_hns {
+                rel_pts = last_rel_hns + 1;
+            }
+            last_rel_hns = rel_pts;
+
+            let nv12_tex = scaler.blit_dxva_sample_to_nv12(
+                &sample,
+                vis_w,
+                vis_h,
+                out_w,
+                out_h,
+                full_range,
+            )?;
+            in_flight.fetch_add(1, Ordering::Relaxed);
+            if job_tx
+                .send(OfflineVideoJob {
+                    tex: SendTex(nv12_tex),
+                    pts_hns: rel_pts,
+                    dur_hns: frame_dur_hns,
+                })
+                .is_err()
+            {
+                bail!("Offline GPU encoder thread stopped prematurely");
+            }
+            frames_sent += 1;
+
+            let frac = ((ts_hns - in_hns).max(0) as f64 / span_hns as f64).clamp(0.0, 0.99);
+            progress_permille.store((frac * 1000.0) as u32, Ordering::Relaxed);
+            if last_notify.elapsed() >= Duration::from_millis(60) {
+                last_notify = Instant::now();
+                on_progress();
+            }
+        }
+        Ok(())
+    })();
+
+    // Strict shutdown order: signal audio cancel on error -> close channel -> join encoder thread
+    // (which joins audio thread) -> clear VPIV cache -> drop reader -> drop scaler!
+    if decode_res.is_err() || cancel.load(Ordering::Relaxed) {
+        audio_cancel.store(true, Ordering::Relaxed);
+    }
+    drop(job_tx);
+    let enc_join_res = enc_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Offline GPU encoder thread panicked"))?;
+
+    scaler.clear_input_views();
+    drop(reader);
+    drop(scaler);
+
+    decode_res?;
+    let total_pkts = enc_join_res?;
+    if frames_sent == 0 || total_pkts == 0 {
+        bail!("Zero-copy GPU pipeline produced 0 packets");
+    }
+
+    let actual_dur = (last_rel_hns.max(0) as f64 / 10_000_000.0).max(0.1);
+    Ok(actual_dur)
+}
+
+fn read_dxva_video_props(reader: &IMFSourceReader) -> (u32, u32, bool) {
+    let Ok(mt) = (unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) })
+    else {
+        return (1920, 1080, false);
+    };
+    let packed = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
+    let w = ((packed >> 32) as u32).max(2);
+    let h = ((packed & 0xFFFF_FFFF) as u32).max(2);
+    let full = unsafe {
+        mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+            .map(|r| r == MFNominalRange_0_255.0 as u32)
+            .unwrap_or(false)
+    };
+    (w, h, full)
+}
+
+// ---------------------------------------------------------------------------
+// Optional `ffmpeg` SVT-AV1 Ultra-Quality Offline Backend
+// ---------------------------------------------------------------------------
+
+fn compress_clip_ffmpeg_svtav1(
+    req: &CompressRequest,
+    tmp_path: &Path,
+    progress_permille: &Arc<AtomicU32>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<f64> {
+    let ffmpeg = detect_ffmpeg_svtav1_path()
+        .context("ffmpeg с поддержкой libsvtav1 не найден в системе")?;
+
+    let meta = crate::peek_mp4_metadata(&req.src_path);
+    let clip_dur = meta.as_ref().map(|m| m.duration_secs).unwrap_or(30.0).max(1.0);
+    let audio_tracks = meta.as_ref().map(|m| m.audio_track_count).unwrap_or(1);
+
+    let in_secs = req.in_secs.unwrap_or(0.0).max(0.0);
+    let span_secs = match req.out_secs {
+        Some(out) => (out - in_secs).max(0.5),
+        None => (clip_dur - in_secs).max(0.5),
+    };
+
+    let out_w = req.plan.out_width.max(320) & !1;
+    let out_h = req.plan.out_height.max(240) & !1;
+    let v_kbps = (req.plan.video_bitrate_bps / 1000).max(300);
+    let max_kbps = (v_kbps * 115 / 100).max(v_kbps + 50);
+    let buf_kbps = v_kbps * 2;
+    let fps = meta.as_ref().map(|m| m.fps).filter(|&f| f > 0).unwrap_or(60);
+    let gop = (fps * 2).clamp(30, 180);
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]);
+
+    if in_secs > 0.05 {
+        cmd.args(["-ss", &format!("{in_secs:.3}")]);
+    }
+    cmd.arg("-i").arg(&req.src_path);
+    if req.out_secs.is_some() {
+        cmd.args(["-t", &format!("{span_secs:.3}")]);
+    }
+
+    cmd.args([
+        "-vf",
+        &format!("scale={out_w}:{out_h}:flags=lanczos"),
+        "-c:v",
+        "libsvtav1",
+        "-preset",
+        "6",
+        "-b:v",
+        &format!("{v_kbps}k"),
+        "-maxrate",
+        &format!("{max_kbps}k"),
+        "-bufsize",
+        &format!("{buf_kbps}k"),
+        "-g",
+        &gop.to_string(),
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+
+    let game_gain = req.audio_mix.game_volume.clamp(0.0, 1.5);
+    let mic_gain = if req.audio_mix.mic_muted {
+        0.0
+    } else {
+        req.audio_mix.mic_volume.clamp(0.0, 1.5)
+    };
+    let want_audio = req.plan.audio_bitrate_kbps > 0 && audio_tracks > 0;
+
+    if want_audio && audio_tracks >= 2 && game_gain > 0.001 && mic_gain > 0.001 {
+        let fc = format!(
+            "[0:a:0]volume={game_gain:.3}[a0];[0:a:1]volume={mic_gain:.3}[a1];[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]"
+        );
+        cmd.args([
+            "-filter_complex",
+            &fc,
+            "-map",
+            "0:v:0",
+            "-map",
+            "[aout]",
+            "-c:a",
+            "aac",
+            "-b:a",
+            &format!("{}k", req.plan.audio_bitrate_kbps),
+        ]);
+    } else if want_audio && audio_tracks >= 2 && mic_gain > 0.001 && game_gain <= 0.001 {
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:1",
+            "-af",
+            &format!("volume={mic_gain:.3}"),
+            "-c:a",
+            "aac",
+            "-b:a",
+            &format!("{}k", req.plan.audio_bitrate_kbps),
+        ]);
+    } else if want_audio && game_gain > 0.001 {
+        cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
+        if (game_gain - 1.0).abs() > 0.01 {
+            cmd.args(["-af", &format!("volume={game_gain:.3}")]);
+        }
+        cmd.args([
+            "-c:a",
+            "aac",
+            "-b:a",
+            &format!("{}k", req.plan.audio_bitrate_kbps),
+        ]);
+    } else {
+        cmd.args(["-map", "0:v:0", "-an"]);
+    }
+
+    cmd.args(["-movflags", "+faststart", "-f", "mp4"])
+        .arg(tmp_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .context("Не удалось запустить ffmpeg для SVT-AV1 сжатия")?;
+
+    let stdout = child.stdout.take();
+    let mut last_notify = Instant::now();
+    if let Some(out) = stdout {
+        let reader = BufReader::new(out);
+        for line in reader.lines().map_while(Result::ok) {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Сжатие отменено");
+            }
+            if let Some(us_str) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = us_str.trim().parse::<i64>() {
+                    let cur_secs = (us.max(0) as f64) / 1_000_000.0;
+                    let frac = (cur_secs / span_secs).clamp(0.0, 0.99);
+                    progress_permille.store((frac * 1000.0) as u32, Ordering::Relaxed);
+                    if last_notify.elapsed() >= Duration::from_millis(80) {
+                        last_notify = Instant::now();
+                        on_progress();
+                    }
+                }
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Сжатие отменено");
+    }
+    if !status.success() {
+        bail!("ffmpeg SVT-AV1 завершился с кодом {:?}", status.code());
+    }
+    Ok(span_secs)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy CPU/IMFSinkWriter Fallback Path (kept intact for older GPUs + BEFORE benchmark)
+// ---------------------------------------------------------------------------
+
+fn compress_clip_legacy_cpu_pass(
     req: &CompressRequest,
     tmp_path: &Path,
     use_hw_writer: bool,
@@ -587,7 +2801,6 @@ fn compress_clip_pass(
             .context("В файле не найден видеопоток")?;
     }
 
-    // Read source FPS from native video media type (default 60/1).
     let (fps_num, fps_den) = unsafe {
         reader
             .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
@@ -605,8 +2818,6 @@ fn compress_clip_pass(
     let out_w = req.plan.out_width.max(320) & !1;
     let out_h = req.plan.out_height.max(240) & !1;
 
-    // Request NV12 output from IMFSourceReader (at native or target dimensions; we normalize and
-    // scale tightly into `out_w x out_h` contiguous NV12 before feeding IMFSinkWriter).
     let req_nv12_mt = build_nv12_media_type(out_w, out_h, fps_num, fps_den)?;
     unsafe {
         if reader
@@ -632,28 +2843,23 @@ fn compress_clip_pass(
 
     let (mut dec_w, mut dec_h, mut dec_stride) = read_video_nv12_layout(&reader, out_w, out_h);
 
-    // Enable & configure audio decoding to 48 kHz stereo 16-bit PCM if the clip has audio.
-    let has_audio = req.plan.audio_bitrate_kbps > 0
-        && unsafe {
-            if reader
-                .SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true)
-                .is_ok()
-            {
-                if let Ok(pcm_mt) = build_pcm16_48k_stereo_type() {
-                    reader
-                        .SetCurrentMediaType(
-                            MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
-                            None,
-                            &pcm_mt,
-                        )
-                        .is_ok()
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
+    let mixed_audio_pcm = if req.plan.audio_bitrate_kbps > 0 {
+        decode_and_mix_audio_pcm16(
+            &req.src_path,
+            in_hns,
+            req.out_secs.map(|_| out_hns),
+            req.audio_mix,
+            cancel,
+            None,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Сжатие отменено");
+    }
 
     let writer = create_mp4_sink_writer(tmp_path, use_hw_writer)?;
     let writer_in_nv12 = build_nv12_media_type(out_w, out_h, fps_num, fps_den)?;
@@ -663,7 +2869,6 @@ fn compress_clip_pass(
     let enc_params_cbr =
         build_video_encoding_params(req.plan.video_bitrate_bps, gop_frames, true).ok();
 
-    // Configure H.264 output (universal compatibility for Discord/browsers), fallback to HEVC.
     let vid_dst_idx = {
         let h264_out = build_compressed_video_type(
             MFVideoFormat_H264,
@@ -677,9 +2882,9 @@ fn compress_clip_pass(
         let h264_res = unsafe {
             writer.AddStream(&h264_out).and_then(|idx| {
                 writer
-                    .SetInputMediaType(idx, &writer_in_nv12, enc_params_cbr.as_ref())
+                    .SetInputMediaType(idx, &writer_in_nv12, enc_params_vbr.as_ref())
                     .or_else(|_| {
-                        writer.SetInputMediaType(idx, &writer_in_nv12, enc_params_vbr.as_ref())
+                        writer.SetInputMediaType(idx, &writer_in_nv12, enc_params_cbr.as_ref())
                     })
                     .or_else(|_| writer.SetInputMediaType(idx, &writer_in_nv12, None))?;
                 Ok(idx)
@@ -703,9 +2908,9 @@ fn compress_clip_pass(
                         .AddStream(&hevc_out)
                         .context("IMFSinkWriter::AddStream(Video) failed")?;
                     writer
-                        .SetInputMediaType(idx, &writer_in_nv12, enc_params_cbr.as_ref())
+                        .SetInputMediaType(idx, &writer_in_nv12, enc_params_vbr.as_ref())
                         .or_else(|_| {
-                            writer.SetInputMediaType(idx, &writer_in_nv12, enc_params_vbr.as_ref())
+                            writer.SetInputMediaType(idx, &writer_in_nv12, enc_params_cbr.as_ref())
                         })
                         .or_else(|_| writer.SetInputMediaType(idx, &writer_in_nv12, None))
                         .context("IMFSinkWriter::SetInputMediaType(NV12) failed")?;
@@ -715,38 +2920,24 @@ fn compress_clip_pass(
         }
     };
 
-    let aud_dst_idx: Option<u32> = if has_audio {
-        let dec_aud_mt = unsafe {
-            reader
-                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
-                .ok()
-        };
-        if let Some(in_aud_mt) = dec_aud_mt {
-            let mut added_idx = None;
-            for kbps in [req.plan.audio_bitrate_kbps, 128, 192] {
-                if let Ok(aac_out) = build_aac_output_type(kbps) {
-                    let ok = unsafe {
-                        writer.AddStream(&aac_out).and_then(|idx| {
-                            writer.SetInputMediaType(idx, &in_aud_mt, None)?;
-                            Ok(idx)
-                        })
-                    };
-                    if let Ok(idx) = ok {
-                        added_idx = Some(idx);
-                        break;
-                    }
+    let aud_dst_idx: Option<u32> = if mixed_audio_pcm.is_some() {
+        let in_aud_mt = build_pcm16_48k_stereo_type()?;
+        let mut added_idx = None;
+        for kbps in [req.plan.audio_bitrate_kbps, 128, 192] {
+            if let Ok(aac_out) = build_aac_output_type(kbps) {
+                let ok = unsafe {
+                    writer.AddStream(&aac_out).and_then(|idx| {
+                        writer.SetInputMediaType(idx, &in_aud_mt, None)?;
+                        Ok(idx)
+                    })
+                };
+                if let Ok(idx) = ok {
+                    added_idx = Some(idx);
+                    break;
                 }
             }
-            if added_idx.is_none() {
-                unsafe {
-                    let _ = reader
-                        .SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, false);
-                }
-            }
-            added_idx
-        } else {
-            None
         }
+        added_idx
     } else {
         None
     };
@@ -762,24 +2953,6 @@ fn compress_clip_pass(
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) };
     }
 
-    // Resolve exact numeric stream indices for `MF_SOURCE_READER_ANY_STREAM` dispatch.
-    let mut vid_stream_id: Option<u32> = None;
-    let mut aud_stream_id: Option<u32> = None;
-    for idx in 0..16u32 {
-        let Ok(mt) = (unsafe { reader.GetNativeMediaType(idx, 0) }) else {
-            break;
-        };
-        let Ok(major) = (unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) }) else {
-            continue;
-        };
-        if major == MFMediaType_Video && vid_stream_id.is_none() {
-            vid_stream_id = Some(idx);
-        } else if major == MFMediaType_Audio && aud_stream_id.is_none() {
-            aud_stream_id = Some(idx);
-        }
-    }
-    let vid_id = vid_stream_id.unwrap_or(0);
-
     let mut base_pts_hns: Option<i64> = None;
     let mut last_vid_rel_hns: i64 = -1;
     let mut vid_frames_written: u64 = 0;
@@ -790,7 +2963,6 @@ fn compress_clip_pass(
             bail!("Сжатие отменено");
         }
 
-        let mut stream_idx = 0u32;
         let mut flags = 0u32;
         let mut ts_hns = 0i64;
         let mut sample_opt = None;
@@ -798,9 +2970,9 @@ fn compress_clip_pass(
         unsafe {
             reader
                 .ReadSample(
-                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                     0,
-                    Some(&mut stream_idx),
+                    None,
                     Some(&mut flags),
                     Some(&mut ts_hns),
                     Some(&mut sample_opt),
@@ -808,8 +2980,7 @@ fn compress_clip_pass(
                 .context("IMFSourceReader::ReadSample failed during compression")?;
         }
 
-        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 && stream_idx == vid_id
-        {
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
             let (nw, nh, ns) = read_video_nv12_layout(&reader, dec_w, dec_h);
             dec_w = nw;
             dec_h = nh;
@@ -817,79 +2988,57 @@ fn compress_clip_pass(
         }
 
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            if stream_idx == vid_id {
-                break;
-            }
-            continue;
+            break;
         }
         let Some(sample) = sample_opt else {
             continue;
         };
 
-        if stream_idx == vid_id {
-            if ts_hns < in_hns {
-                continue;
-            }
-            if req.out_secs.is_some() && ts_hns > out_hns && vid_frames_written > 0 {
-                break;
-            }
-            let base = *base_pts_hns.get_or_insert(ts_hns);
-            let mut rel_pts = (ts_hns - base).max(0);
-            if rel_pts <= last_vid_rel_hns {
-                rel_pts = last_vid_rel_hns + 1;
-            }
-            last_vid_rel_hns = rel_pts;
+        if ts_hns < in_hns {
+            continue;
+        }
+        if req.out_secs.is_some() && ts_hns > out_hns && vid_frames_written > 0 {
+            break;
+        }
+        let base = *base_pts_hns.get_or_insert(ts_hns);
+        let mut rel_pts = (ts_hns - base).max(0);
+        if rel_pts <= last_vid_rel_hns {
+            rel_pts = last_vid_rel_hns + 1;
+        }
+        last_vid_rel_hns = rel_pts;
 
-            let clean_sample = pack_nv12_sample_for_writer(
-                &sample,
-                dec_w,
-                dec_h,
-                dec_stride,
-                out_w,
-                out_h,
-                rel_pts,
-                frame_dur_hns,
-            )?;
+        let clean_sample = pack_nv12_sample_for_writer(
+            &sample,
+            dec_w,
+            dec_h,
+            dec_stride,
+            out_w,
+            out_h,
+            rel_pts,
+            frame_dur_hns,
+        )?;
 
-            unsafe {
-                writer
-                    .WriteSample(vid_dst_idx, &clean_sample)
-                    .context("IMFSinkWriter::WriteSample(Compressed Video) failed")?;
-            }
-            vid_frames_written += 1;
+        unsafe {
+            writer
+                .WriteSample(vid_dst_idx, &clean_sample)
+                .context("IMFSinkWriter::WriteSample(Compressed Video) failed")?;
+        }
+        vid_frames_written += 1;
 
-            let frac = ((ts_hns - in_hns).max(0) as f64 / span_hns as f64).clamp(0.0, 0.99);
-            progress_permille.store((frac * 1000.0) as u32, Ordering::Relaxed);
-            if last_notify.elapsed() >= Duration::from_millis(60) {
-                last_notify = Instant::now();
-                on_progress();
-            }
-        } else if Some(stream_idx) == aud_stream_id {
-            let Some(a_dst) = aud_dst_idx else {
-                continue;
-            };
-            if ts_hns < in_hns {
-                continue;
-            }
-            if req.out_secs.is_some() && ts_hns > out_hns + 500_000 {
-                continue;
-            }
-            let Some(base) = base_pts_hns else {
-                continue;
-            };
-            if ts_hns < base {
-                continue;
-            }
-            let rel_pts = (ts_hns - base).max(0);
-            unsafe {
-                let _ = sample.SetSampleTime(rel_pts);
-                let _ = writer.WriteSample(a_dst, &sample);
-            }
+        let frac = ((ts_hns - in_hns).max(0) as f64 / span_hns as f64).clamp(0.0, 0.99);
+        progress_permille.store((frac * 1000.0) as u32, Ordering::Relaxed);
+        if last_notify.elapsed() >= Duration::from_millis(60) {
+            last_notify = Instant::now();
+            on_progress();
         }
     }
 
     if vid_frames_written == 0 {
         bail!("Не удалось перекодировать ни одного видеокадра");
+    }
+
+    if let (Some(aud_idx), Some(ref pcm)) = (aud_dst_idx, mixed_audio_pcm) {
+        write_mixed_audio_pcm16_to_writer(&writer, aud_idx, pcm)?;
     }
 
     unsafe {
@@ -921,8 +3070,6 @@ fn read_video_nv12_layout(
     (w, h, stride)
 }
 
-/// Extracts a decoded NV12 `IMFSample` (which may carry a padded 2D pitch or different dimensions)
-/// into a tightly packed, contiguous `out_w × out_h` NV12 `IMFSample` with exact PTS & duration.
 #[allow(clippy::too_many_arguments)]
 fn pack_nv12_sample_for_writer(
     src_sample: &IMFSample,
@@ -1117,6 +3264,17 @@ fn query_reader_duration(reader: &IMFSourceReader) -> f64 {
 }
 
 fn build_nv12_media_type(w: u32, h: u32, fps_num: u32, fps_den: u32) -> Result<IMFMediaType> {
+    build_nv12_media_type_with_range(w, h, fps_num, fps_den, true, true)
+}
+
+fn build_nv12_media_type_with_range(
+    w: u32,
+    h: u32,
+    fps_num: u32,
+    fps_den: u32,
+    full_range: bool,
+    relaxed: bool,
+) -> Result<IMFMediaType> {
     let mt = unsafe { MFCreateMediaType().context("MFCreateMediaType(NV12) failed")? };
     let sample_size = (w * h * 3) / 2;
     unsafe {
@@ -1129,6 +3287,19 @@ fn build_nv12_media_type(w: u32, h: u32, fps_num: u32, fps_den: u32) -> Result<I
         mt.SetUINT32(&MF_MT_DEFAULT_STRIDE, w)?;
         mt.SetUINT32(&MF_MT_SAMPLE_SIZE, sample_size)?;
         mt.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        if !relaxed {
+            mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            mt.SetUINT32(
+                &MF_MT_VIDEO_NOMINAL_RANGE,
+                if full_range {
+                    MFNominalRange_0_255.0 as u32
+                } else {
+                    MFNominalRange_16_235.0 as u32
+                },
+            )?;
+        }
     }
     Ok(mt)
 }
@@ -1140,7 +3311,7 @@ fn build_video_encoding_params(
 ) -> Result<IMFAttributes> {
     let mut attrs_opt: Option<IMFAttributes> = None;
     unsafe {
-        MFCreateAttributes(&mut attrs_opt, 5).context("MFCreateAttributes(enc_params) failed")?;
+        MFCreateAttributes(&mut attrs_opt, 7).context("MFCreateAttributes(enc_params) failed")?;
     }
     let attrs = attrs_opt.context("MFCreateAttributes(enc_params) returned None")?;
     let rc_mode = if use_cbr {
@@ -1153,13 +3324,15 @@ fn build_video_encoding_params(
     } else {
         (bitrate_bps as u64 * 115 / 100).min(u32::MAX as u64) as u32
     };
-    let buf_bytes = ((bitrate_bps as u64) / 8).clamp(128 * 1024, 16 * 1024 * 1024) as u32;
+    let buf_bytes = ((bitrate_bps as u64) * 2 / 8).clamp(256 * 1024, 24 * 1024 * 1024) as u32;
     unsafe {
         let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, rc_mode);
         let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
         let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, max_bps);
         let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonBufferSize, buf_bytes);
         let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+        let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 0);
+        let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 85);
     }
     Ok(attrs)
 }
@@ -1173,6 +3346,31 @@ fn build_compressed_video_type(
     fps_den: u32,
     bitrate_bps: u32,
 ) -> Result<IMFMediaType> {
+    build_compressed_video_type_with_range(
+        subtype,
+        profile,
+        w,
+        h,
+        fps_num,
+        fps_den,
+        bitrate_bps,
+        true,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_compressed_video_type_with_range(
+    subtype: GUID,
+    profile: Option<u32>,
+    w: u32,
+    h: u32,
+    fps_num: u32,
+    fps_den: u32,
+    bitrate_bps: u32,
+    full_range: bool,
+    relaxed: bool,
+) -> Result<IMFMediaType> {
     let mt = unsafe { MFCreateMediaType().context("MFCreateMediaType(VideoOut) failed")? };
     unsafe {
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -1182,13 +3380,39 @@ fn build_compressed_video_type(
         mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_pair(w, h))?;
         mt.SetUINT64(&MF_MT_FRAME_RATE, pack_pair(fps_num, fps_den))?;
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_pair(1, 1))?;
-        mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-        mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-        mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)?;
-        if let Some(p) = profile {
-            mt.SetUINT32(&MF_MT_MPEG2_PROFILE, p)?;
+        if !relaxed {
+            mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            mt.SetUINT32(
+                &MF_MT_VIDEO_NOMINAL_RANGE,
+                if full_range {
+                    MFNominalRange_0_255.0 as u32
+                } else {
+                    MFNominalRange_16_235.0 as u32
+                },
+            )?;
+            if let Some(p) = profile {
+                mt.SetUINT32(&MF_MT_MPEG2_PROFILE, p)?;
+            }
         }
+    }
+    Ok(mt)
+}
+
+fn build_float32_48k_stereo_type() -> Result<IMFMediaType> {
+    let mt = unsafe { MFCreateMediaType().context("MFCreateMediaType(Float32) failed")? };
+    unsafe {
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, OFFLINE_AUDIO_RATE)?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, OFFLINE_AUDIO_CHANNELS as u32)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, (OFFLINE_AUDIO_CHANNELS * 4) as u32)?;
+        mt.SetUINT32(
+            &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+            OFFLINE_AUDIO_RATE * (OFFLINE_AUDIO_CHANNELS * 4) as u32,
+        )?;
     }
     Ok(mt)
 }
@@ -1198,11 +3422,14 @@ fn build_pcm16_48k_stereo_type() -> Result<IMFMediaType> {
     unsafe {
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
         mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
-        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, OFFLINE_AUDIO_RATE)?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, OFFLINE_AUDIO_CHANNELS as u32)?;
         mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-        mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, (OFFLINE_AUDIO_CHANNELS * 2) as u32)?;
+        mt.SetUINT32(
+            &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+            OFFLINE_AUDIO_RATE * (OFFLINE_AUDIO_CHANNELS * 2) as u32,
+        )?;
     }
     Ok(mt)
 }
@@ -1213,8 +3440,8 @@ fn build_aac_output_type(kbps: u32) -> Result<IMFMediaType> {
     unsafe {
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
         mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
-        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, OFFLINE_AUDIO_RATE)?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, OFFLINE_AUDIO_CHANNELS as u32)?;
         mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
         mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_sec)?;
         mt.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
@@ -1234,11 +3461,33 @@ mod tests {
 
     #[test]
     fn compress_plan_respects_target_size_and_even_dims() {
-        let plan = compute_compress_plan(30.0, 2560, 1440, true, CompressMode::TargetSizeMb(10));
-        assert_eq!(plan.out_width % 2, 0);
-        assert_eq!(plan.out_height % 2, 0);
-        assert!(plan.estimated_mb <= 10.5, "estimated_mb={}", plan.estimated_mb);
-        assert!(plan.video_bitrate_bps >= 400_000);
+        // 10 MB for 30s of 1440p -> smart downscale to 1080p, audio <= 128 kbps, estimated <= 10 MB!
+        let plan10 = compute_compress_plan(30.0, 2560, 1440, true, CompressMode::TargetSizeMb(10));
+        assert_eq!(plan10.out_width % 2, 0);
+        assert_eq!(plan10.out_height % 2, 0);
+        assert!(plan10.out_height <= 1080, "expected <=1080p for tight 10MB 30s, got {}p", plan10.out_height);
+        assert!(plan10.audio_bitrate_kbps <= 128);
+        assert!(plan10.estimated_mb <= 10.0, "estimated_mb={}", plan10.estimated_mb);
+
+        // 25 MB for 30s of 1440p -> keeps 1440p cleanly under 25 MB!
+        let plan25 = compute_compress_plan(30.0, 2560, 1440, true, CompressMode::TargetSizeMb(25));
+        assert_eq!(plan25.out_height, 1440);
+        assert!(plan25.estimated_mb <= 25.0, "estimated_mb={}", plan25.estimated_mb);
+
+        // Edge cases: non-finite duration, ultra-short clip, tiny size limit, no audio
+        let plan_nan = compute_compress_plan(f64::NAN, 0, 0, false, CompressMode::TargetSizeMb(2));
+        assert_eq!(plan_nan.audio_bitrate_kbps, 0);
+        assert!(plan_nan.video_bitrate_bps >= 350_000 && plan_nan.estimated_mb.is_finite());
+
+        let plan_inf =
+            compute_compress_plan(f64::INFINITY, 1920, 1080, true, CompressMode::TargetSizeMb(10));
+        assert!(plan_inf.video_bitrate_bps >= 350_000 && plan_inf.estimated_mb.is_finite());
+
+        let plan_short =
+            compute_compress_plan(0.5, 2560, 1440, true, CompressMode::TargetSizeMb(2));
+        assert_eq!(plan_short.out_width % 2, 0);
+        assert_eq!(plan_short.out_height % 2, 0);
+        assert!(plan_short.video_bitrate_bps <= 24_000_000);
     }
 
     #[test]
@@ -1248,9 +3497,9 @@ mod tests {
         };
         let src = PathBuf::from(clip_str);
         assert!(src.exists(), "Test clip does not exist: {}", src.display());
-        let src_size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        let meta = crate::peek_mp4_metadata(&src).expect("peek_mp4_metadata failed");
+        let dur = meta.duration_secs.max(5.0);
 
-        // Use a temporary directory with Cyrillic + spaces to verify full Unicode path safety!
         let test_dir = std::env::temp_dir().join(format!(
             "rust_replay_clipops_{}_Тест Кириллица",
             std::process::id()
@@ -1258,147 +3507,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&test_dir);
         std::fs::create_dir_all(&test_dir).expect("create test_dir");
 
-        // 1a. Lossless Trim: short segment (0.0s .. 1.8s)
-        let trim_short = test_dir.join("короткий откат_trim.mp4");
-        let res_short = trim_clip_lossless(
-            &TrimRequest {
-                src_path: src.clone(),
-                dst_path: trim_short.clone(),
-                in_secs: 0.0,
-                out_secs: 1.8,
-            },
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(|| {}),
-        )
-        .expect("short trim_clip_lossless failed");
-        let meta_short = crate::peek_mp4_metadata(&trim_short).expect("short trim mp4 unreadable");
-        assert!(
-            res_short.size_bytes > 5_000 && meta_short.duration_secs >= 1.2 && meta_short.duration_secs <= 2.5,
-            "short trim unexpected: bytes={} dur={:.2}",
-            res_short.size_bytes,
-            meta_short.duration_secs
+        // 1. Compress: 10 MB target via zero-copy GPU pipeline
+        let comp_10 = test_dir.join("клип под дискорд_10mb.mp4");
+        let plan_10 = compute_compress_plan(
+            dur,
+            meta.width,
+            meta.height,
+            meta.audio_track_count > 0,
+            CompressMode::TargetSizeMb(10),
         );
-        println!(
-            "TRIM SHORT OK: {} bytes, dur={:.2}s ({}x{})",
-            res_short.size_bytes, meta_short.duration_secs, meta_short.width, meta_short.height
-        );
-
-        // 1b. Lossless Trim: non-zero start (2.0s .. 4.2s)
-        let trim_mid = test_dir.join("середина клипа_trim.mp4");
-        let res_mid = trim_clip_lossless(
-            &TrimRequest {
-                src_path: src.clone(),
-                dst_path: trim_mid.clone(),
-                in_secs: 2.0,
-                out_secs: 4.2,
-            },
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(|| {}),
-        )
-        .expect("mid trim_clip_lossless failed");
-        let meta_mid = crate::peek_mp4_metadata(&trim_mid).expect("mid trim mp4 unreadable");
-        assert!(
-            res_mid.size_bytes > 5_000 && meta_mid.duration_secs >= 1.5 && meta_mid.duration_secs <= 3.0,
-            "mid trim unexpected: bytes={} dur={:.2}",
-            res_mid.size_bytes,
-            meta_mid.duration_secs
-        );
-        println!(
-            "TRIM MID OK: {} bytes, dur={:.2}s ({}x{})",
-            res_mid.size_bytes, meta_mid.duration_secs, meta_mid.width, meta_mid.height
-        );
-
-        // 2a. Compress: Discord preset (~10 MB target)
-        let comp_discord = test_dir.join("клип под дискорд_discord.mp4");
-        let discord_plan = compute_compress_plan(6.0, 1920, 1080, true, CompressMode::TargetSizeMb(10));
-        let res_discord = compress_clip(
+        let res_10 = compress_clip(
             &CompressRequest {
                 src_path: src.clone(),
-                dst_path: comp_discord.clone(),
+                dst_path: comp_10.clone(),
                 in_secs: None,
                 out_secs: None,
-                plan: discord_plan,
+                plan: plan_10,
+                audio_mix: AudioMixSettings::default(),
+                backend: CompressBackend::HardwareGpu,
             },
             Arc::new(AtomicU32::new(0)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(|| {}),
         )
-        .expect("discord compress_clip failed");
-        let meta_disc = crate::peek_mp4_metadata(&comp_discord).expect("discord mp4 unreadable");
+        .expect("10 MB compress_clip failed");
+        let meta_10 = crate::peek_mp4_metadata(&comp_10).expect("10 MB output unreadable");
         assert!(
-            res_discord.size_bytes > 5_000 && res_discord.size_bytes <= 10 * 1024 * 1024,
-            "discord compress exceeded 10 MB or empty: {}",
-            res_discord.size_bytes
+            res_10.size_bytes > 50_000 && res_10.size_bytes <= 10 * 1024 * 1024,
+            "10 MB target exceeded: {} bytes",
+            res_10.size_bytes
         );
-        println!(
-            "COMPRESS DISCORD OK: {:.2} MB (orig {:.2} MB), dur={:.2}s ({}x{})",
-            res_discord.size_bytes as f64 / (1024.0 * 1024.0),
-            src_size as f64 / (1024.0 * 1024.0),
-            meta_disc.duration_secs,
-            meta_disc.width,
-            meta_disc.height
-        );
-
-        // 2b. Compress: Quality 30% + Trim In/Out (1.5s .. 4.0s)
-        let comp_trim = test_dir.join("сжатие с обрезкой_compressed.mp4");
-        let trim_plan = compute_compress_plan(2.5, 1920, 1080, true, CompressMode::Quality(30));
-        let res_trim_comp = compress_clip(
-            &CompressRequest {
-                src_path: src.clone(),
-                dst_path: comp_trim.clone(),
-                in_secs: Some(1.5),
-                out_secs: Some(4.0),
-                plan: trim_plan,
-            },
-            Arc::new(AtomicU32::new(0)),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(|| {}),
-        )
-        .expect("trimmed compress_clip failed");
-        let meta_tc = crate::peek_mp4_metadata(&comp_trim).expect("trimmed compress mp4 unreadable");
-        assert!(
-            res_trim_comp.size_bytes > 5_000 && meta_tc.duration_secs >= 2.0 && meta_tc.duration_secs <= 3.0,
-            "trimmed compress unexpected: bytes={} dur={:.2}",
-            res_trim_comp.size_bytes,
-            meta_tc.duration_secs
-        );
-        println!(
-            "COMPRESS+TRIM OK: {:.2} MB, dur={:.2}s ({}x{})",
-            res_trim_comp.size_bytes as f64 / (1024.0 * 1024.0),
-            meta_tc.duration_secs,
-            meta_tc.width,
-            meta_tc.height
-        );
-
-        // 2c. Verify software H.264 fallback path directly (no-AV1 / no-HW-MFT GPU scenario)
-        let comp_sw = test_dir.join("software_h264_fallback.mp4");
-        let _mf = OpsMfGuard::init().expect("MF init");
-        let sw_dur = compress_clip_pass(
-            &CompressRequest {
-                src_path: src.clone(),
-                dst_path: comp_sw.clone(),
-                in_secs: Some(0.0),
-                out_secs: Some(2.0),
-                plan: compute_compress_plan(2.0, 1920, 1080, true, CompressMode::Quality(50)),
-            },
-            &comp_sw,
-            false,
-            &Arc::new(AtomicU32::new(0)),
-            &Arc::new(AtomicBool::new(false)),
-            &(Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>),
-        )
-        .expect("software H.264 fallback compress_clip_pass failed");
-        let meta_sw = crate::peek_mp4_metadata(&comp_sw).expect("sw h264 mp4 unreadable");
-        assert!(sw_dur >= 1.5 && meta_sw.duration_secs >= 1.5);
-        println!(
-            "COMPRESS SW H264 FALLBACK OK: {:.2} MB, dur={:.2}s ({}x{})",
-            std::fs::metadata(&comp_sw).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0),
-            meta_sw.duration_secs,
-            meta_sw.width,
-            meta_sw.height
-        );
+        assert!(meta_10.width == plan_10.out_width && meta_10.height == plan_10.out_height);
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

@@ -2589,9 +2589,12 @@ fn load_or_generate_thumbnail(cache_dir: &Path, job: &ThumbJob) -> Result<(u32, 
 
     let thumb_img = fit_to_16_9_thumbnail(&frame.rgba, frame.width, frame.height)?;
 
-    // Save to cache atomically so half-written PNGs are never read; clean up tmp file on failure.
+    // Save to cache atomically with explicit PNG format (`.png.tmp` extension would fail auto-detect).
     let tmp_file = cache_file.with_extension("png.tmp");
-    if thumb_img.save(&tmp_file).is_ok() {
+    if thumb_img
+        .save_with_format(&tmp_file, image::ImageFormat::Png)
+        .is_ok()
+    {
         if std::fs::rename(&tmp_file, &cache_file).is_err() {
             let _ = std::fs::remove_file(&tmp_file);
         }
@@ -4800,9 +4803,282 @@ fn run_preview_audio_thread(
     drop(reader);
 }
 
+// ---------------------------------------------------------------------------
+// Background Audio Waveform Extractor & Full-Resolution PNG Frame Exporter
+// ---------------------------------------------------------------------------
+
+/// Extracts a lightweight normalized audio amplitude waveform (`bins` values in `0.0..=1.0`,
+/// typically 180–240 bins = < 2 KB RAM) from the clip's audio stream for timeline rendering.
+/// Returns an empty `Vec` if the clip has no audio stream or if `cancel` is triggered.
+pub fn extract_clip_waveform(
+    path: &Path,
+    bins: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>> {
+    let bins = bins.clamp(32, 512);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let _mf = MfWorkerGuard::init()?;
+    let reader = match open_audio_reader(path) {
+        Ok(r) => r,
+        Err(_) => return Ok(Vec::new()),
+    };
+
+    let duration_secs = query_reader_duration_secs(&reader);
+    let mut bucket_peaks = vec![0.0f32; bins];
+    let mut chunk_peaks: Vec<f32> = Vec::with_capacity(if duration_secs > 0.05 { 0 } else { 1024 });
+    let mut any_samples = false;
+
+    let sample_rate_f64 = PREVIEW_AUDIO_RATE as f64;
+    let channels = PREVIEW_AUDIO_CHANNELS as usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(reader);
+            return Ok(Vec::new());
+        }
+
+        let mut flags = 0u32;
+        let mut timestamp_hns = 0i64;
+        let mut sample_opt = None;
+        unsafe {
+            reader
+                .ReadSample(
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut timestamp_hns),
+                    Some(&mut sample_opt),
+                )
+                .context("Waveform Audio ReadSample failed")?;
+        }
+
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            break;
+        }
+        let Some(sample) = sample_opt else {
+            continue;
+        };
+
+        let buffer: IMFMediaBuffer = unsafe {
+            sample
+                .ConvertToContiguousBuffer()
+                .context("Waveform ConvertToContiguousBuffer failed")?
+        };
+        let mut data_ptr = std::ptr::null_mut();
+        let mut cur_len = 0u32;
+        unsafe {
+            buffer
+                .Lock(&mut data_ptr, None, Some(&mut cur_len))
+                .context("Waveform IMFMediaBuffer::Lock failed")?;
+        }
+
+        if !data_ptr.is_null() && cur_len >= (channels * 4) as u32 {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data_ptr as *const u8, cur_len as usize) };
+            let frame_bytes = channels * 4;
+            let frame_count = bytes.len() / frame_bytes;
+            if frame_count > 0 {
+                any_samples = true;
+                if duration_secs > 0.05 {
+                    let base_pts = (timestamp_hns.max(0) as f64) / 10_000_000.0;
+                    // Stride by 8 frames (~0.16 ms @ 48 kHz) — 8x faster with identical visual peaks.
+                    let step = 8usize;
+                    let mut fi = 0usize;
+                    while fi < frame_count {
+                        let off = fi * frame_bytes;
+                        let l = f32::from_le_bytes([
+                            bytes[off],
+                            bytes[off + 1],
+                            bytes[off + 2],
+                            bytes[off + 3],
+                        ]);
+                        let r = f32::from_le_bytes([
+                            bytes[off + 4],
+                            bytes[off + 5],
+                            bytes[off + 6],
+                            bytes[off + 7],
+                        ]);
+                        let amp = l.abs().max(r.abs());
+                        if amp.is_finite() {
+                            let t = base_pts + (fi as f64 / sample_rate_f64);
+                            let idx = (((t / duration_secs) * bins as f64).floor() as isize)
+                                .clamp(0, (bins - 1) as isize) as usize;
+                            if amp > bucket_peaks[idx] {
+                                bucket_peaks[idx] = amp;
+                            }
+                        }
+                        fi += step;
+                    }
+                } else {
+                    let mut peak = 0.0f32;
+                    let step = 8usize;
+                    let mut fi = 0usize;
+                    while fi < frame_count {
+                        let off = fi * frame_bytes;
+                        let l = f32::from_le_bytes([
+                            bytes[off],
+                            bytes[off + 1],
+                            bytes[off + 2],
+                            bytes[off + 3],
+                        ]);
+                        let r = f32::from_le_bytes([
+                            bytes[off + 4],
+                            bytes[off + 5],
+                            bytes[off + 6],
+                            bytes[off + 7],
+                        ]);
+                        let amp = l.abs().max(r.abs());
+                        if amp.is_finite() && amp > peak {
+                            peak = amp;
+                        }
+                        fi += step;
+                    }
+                    chunk_peaks.push(peak);
+                }
+            }
+        }
+
+        unsafe {
+            let _ = buffer.Unlock();
+        }
+    }
+
+    drop(reader);
+
+    if !any_samples || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+
+    if duration_secs <= 0.05 && !chunk_peaks.is_empty() {
+        let total = chunk_peaks.len();
+        for (i, &p) in chunk_peaks.iter().enumerate() {
+            let idx = (i * bins / total).min(bins - 1);
+            if p > bucket_peaks[idx] {
+                bucket_peaks[idx] = p;
+            }
+        }
+    }
+
+    normalize_waveform_peaks(&mut bucket_peaks);
+    Ok(bucket_peaks)
+}
+
+fn normalize_waveform_peaks(peaks: &mut [f32]) {
+    let max_peak = peaks
+        .iter()
+        .copied()
+        .fold(0.0f32, |acc, v| if v.is_finite() { acc.max(v) } else { acc });
+    // Keep a gentle floor (0.04) so silent clips don't amplify dithering noise to 100%.
+    let norm = max_peak.max(0.04);
+    for v in peaks.iter_mut() {
+        let lin = (*v / norm).clamp(0.0, 1.0);
+        // Gentle perceptual curve (sqrt) makes voice + game gunfire both clearly readable.
+        *v = lin.sqrt().clamp(0.0, 1.0);
+    }
+}
+
+/// Extracts a single video frame at `position_secs` in **full native clip resolution**
+/// (no 1280px preview downscale) and writes it atomically as PNG to `dst_path`.
+pub fn save_clip_frame_png(
+    clip_path: &Path,
+    position_secs: f64,
+    dst_path: &Path,
+) -> Result<(u32, u32)> {
+    let _mf = MfWorkerGuard::init()?;
+    let mut opened = open_video_reader_hw(clip_path)?;
+    let safe_pos = if position_secs.is_finite() {
+        position_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let target = if opened.duration_secs > 0.05 {
+        safe_pos.clamp(0.0, (opened.duration_secs - 0.02).max(0.0))
+    } else {
+        safe_pos
+    };
+    let _ = seek_reader_secs(&opened.reader, target);
+
+    // Walk forward up to a short GOP window to land on the exact frame closest to `target`
+    // (or grab the first decoded frame if `target == 0.0` or EOF is reached).
+    let mut best_frame: Option<DecodedRgbaFrame> = None;
+    let mut best_dist = f64::MAX;
+    for _ in 0..180 {
+        match read_next_rgba_frame(&mut opened, 0)? {
+            ReadFrameOutcome::Frame(frame) => {
+                let dist = (frame.pts_secs - target).abs();
+                let passed_target = frame.pts_secs >= target - 0.008;
+                if dist <= best_dist || best_frame.is_none() {
+                    best_dist = dist;
+                    best_frame = Some(frame);
+                }
+                if passed_target {
+                    break;
+                }
+            }
+            ReadFrameOutcome::EndOfStream => break,
+        }
+    }
+    drop(opened);
+
+    let frame = best_frame.context("Не удалось декодировать кадр для сохранения PNG")?;
+    let (w, h) = (frame.width, frame.height);
+    let img: RgbaImage = ImageBuffer::from_raw(w, h, frame.rgba)
+        .context("Некорректные размеры RGBA-буфера при сохранении PNG")?;
+
+    save_png_atomic(&img, dst_path)?;
+    Ok((w, h))
+}
+
+fn save_png_atomic(img: &RgbaImage, dst_path: &Path) -> Result<()> {
+    if let Some(parent) = dst_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp_path = dst_path.with_extension("png.tmp");
+    if let Err(err) = img.save_with_format(&tmp_path, image::ImageFormat::Png) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Не удалось записать {}", dst_path.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, dst_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Не удалось переименовать в {}", dst_path.display()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_normalization_preserves_silence_and_scales_peaks() {
+        let mut silent = vec![0.0f32; 8];
+        normalize_waveform_peaks(&mut silent);
+        assert!(silent.iter().all(|&v| v == 0.0));
+
+        let mut peaks = vec![0.0f32, 0.25, 0.5, 1.0];
+        normalize_waveform_peaks(&mut peaks);
+        assert!((peaks[0] - 0.0).abs() < 1e-6);
+        assert!((peaks[1] - 0.5).abs() < 1e-5);
+        assert!((peaks[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn save_png_atomic_writes_valid_png_and_cleans_tmp() {
+        let dir = std::env::temp_dir().join(format!("rust_replay_png_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("clip_00-12.png");
+        let img = RgbaImage::from_pixel(16, 16, Rgba([255, 77, 46, 255]));
+        save_png_atomic(&img, &dst).expect("save_png_atomic should succeed with ImageFormat::Png");
+        assert!(dst.exists());
+        assert!(!dst.with_extension("png.tmp").exists());
+        let decoded = image::open(&dst).expect("saved PNG must decode cleanly").to_rgba8();
+        assert_eq!(decoded.dimensions(), (16, 16));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 77, 46, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn shared_vram_pool_state_machine_and_raii_lease() {

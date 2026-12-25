@@ -63,6 +63,7 @@ struct CliArgs {
     relaunch_after_update: bool,
     test_save_after: Option<Duration>,
     test_preview_path: Option<PathBuf>,
+    test_compress_path: Option<PathBuf>,
     test_double_save: bool,
     test_simulate_reinit_secs: Option<f64>,
     buffer_secs_override: Option<u32>,
@@ -88,6 +89,7 @@ impl CliArgs {
         let mut relaunch_after_update = false;
         let mut test_save_after: Option<Duration> = None;
         let mut test_preview_path: Option<PathBuf> = None;
+        let mut test_compress_path: Option<PathBuf> = None;
         let mut test_double_save = false;
         let mut test_simulate_reinit_secs: Option<f64> = None;
         let mut buffer_secs_override: Option<u32> = None;
@@ -130,6 +132,12 @@ impl CliArgs {
                         .next()
                         .context("--test-preview requires a path to an .mp4 clip")?;
                     test_preview_path = Some(PathBuf::from(val));
+                }
+                "--test-compress" => {
+                    let val = args
+                        .next()
+                        .context("--test-compress requires a path to an .mp4 clip")?;
+                    test_compress_path = Some(PathBuf::from(val));
                 }
                 "--buffer-secs" => {
                     let val = args
@@ -307,6 +315,7 @@ impl CliArgs {
             relaunch_after_update,
             test_save_after,
             test_preview_path,
+            test_compress_path,
             test_double_save,
             test_simulate_reinit_secs,
             buffer_secs_override,
@@ -591,7 +600,9 @@ fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse()?;
-    let headless_test = cli.test_save_after.is_some() || cli.test_preview_path.is_some();
+    let headless_test = cli.test_save_after.is_some()
+        || cli.test_preview_path.is_some()
+        || cli.test_compress_path.is_some();
 
     // Prevent duplicate background GUI instances from conflicting over DXGI/GPU and global hotkeys.
     // When relaunched right after self-update (`--relaunch`), wait up to 5 seconds for the previous
@@ -633,6 +644,10 @@ fn main() -> Result<()> {
 
     if let Some(preview_path) = cli.test_preview_path {
         return run_headless_preview_timing_test(&preview_path);
+    }
+
+    if let Some(compress_path) = cli.test_compress_path {
+        return run_headless_compress_benchmark(&compress_path);
     }
 
     let (mut config, config_path) = AppConfig::load_or_default();
@@ -1107,6 +1122,135 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
         presenter.destroy(None);
     }
     drop(wgl_ctx);
+    Ok(())
+}
+
+fn run_headless_compress_benchmark(path: &std::path::Path) -> Result<()> {
+    use std::sync::atomic::AtomicU32;
+    use replay_media::{
+        AudioMixSettings, CompressBackend, CompressMode, CompressRequest, compress_clip,
+        compress_clip_legacy_for_benchmark, compute_compress_plan, detect_ffmpeg_svtav1_path,
+        peek_mp4_metadata,
+    };
+
+    if !path.exists() {
+        bail!("Clip not found for --test-compress: {}", path.display());
+    }
+    let orig_bytes = std::fs::metadata(path)
+        .with_context(|| format!("Cannot stat {}", path.display()))?
+        .len();
+    let meta = peek_mp4_metadata(path)
+        .with_context(|| format!("Cannot parse MP4 metadata for {}", path.display()))?;
+    let has_audio = meta.audio_track_count > 0;
+    let clip_dur = meta.duration_secs.max(1.0);
+    let ffmpeg_avail = detect_ffmpeg_svtav1_path().is_some();
+
+    info!(
+        path = %path.display(),
+        orig_mb = format_args!("{:.2}", orig_bytes as f64 / (1024.0 * 1024.0)),
+        res = format_args!("{}x{}", meta.width, meta.height),
+        fps = format_args!("{:.1}", meta.fps),
+        dur = format_args!("{:.2}s", clip_dur),
+        audio_tracks = meta.audio_track_count,
+        ffmpeg_svtav1_available = ffmpeg_avail,
+        "Running headless offline compression benchmark (--test-compress): BEFORE legacy CPU vs AFTER v0.4.6 GPU zero-copy"
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!("rust-replay-bench-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    for target_mb in [10u32, 25u32] {
+        let plan = compute_compress_plan(
+            clip_dur,
+            meta.width,
+            meta.height,
+            has_audio,
+            CompressMode::TargetSizeMb(target_mb),
+        );
+
+        // 1. BEFORE: legacy v0.4.5 CPU IMFSinkWriter path
+        let legacy_dst = tmp_dir.join(format!("bench_before_{target_mb}mb.mp4"));
+        let req_before = CompressRequest {
+            src_path: path.to_path_buf(),
+            dst_path: legacy_dst.clone(),
+            in_secs: None,
+            out_secs: None,
+            plan: plan.clone(),
+            audio_mix: AudioMixSettings::default(),
+            backend: CompressBackend::HardwareGpu,
+        };
+        let prog_b = Arc::new(AtomicU32::new(0));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let res_before = compress_clip_legacy_for_benchmark(
+            &req_before,
+            prog_b,
+            cancel_b,
+            Arc::new(|| {}),
+        )?;
+        let wall_before = t0.elapsed().as_secs_f64();
+        let out_mb_before = res_before.size_bytes as f64 / (1024.0 * 1024.0);
+        let meta_before = peek_mp4_metadata(&legacy_dst);
+        let _ = std::fs::remove_file(&legacy_dst);
+
+        info!(
+            target_mb,
+            mode = "BEFORE_LEGACY_CPU",
+            elapsed_s = format_args!("{:.2}", wall_before),
+            speed_x = format_args!("{:.2}x", clip_dur / wall_before.max(0.01)),
+            out_mb = format_args!("{:.2}", out_mb_before),
+            fits_target = out_mb_before <= target_mb as f64,
+            out_res = format_args!("{}x{}", plan.out_width, plan.out_height),
+            valid_mp4 = meta_before.is_some(),
+            out_dur = format_args!(
+                "{:.2}s",
+                meta_before.as_ref().map(|m| m.duration_secs).unwrap_or(0.0)
+            ),
+            out_audio_tracks = meta_before.as_ref().map(|m| m.audio_track_count).unwrap_or(0),
+            "Compress benchmark BEFORE result"
+        );
+
+        // 2. AFTER: v0.4.6 zero-copy VRAM GPU pipeline
+        let gpu_dst = tmp_dir.join(format!("bench_after_{target_mb}mb.mp4"));
+        let req_after = CompressRequest {
+            src_path: path.to_path_buf(),
+            dst_path: gpu_dst.clone(),
+            in_secs: None,
+            out_secs: None,
+            plan: plan.clone(),
+            audio_mix: AudioMixSettings::default(),
+            backend: CompressBackend::HardwareGpu,
+        };
+        let prog_a = Arc::new(AtomicU32::new(0));
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        let t1 = Instant::now();
+        let res_after = compress_clip(&req_after, prog_a, cancel_a, Arc::new(|| {}))?;
+        let wall_after = t1.elapsed().as_secs_f64();
+        let out_mb_after = res_after.size_bytes as f64 / (1024.0 * 1024.0);
+        let meta_after = peek_mp4_metadata(&gpu_dst);
+        let _ = std::fs::remove_file(&gpu_dst);
+
+        info!(
+            target_mb,
+            mode = "AFTER_GPU_ZERO_COPY",
+            elapsed_s = format_args!("{:.2}", wall_after),
+            speed_x = format_args!("{:.2}x", clip_dur / wall_after.max(0.01)),
+            speedup_vs_before = format_args!("{:.2}x", wall_before / wall_after.max(0.01)),
+            out_mb = format_args!("{:.2}", out_mb_after),
+            fits_target = out_mb_after <= target_mb as f64,
+            out_res = format_args!("{}x{}", plan.out_width, plan.out_height),
+            valid_mp4 = meta_after.is_some(),
+            out_dur = format_args!(
+                "{:.2}s",
+                meta_after.as_ref().map(|m| m.duration_secs).unwrap_or(0.0)
+            ),
+            out_audio_tracks = meta_after.as_ref().map(|m| m.audio_track_count).unwrap_or(0),
+            "Compress benchmark AFTER result"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    info!("Headless offline compression benchmark completed cleanly.");
     Ok(())
 }
 

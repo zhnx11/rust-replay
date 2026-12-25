@@ -885,6 +885,7 @@ pub struct Mp4ClipMeta {
     pub fps: u32,
     pub codec: String,
     pub duration_secs: f64,
+    pub audio_track_count: u8,
 }
 
 impl Mp4ClipMeta {
@@ -942,15 +943,32 @@ pub fn peek_mp4_metadata(path: &Path) -> Option<Mp4ClipMeta> {
 
 fn parse_moov_video_meta(moov: &[u8]) -> Option<Mp4ClipMeta> {
     let mut offset = 0usize;
+    let mut video_meta: Option<Mp4ClipMeta> = None;
+    let mut audio_tracks: u8 = 0;
     while let Some((btype, body, next)) = next_box(moov, offset) {
         offset = next;
         if btype == b"trak" {
-            if let Some(meta) = parse_trak_if_video(body) {
-                return Some(meta);
+            if is_audio_trak(body) {
+                audio_tracks = audio_tracks.saturating_add(1);
+            } else if video_meta.is_none() {
+                video_meta = parse_trak_if_video(body);
             }
         }
     }
-    None
+    if let Some(ref mut meta) = video_meta {
+        meta.audio_track_count = audio_tracks;
+    }
+    video_meta
+}
+
+fn is_audio_trak(trak: &[u8]) -> bool {
+    let Some(mdia) = find_child_box(trak, b"mdia") else {
+        return false;
+    };
+    let Some(hdlr) = find_child_box(mdia, b"hdlr") else {
+        return false;
+    };
+    hdlr.len() >= 12 && &hdlr[8..12] == b"soun"
 }
 
 fn parse_trak_if_video(trak: &[u8]) -> Option<Mp4ClipMeta> {
@@ -1028,6 +1046,7 @@ fn parse_trak_if_video(trak: &[u8]) -> Option<Mp4ClipMeta> {
         fps,
         codec,
         duration_secs,
+        audio_track_count: 0,
     })
 }
 

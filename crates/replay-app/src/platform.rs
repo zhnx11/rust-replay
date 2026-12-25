@@ -22,6 +22,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
@@ -542,6 +543,14 @@ pub fn open_url_in_browser(url: &str) {
     let target = HSTRING::from(url);
     unsafe {
         let _ = ShellExecuteW(None, &verb, &target, None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Asks Windows to trim unused pages from this process's Working Set when the UI window is
+/// hidden in the system tray (the active replay ring buffer remains untouched in RAM).
+pub fn trim_process_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
