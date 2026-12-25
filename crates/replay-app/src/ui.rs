@@ -1919,7 +1919,7 @@ impl ReplayApp {
 }
 
 impl eframe::App for ReplayApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.process_commands(ctx);
 
         // Expire non-error transient feedback after 4 seconds so sticky bar disappears cleanly.
@@ -1937,11 +1937,17 @@ impl eframe::App for ReplayApp {
                 self.window_visible = false;
                 self.binding_hotkey = None;
                 self.close_preview();
+                if let Some(gl) = frame.gl() {
+                    self.zero_copy_presenter.release_clip_slots_if_stale(gl);
+                }
                 info!("Window hidden to system tray on close (X)");
             } else {
                 info!("Exiting application on close (X) per user setting");
                 self.exiting = true;
                 self.close_preview();
+                if let Some(gl) = frame.gl() {
+                    self.zero_copy_presenter.release_clip_slots_if_stale(gl);
+                }
             }
         }
 
@@ -3008,13 +3014,16 @@ impl ReplayApp {
                         let tex_ms = t_tex.elapsed().as_secs_f32() * 1000.0;
 
                         match zc_res {
-                            Ok((tex_id, size_vec)) => {
+                            Ok(Some((tex_id, size_vec))) => {
                                 active.display_tex_info = Some((tex_id, size_vec));
                                 if active.telemetry.color_image_ms.len() < 1024 {
                                     active.telemetry.color_image_ms.push(0.0);
                                     active.telemetry.tex_set_ms.push(tex_ms);
                                 }
                                 active.telemetry.uploaded_frames += 1;
+                            }
+                            Ok(None) => {
+                                // Stale generation lease after clip switch or resize — ignore safely.
                             }
                             Err(err) => {
                                 self.zero_copy_presenter.log_fallback_once(&err);

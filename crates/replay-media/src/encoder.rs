@@ -459,6 +459,10 @@ impl HardwareEncoder {
         self.config.latency_mode
     }
 
+    pub fn has_sequence_header_changed(&self) -> bool {
+        self.seq_header_changed_on_reinit
+    }
+
     /// Returns `true` once if the most recent MFT re-initialization produced different
     /// `MF_MT_MPEG_SEQUENCE_HEADER` extradata bytes after its first IDR packet.
     pub fn take_sequence_header_changed(&mut self) -> bool {
@@ -514,7 +518,7 @@ impl HardwareEncoder {
         let prev_seq_hdr = extract_sequence_header_blob(&self.output_media_type);
         let prev_frames = self.frames_submitted;
         let prev_packets = self.packets_produced;
-        let next_ver = self.output_type_version.wrapping_add(1);
+        let prev_ver = self.output_type_version;
 
         // Cleanly detach and shut down the old MFT instance before re-activating.
         if let Some(ref mft) = self.mft {
@@ -549,18 +553,28 @@ impl HardwareEncoder {
         }
 
         let mut rebuilt = if let Some((name, act)) = chosen_activate {
-            Self::try_init_mft(act, name, dxgi_manager, &updated_cfg, self.codec)?
+            match Self::try_init_mft(act, name, dxgi_manager, &updated_cfg, self.codec) {
+                Ok(enc) => enc,
+                Err(_) => Self::new(dxgi_manager, &updated_cfg)?,
+            }
         } else {
             Self::new(dxgi_manager, &updated_cfg)?
         };
 
         rebuilt.frames_submitted = prev_frames;
         rebuilt.packets_produced = prev_packets;
-        rebuilt.output_type_version = next_ver;
+        // Keep `output_type_version == prev_ver` until the new MFT encodes its first IDR frame
+        // and `refresh_output_media_type()` populates the real `av1C` / SPS+PPS extradata!
+        // That prevents overwriting `SharedVideoMediaType` with an empty pre-frame-0 sequence
+        // header if the user clicks "Save Replay" during the ~30-60 ms reinit window.
+        rebuilt.output_type_version = prev_ver;
         if !prev_seq_hdr.is_empty() {
             let cur_hdr = extract_sequence_header_blob(&rebuilt.output_media_type);
             if !cur_hdr.is_empty() {
                 rebuilt.seq_header_changed_on_reinit = cur_hdr != prev_seq_hdr;
+                if rebuilt.seq_header_changed_on_reinit {
+                    rebuilt.output_type_version = prev_ver.wrapping_add(1);
+                }
             } else {
                 rebuilt.pre_reinit_seq_header = Some(prev_seq_hdr);
             }

@@ -586,20 +586,24 @@ impl WglDxInteropPresenter {
 
     /// Blits a GPU-completed shared D3D11 VRAM texture directly into the persistent `GL_RGBA8`
     /// `egui` texture via `WGL_NV_DX_interop2` + `glBlitFramebuffer` (zero CPU readback).
+    /// Returns `Ok(None)` if `lease` belonged to a stale generation (already superseded by a clip
+    /// switch or resolution change), so the caller skips painting without disabling zero-copy.
     pub fn present_lease_in_eframe(
         &mut self,
         gl: &glow::Context,
         lease: &SharedSlotLease,
         mut register_eframe: impl FnMut(glow::Texture) -> egui::TextureId,
-    ) -> Result<(egui::TextureId, egui::Vec2)> {
-        self.blit_lease_to_display(gl, lease, Some(&mut register_eframe))?;
+    ) -> Result<Option<(egui::TextureId, egui::Vec2)>> {
+        if !self.blit_lease_to_display(gl, lease, Some(&mut register_eframe))? {
+            return Ok(None);
+        }
         let tex_id = self
             .egui_tex_id
             .context("Zero-copy glow texture was not registered with eframe")?;
-        Ok((
+        Ok(Some((
             tex_id,
             egui::Vec2::new(lease.width() as f32, lease.height() as f32),
-        ))
+        )))
     }
 
     /// Headless benchmark / pixel-verification entry point (does not require `eframe::Frame`).
@@ -608,7 +612,7 @@ impl WglDxInteropPresenter {
         gl: &glow::Context,
         lease: &SharedSlotLease,
     ) -> Result<(u32, u32)> {
-        self.blit_lease_to_display(gl, lease, None)?;
+        let _ = self.blit_lease_to_display(gl, lease, None)?;
         Ok((lease.width(), lease.height()))
     }
 
@@ -627,10 +631,10 @@ impl WglDxInteropPresenter {
         gl: &glow::Context,
         lease: &SharedSlotLease,
         register_eframe: Option<&mut dyn FnMut(glow::Texture) -> egui::TextureId>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !lease.begin_presenting() {
             // Stale generation lease after clip/resolution change — ignore cleanly.
-            return Ok(());
+            return Ok(false);
         }
 
         let w = lease.width();
@@ -655,7 +659,76 @@ impl WglDxInteropPresenter {
         let src_gl_tex = self.slots[slot_idx].gl_tex;
         let mut interop_obj = self.slots[slot_idx].interop_obj;
 
-        // Save all GL state touched by FBO blitting so `egui_glow` is never disturbed.
+        let locked_ok = unsafe { (fns.lock_objects)(dx_dev_handle, 1, &mut interop_obj) != 0 };
+        if !locked_ok {
+            // Release stale/removed interop objects immediately so VRAM handles never linger.
+            let dev_removed = self
+                .d3d_device
+                .as_ref()
+                .is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err());
+            if dev_removed {
+                self.teardown_device(gl);
+            } else {
+                self.unregister_slots(gl);
+            }
+            bail!("wglDXLockObjectsNV failed for shared D3D11 preview slot {slot_idx}");
+        }
+
+        // RAII guard guarantees FBO bindings, GL_FRAMEBUFFER_SRGB, GL_SCISSOR_TEST, texture
+        // binding, and wglDXUnlockObjectsNV are ALWAYS restored even on early exit or panic.
+        struct GlBlitGuard<'a> {
+            gl: &'a glow::Context,
+            unlock_fn: FnWglDxUnlockObjectsNV,
+            dx_dev_handle: HANDLE,
+            interop_obj: HANDLE,
+            read_fbo: glow::Framebuffer,
+            draw_fbo: glow::Framebuffer,
+            prev_read_fbo: Option<glow::Framebuffer>,
+            prev_draw_fbo: Option<glow::Framebuffer>,
+            prev_tex_2d: Option<glow::Texture>,
+            prev_srgb: bool,
+            prev_scissor: bool,
+        }
+
+        impl Drop for GlBlitGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.read_fbo));
+                    self.gl.framebuffer_texture_2d(
+                        glow::READ_FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D,
+                        None,
+                        0,
+                    );
+                    self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw_fbo));
+                    self.gl.framebuffer_texture_2d(
+                        glow::DRAW_FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D,
+                        None,
+                        0,
+                    );
+                    let mut obj = self.interop_obj;
+                    let _ = (self.unlock_fn)(self.dx_dev_handle, 1, &mut obj);
+
+                    self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.prev_read_fbo);
+                    self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.prev_draw_fbo);
+                    self.gl.bind_texture(glow::TEXTURE_2D, self.prev_tex_2d);
+                    if self.prev_srgb {
+                        self.gl.enable(glow::FRAMEBUFFER_SRGB);
+                    } else {
+                        self.gl.disable(glow::FRAMEBUFFER_SRGB);
+                    }
+                    if self.prev_scissor {
+                        self.gl.enable(glow::SCISSOR_TEST);
+                    } else {
+                        self.gl.disable(glow::SCISSOR_TEST);
+                    }
+                }
+            }
+        }
+
         let prev_read_fbo =
             unsafe { NonZeroU32::new(gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) as u32) }
                 .map(glow::NativeFramebuffer);
@@ -668,10 +741,19 @@ impl WglDxInteropPresenter {
         let prev_srgb = unsafe { gl.is_enabled(glow::FRAMEBUFFER_SRGB) };
         let prev_scissor = unsafe { gl.is_enabled(glow::SCISSOR_TEST) };
 
-        let locked_ok = unsafe { (fns.lock_objects)(dx_dev_handle, 1, &mut interop_obj) != 0 };
-        if !locked_ok {
-            bail!("wglDXLockObjectsNV failed for shared D3D11 preview slot {slot_idx}");
-        }
+        let _guard = GlBlitGuard {
+            gl,
+            unlock_fn: fns.unlock_objects,
+            dx_dev_handle,
+            interop_obj,
+            read_fbo,
+            draw_fbo,
+            prev_read_fbo,
+            prev_draw_fbo,
+            prev_tex_2d,
+            prev_srgb,
+            prev_scissor,
+        };
 
         unsafe {
             if prev_srgb {
@@ -716,37 +798,9 @@ impl WglDxInteropPresenter {
                 glow::COLOR_BUFFER_BIT,
                 glow::NEAREST,
             );
-
-            // Detach interop texture from READ_FRAMEBUFFER before unlocking back to D3D11!
-            gl.framebuffer_texture_2d(
-                glow::READ_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                None,
-                0,
-            );
-            gl.framebuffer_texture_2d(
-                glow::DRAW_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                None,
-                0,
-            );
-
-            let _ = (fns.unlock_objects)(dx_dev_handle, 1, &mut interop_obj);
-
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read_fbo);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo);
-            gl.bind_texture(glow::TEXTURE_2D, prev_tex_2d);
-            if prev_srgb {
-                gl.enable(glow::FRAMEBUFFER_SRGB);
-            }
-            if prev_scissor {
-                gl.enable(glow::SCISSOR_TEST);
-            }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Reads back `display_tex` RGBA bytes for `--test-preview` pixel/gamma/Y-orientation verification.

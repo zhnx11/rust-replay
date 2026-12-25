@@ -1000,6 +1000,15 @@ impl QualityWatchdog {
         if session_elapsed_secs < QUALITY_WATCHDOG_WARMUP_SECS + QUALITY_WATCHDOG_WINDOW_SECS * 0.5 {
             return WatchdogAction::None;
         }
+        // If `window_secs > 6.0` (e.g. capture paused / minimized / Alt-Tab `Reinitializing`
+        // starved `frame_rx`), treat the window as a pause rather than real-time overload or
+        // cooldown progress.
+        if window_secs > QUALITY_WATCHDOG_WINDOW_SECS + 2.0 || window_frames < 60 {
+            self.consecutive_overload_windows = 0;
+            self.pending_target_qvs = None;
+            self.last_live_set_applied = false;
+            return WatchdogAction::None;
+        }
         if self.cooldown_remaining_secs > 0.0 {
             self.cooldown_remaining_secs = (self.cooldown_remaining_secs - window_secs).max(0.0);
             self.consecutive_overload_windows = 0;
@@ -1007,8 +1016,7 @@ impl QualityWatchdog {
             return WatchdogAction::None;
         }
 
-        let overloaded = window_frames >= 15
-            && window_avg_input_ms > QUALITY_WATCHDOG_MAX_INPUT_MS
+        let overloaded = window_avg_input_ms > QUALITY_WATCHDOG_MAX_INPUT_MS
             && window_dropped_frames >= QUALITY_WATCHDOG_MIN_DROPPED;
 
         if !overloaded {
@@ -1127,8 +1135,9 @@ fn spawn_encoder_thread(
                         *last_mt_ver = cur_ver;
                     }
                 }
-                if encoder.take_sequence_header_changed() {
+                if encoder.has_sequence_header_changed() {
                     if let Some(first_kf) = packets.iter().find(|p| p.is_keyframe) {
+                        let _ = encoder.take_sequence_header_changed();
                         warn!(
                             new_idr_pts_100ns = first_kf.pts_100ns,
                             "MFT sequence header changed across QualityVsSpeed reinit; trimming pre-reinit video GOPs to new IDR"
@@ -1270,12 +1279,21 @@ fn spawn_encoder_thread(
                             );
                             match encoder.reinit_with_quality_vs_speed(&dxgi_manager.0, to_qvs) {
                                 Ok(flushed_pkts) => {
-                                    if !flushed_pkts.is_empty() {
-                                        let _ = publish_packets(
-                                            flushed_pkts,
-                                            &mut encoder,
-                                            &mut last_mt_ver,
-                                        );
+                                    // Push packets drained from the OLD MFT directly without touching
+                                    // `shared_mt` or consuming the NEW MFT's sequence-header flag.
+                                    let flushed_count = flushed_pkts.len() as u64;
+                                    if flushed_count > 0 {
+                                        total_packets_produced
+                                            .fetch_add(flushed_count, Ordering::Relaxed);
+                                        for pkt in flushed_pkts {
+                                            encoded_video_bytes.fetch_add(
+                                                pkt.data.len() as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                            let pkt = Arc::new(pkt);
+                                            live_hub.send_video(&pkt);
+                                            ring_buffer.push_video(pkt);
+                                        }
                                     }
                                     is_async = encoder.is_async();
                                     watchdog.record_reinit_completed(
@@ -2760,6 +2778,15 @@ mod tests {
         // Drops without MFT input overload (avg_input_ms <= 12.0) -> None.
         assert_eq!(
             wd.evaluate_window(14.0, 4.0, 240, 4.0, 5),
+            WatchdogAction::None
+        );
+        // Starved / alt-tabbed / capture-reinit window (long pause or < 60 frames) -> None.
+        assert_eq!(
+            wd.evaluate_window(18.0, 12.0, 200, 18.0, 10),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            wd.evaluate_window(22.0, 4.0, 25, 18.0, 10),
             WatchdogAction::None
         );
         // Disabled in LowLatency mode.
