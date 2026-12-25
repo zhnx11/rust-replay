@@ -46,7 +46,7 @@ pub struct RingBuffer {
 
 impl RingBuffer {
     pub fn new(max_duration: Duration) -> Self {
-        let max_duration_hns = (max_duration.as_nanos() / 100) as i64;
+        let max_duration_hns = i64::try_from(max_duration.as_nanos() / 100).unwrap_or(i64::MAX);
         Self {
             inner: Mutex::new(RingBufferInner {
                 video: VecDeque::with_capacity(2048),
@@ -61,7 +61,7 @@ impl RingBuffer {
     /// Pushes a compressed video packet and evicts whole GOPs from the front whenever the
     /// video time span exceeds `max_duration`, guaranteeing a keyframe at index 0.
     pub fn push_video(&self, packet: Arc<EncodedPacket>) {
-        let mut inner = self.inner.lock().expect("RingBuffer mutex poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         // Never start the video buffer on a non-keyframe.
         if inner.video.is_empty() && !packet.is_keyframe {
@@ -99,7 +99,7 @@ impl RingBuffer {
     /// Pushes a compressed AAC audio packet onto the specified track and evicts stale packets
     /// older than `max_duration + margin`.
     pub fn push_audio(&self, track: AudioTrack, packet: Arc<EncodedAudioPacket>) {
-        let mut inner = self.inner.lock().expect("RingBuffer mutex poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let max_span = inner.max_duration_hns.saturating_add(AUDIO_TRIM_MARGIN_HNS);
         inner.total_bytes += packet.data.len();
 
@@ -124,19 +124,15 @@ impl RingBuffer {
     /// Zero-copy RAM snapshot: clones only `Arc` references starting from the first video keyframe
     /// (`start_pts ..= end_pts`) and extracts all audio packets overlapping `[start_pts, end_pts]`.
     pub fn snapshot(&self) -> Option<ReplaySnapshot> {
-        let inner = self.inner.lock().expect("RingBuffer mutex poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let first_kf_idx = inner.video.iter().position(|p| p.is_keyframe)?;
 
         let mut video = Vec::with_capacity(inner.video.len() - first_kf_idx);
         for pkt in inner.video.iter().skip(first_kf_idx) {
             video.push(Arc::clone(pkt));
         }
-        if video.is_empty() {
-            return None;
-        }
-
+        let last_v = video.last()?;
         let start_pts = video[0].pts_100ns;
-        let last_v = video.last().unwrap();
         let end_pts = last_v.pts_100ns.saturating_add(last_v.duration_100ns);
 
         let system_audio = slice_audio_range(&inner.system_audio, start_pts, end_pts);
@@ -152,7 +148,7 @@ impl RingBuffer {
     }
 
     pub fn stats(&self) -> RingBufferStats {
-        let inner = self.inner.lock().expect("RingBuffer mutex poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let duration_secs = match (inner.video.front(), inner.video.back()) {
             (Some(front), Some(back)) => {
                 let span_hns = back

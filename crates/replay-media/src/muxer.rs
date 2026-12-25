@@ -11,8 +11,9 @@ use chrono::Local;
 use tracing::{error, info, warn};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFSinkWriter, MF_MT_FRAME_RATE, MF_SINK_WRITER_DISABLE_THROTTLING,
-    MF_TRANSCODE_CONTAINERTYPE, MFCreateAttributes, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4,
+    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFCreateAttributes, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFSampleExtension_CleanPoint, MFSTARTUP_FULL,
+    MFShutdown, MFStartup, MFTranscodeContainerType_MPEG4,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HSTRING;
@@ -83,13 +84,13 @@ impl LivePacketHub {
     }
 
     pub fn attach(&self, tx: mpsc::Sender<LiveMuxPacket>) {
-        *self.sender.lock().unwrap() = Some(tx);
+        *self.sender.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         self.active.store(true, Ordering::Release);
     }
 
     pub fn detach(&self) -> Option<mpsc::Sender<LiveMuxPacket>> {
         self.active.store(false, Ordering::Release);
-        self.sender.lock().unwrap().take()
+        self.sender.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     #[inline]
@@ -97,10 +98,9 @@ impl LivePacketHub {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        if let Ok(guard) = self.sender.lock() {
-            if let Some(ref tx) = *guard {
-                let _ = tx.send(LiveMuxPacket::Video(Arc::clone(pkt)));
-            }
+        let guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(LiveMuxPacket::Video(Arc::clone(pkt)));
         }
     }
 
@@ -109,14 +109,13 @@ impl LivePacketHub {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        if let Ok(guard) = self.sender.lock() {
-            if let Some(ref tx) = *guard {
-                let msg = match track {
-                    AudioTrack::GameSystem => LiveMuxPacket::Track1Audio(Arc::clone(pkt)),
-                    AudioTrack::Microphone => LiveMuxPacket::Track2Mic(Arc::clone(pkt)),
-                };
-                let _ = tx.send(msg);
-            }
+        let guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard {
+            let msg = match track {
+                AudioTrack::GameSystem => LiveMuxPacket::Track1Audio(Arc::clone(pkt)),
+                AudioTrack::Microphone => LiveMuxPacket::Track2Mic(Arc::clone(pkt)),
+            };
+            let _ = tx.send(msg);
         }
     }
 }
@@ -166,25 +165,45 @@ impl LiveMp4Recorder {
     }
 }
 
-struct ThreadComGuard;
+/// RAII guard for COM MTA + Media Foundation on background muxer threads.
+/// Holds an independent `MFStartup` reference count so concurrent `ReplayEngine::stop()`
+/// (`MFShutdown`) can never tear down Media Foundation while `IMFSinkWriter::Finalize` is running.
+struct ThreadComGuard {
+    com_ok: bool,
+    mf_ok: bool,
+}
 
 impl ThreadComGuard {
     fn init() -> Result<Self> {
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr.is_err() {
-                return Err(windows::core::Error::from(hr))
-                    .context("Muxer thread CoInitializeEx(COINIT_MULTITHREADED) failed");
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // S_OK and S_FALSE require a matching CoUninitialize; RPC_E_CHANGED_MODE does not.
+        let com_ok = com_hr.is_ok();
+        if let Err(err) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
             }
+            return Err(err).context("MFStartup failed in MP4 muxer thread");
         }
-        Ok(Self)
+        Ok(Self {
+            com_ok,
+            mf_ok: true,
+        })
     }
 }
 
 impl Drop for ThreadComGuard {
     fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
+        if self.mf_ok {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+        if self.com_ok {
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -673,7 +692,7 @@ fn cfr_slot_index(raw_pts: i64, start_pts: i64, fps: u32) -> u64 {
 #[inline]
 fn cfr_video_pts_100ns(frame_idx: u64, fps: u32) -> i64 {
     let fps_u128 = fps.max(1) as u128;
-    (((frame_idx as u128) * 10_000_000u128 + (fps_u128 - 1)) / fps_u128) as i64
+    ((frame_idx as u128) * 10_000_000u128).div_ceil(fps_u128) as i64
 }
 
 /// Constant CFR video sample duration in 100ns ticks.
@@ -701,8 +720,8 @@ fn write_sample(
     duration_hns: i64,
     is_clean_point: bool,
 ) -> Result<()> {
+    let len = u32::try_from(data.len()).context("Encoded media packet exceeds u32::MAX bytes")?;
     unsafe {
-        let len = data.len() as u32;
         let buffer = MFCreateMemoryBuffer(len).context("MFCreateMemoryBuffer failed")?;
         let mut dst_ptr: *mut u8 = std::ptr::null_mut();
         buffer
@@ -1023,7 +1042,7 @@ fn find_child_box<'a>(data: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
-fn next_box<'a>(data: &'a [u8], offset: usize) -> Option<(&'a [u8; 4], &'a [u8], usize)> {
+fn next_box(data: &[u8], offset: usize) -> Option<(&[u8; 4], &[u8], usize)> {
     if offset + 8 > data.len() {
         return None;
     }

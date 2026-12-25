@@ -1011,7 +1011,7 @@ pub fn render_empty_library_steps(
                 "Запусти игру",
                 "rust-replay автоматически подхватит игру и будет держать буфер в RAM.",
                 None,
-                |p, rect| draw_step1_gamepad(p, rect),
+                draw_step1_gamepad,
             );
 
             // Card 2: Press hotkey
@@ -1021,7 +1021,7 @@ pub fn render_empty_library_steps(
                 "Нажми",
                 &format!("Мгновенно сохранит последние {dur_txt} геймплея без просадок FPS."),
                 Some(hotkey),
-                |p, rect| draw_step2_monitor_replay(p, rect),
+                draw_step2_monitor_replay,
             );
 
             // Card 3: Browse & share
@@ -1030,7 +1030,7 @@ pub fn render_empty_library_steps(
                 "Смотри и делись",
                 "Открывай предпросмотр прямо здесь и копируй клипы в Discord по Ctrl+V.",
                 None,
-                |p, rect| draw_step3_clip_grid(p, rect),
+                draw_step3_clip_grid,
             );
         });
     });

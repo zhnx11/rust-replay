@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -344,7 +344,7 @@ impl SharedMicPcm {
         if stereo_48k.is_empty() {
             return;
         }
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.extend(stereo_48k.iter().copied());
         if q.len() > MAX_MIC_MIX_QUEUE_I16 {
             let excess = q.len() - MAX_MIC_MIX_QUEUE_I16;
@@ -356,7 +356,7 @@ impl SharedMicPcm {
 
     /// Mixes available microphone PCM samples into `game_chunk` in-place using smooth soft clipping.
     pub fn mix_into(&self, game_chunk: &mut [i16]) {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let available = q.len().min(game_chunk.len());
         for dst in game_chunk.iter_mut().take(available) {
             if let Some(mic_s) = q.pop_front() {
@@ -519,6 +519,7 @@ fn apply_system_volume_and_measure(samples: &mut [i16], volume: f32) -> f32 {
 /// captured alongside the active game in `ProcessLoopback` mode.
 #[derive(Clone, Default)]
 pub struct ExtraAppsMixer {
+    active_count: Arc<AtomicUsize>,
     channels: Arc<Mutex<Vec<(u32, String, SharedMicPcm)>>>,
 }
 
@@ -529,45 +530,51 @@ impl ExtraAppsMixer {
 
     pub fn register_channel(&self, pid: u32, exe_name: String) -> SharedMicPcm {
         let buf = SharedMicPcm::new();
-        let mut guard = self.channels.lock().unwrap();
+        let mut guard = self.channels.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|(p, _, _)| *p != pid);
         guard.push((pid, exe_name, buf.clone()));
+        self.active_count.store(guard.len(), Ordering::Release);
         buf
     }
 
     pub fn unregister_pid(&self, pid: u32) {
-        self.channels.lock().unwrap().retain(|(p, _, _)| *p != pid);
+        let mut guard = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(p, _, _)| *p != pid);
+        self.active_count.store(guard.len(), Ordering::Release);
     }
 
     pub fn clear(&self) {
-        self.channels.lock().unwrap().clear();
+        let mut guard = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        self.active_count.store(0, Ordering::Release);
     }
 
     /// Mixes all active extra-app PCM channels into `game_chunk` in-place, scaling by
     /// `system_volume` and using smooth soft clipping (`clamp(-1.0, 1.0)`).
+    /// Fast-paths in a single atomic load with zero mutex locks and zero heap allocations when
+    /// no extra applications are currently mixed.
     pub fn mix_into(&self, game_chunk: &mut [i16], system_volume: f32) {
-        let channels: Vec<SharedMicPcm> = {
-            let guard = self.channels.lock().unwrap();
-            if guard.is_empty() {
-                return;
-            }
-            guard.iter().map(|(_, _, c)| c.clone()).collect()
-        };
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let guard = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return;
+        }
         if system_volume <= 0.0001 {
-            for ch in &channels {
-                let mut q = ch.queue.lock().unwrap();
+            for (_, _, ch) in guard.iter() {
+                let mut q = ch.queue.lock().unwrap_or_else(|e| e.into_inner());
                 let drop_n = q.len().min(game_chunk.len());
                 q.drain(0..drop_n);
             }
             return;
         }
-        for ch in &channels {
-            let mut q = ch.queue.lock().unwrap();
+        for (_, _, ch) in guard.iter() {
+            let mut q = ch.queue.lock().unwrap_or_else(|e| e.into_inner());
             let available = q.len().min(game_chunk.len());
             for dst in game_chunk.iter_mut().take(available) {
                 if let Some(raw_s) = q.pop_front() {
-                    let scaled = ((raw_s as f32 / 32768.0) * system_volume)
-                        .clamp(-1.0, 1.0);
+                    let scaled = ((raw_s as f32 / 32768.0) * system_volume).clamp(-1.0, 1.0);
                     let extra_i16 = (scaled * 32767.0).round() as i16;
                     *dst = soft_clip_mix(*dst, extra_i16);
                 }
@@ -1395,10 +1402,12 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Im
         &self,
         _activateoperation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
-        let (lock, cvar) = &*self.done;
-        let mut completed = lock.lock().unwrap();
-        *completed = true;
-        cvar.notify_all();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (lock, cvar) = &*self.done;
+            let mut completed = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *completed = true;
+            cvar.notify_all();
+        }));
         Ok(())
     }
 }
@@ -3257,10 +3266,10 @@ fn init_process_loopback(target_pid: u32) -> Result<(IAudioClient, IAudioCapture
 
     {
         let (lock, cvar) = &*done;
-        let guard = lock.lock().unwrap();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (guard, timeout) = cvar
             .wait_timeout_while(guard, Duration::from_secs(5), |completed| !*completed)
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         if timeout.timed_out() && !*guard {
             bail!("Timed out waiting for ActivateAudioInterfaceAsync(ProcessLoopback)");
         }

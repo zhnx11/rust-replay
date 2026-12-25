@@ -253,7 +253,7 @@ fn run_overlay_thread(
     });
 
     let raw_ptr = (&mut *state as *mut OverlayRuntime) as usize;
-    *OVERLAY_STATE.lock().unwrap() = Some(raw_ptr);
+    *OVERLAY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw_ptr);
 
     let tid = unsafe { GetCurrentThreadId() };
     let _ = ready_tx.send(Ok((tid, toast_hwnd.0 as isize)));
@@ -270,8 +270,11 @@ fn run_overlay_thread(
         }
     }
 
-    *OVERLAY_STATE.lock().unwrap() = None;
+    *OVERLAY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     unsafe {
+        if state.toast_active {
+            let _ = KillTimer(Some(toast_hwnd), TIMER_TOAST_ANIM);
+        }
         let _ = DestroyWindow(toast_hwnd);
         let _ = DestroyWindow(indicator_hwnd);
         let _ = DestroyWindow(panel_hwnd);
@@ -1027,6 +1030,12 @@ fn draw_text_alpha(
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             &font_name,
         );
+        if hfont.is_invalid() {
+            SelectObject(hdc, old_bmp);
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc);
+            return;
+        }
         let old_font = SelectObject(hdc, hfont.into());
 
         SetBkMode(hdc, TRANSPARENT);

@@ -176,7 +176,7 @@ fn synthesize_preset_wav(preset: SaveSoundPreset, volume: f32) -> Vec<u8> {
                     sig += e * (body + hp_click * 0.85);
                 }
                 let t2 = t - 0.025;
-                if t2 >= 0.0 && t2 < 0.028 {
+                if (0.0..0.028).contains(&t2) {
                     let a = raised_cosine_attack(t2, 0.0012);
                     let e = a * (-t2 * 185.0).exp();
                     let body = (2.0 * PI * 1380.0 * t2).sin() * 0.45;
@@ -549,10 +549,8 @@ pub fn open_url_in_browser(url: &str) {
 pub fn get_disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
     let target = if path.exists() {
         path.to_path_buf()
-    } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
-        parent.to_path_buf()
     } else {
-        return None;
+        path.parent().filter(|p| p.exists())?.to_path_buf()
     };
     let wide = HSTRING::from(target.as_os_str());
     let mut free_avail = 0u64;

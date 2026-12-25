@@ -179,6 +179,43 @@ impl SharedVideoMediaType {
     }
 }
 
+/// Poison-resilient shared engine status paired with an atomic revision counter so 60 FPS UI
+/// repaints skip mutex locking and `String`/`Vec`/`PathBuf` cloning whenever status is unchanged.
+struct SharedEngineStatus {
+    inner: Mutex<EngineStatus>,
+    version: AtomicU64,
+}
+
+impl SharedEngineStatus {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(EngineStatus::default()),
+            version: AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    fn modify(&self, f: impl FnOnce(&mut EngineStatus)) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> EngineStatus {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn snapshot_if_changed(&self, last_version: &mut u64) -> Option<EngineStatus> {
+        let cur = self.version.load(Ordering::Acquire);
+        if cur == *last_version {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *last_version = self.version.load(Ordering::Acquire);
+        Some(guard.clone())
+    }
+}
+
 enum EngineCmd {
     SaveReplay {
         reply: Option<mpsc::SyncSender<Result<PathBuf>>>,
@@ -200,7 +237,7 @@ struct RunningSession {
 /// passthrough replay muxing, and live direct-to-disk recording (`Alt+F9`).
 pub struct ReplayEngine {
     session: Mutex<Option<RunningSession>>,
-    status: Arc<Mutex<EngineStatus>>,
+    status: Arc<SharedEngineStatus>,
     mic_controls: Arc<MicRuntimeControls>,
     system_audio_controls: Arc<SystemAudioRuntimeControls>,
     extra_audio_apps: Arc<Mutex<Vec<String>>>,
@@ -229,7 +266,7 @@ impl ReplayEngine {
     ) -> Self {
         Self {
             session: Mutex::new(None),
-            status: Arc::new(Mutex::new(EngineStatus::default())),
+            status: Arc::new(SharedEngineStatus::new()),
             mic_controls: Arc::new(MicRuntimeControls::new(
                 initial_mic_gain,
                 initial_noise_gate,
@@ -252,7 +289,10 @@ impl ReplayEngine {
     }
 
     pub fn set_extra_audio_apps(&self, apps: Vec<String>) {
-        *self.extra_audio_apps.lock().unwrap() = apps;
+        *self
+            .extra_audio_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = apps;
     }
 
     pub fn system_audio_peak(&self) -> f32 {
@@ -272,15 +312,21 @@ impl ReplayEngine {
     }
 
     pub fn set_save_sound(&self, settings: SaveSoundSettings) {
-        *self.save_sound.lock().unwrap() = settings;
+        *self
+            .save_sound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = settings;
     }
 
     pub fn set_on_saved_callback(&self, cb: SavedCallback) {
-        *self.on_saved.lock().unwrap() = Some(cb);
+        *self.on_saved.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn set_on_save_error_callback(&self, cb: SaveErrorCallback) {
-        *self.on_save_error.lock().unwrap() = Some(cb);
+        *self
+            .on_save_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     pub fn is_saving(&self) -> bool {
@@ -323,7 +369,7 @@ impl ReplayEngine {
     }
 
     pub fn start(&self, config: AppConfig) -> Result<()> {
-        let mut session_guard = self.session.lock().unwrap();
+        let mut session_guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if session_guard.is_some() {
             return Ok(());
         }
@@ -391,24 +437,30 @@ impl ReplayEngine {
             }
             Ok(Err(err)) => {
                 let _ = thread.join();
-                let mut st = self.status.lock().unwrap();
-                st.is_recording = false;
-                st.last_error = Some(format!("{err:#}"));
+                self.status.modify(|st| {
+                    st.is_recording = false;
+                    st.last_error = Some(format!("{err:#}"));
+                });
                 Err(err)
             }
             Err(_) => {
                 let _ = thread.join();
                 let err = anyhow::anyhow!("Replay engine thread exited before completing startup");
-                let mut st = self.status.lock().unwrap();
-                st.is_recording = false;
-                st.last_error = Some(format!("{err:#}"));
+                self.status.modify(|st| {
+                    st.is_recording = false;
+                    st.last_error = Some(format!("{err:#}"));
+                });
                 Err(err)
             }
         }
     }
 
     pub fn stop(&self) {
-        let running = self.session.lock().unwrap().take();
+        let running = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(session) = running {
             info!("stop(): signaling stop_flag and sending EngineCmd::Stop");
             session.stop_flag.store(true, Ordering::SeqCst);
@@ -418,18 +470,19 @@ impl ReplayEngine {
             info!("stop(): engine stopped");
         }
         self.is_saving.store(false, Ordering::Release);
-        let mut st = self.status.lock().unwrap();
-        st.is_recording = false;
-        st.is_direct_recording = false;
-        st.direct_recording_secs = 0.0;
-        st.buffer_ram_mb = 0.0;
-        st.buffered_secs = 0.0;
-        st.encoded_video_bytes = 0;
-        st.capture_warning = None;
-        st.process_loopback_pid = None;
-        st.process_loopback_name = None;
-        st.process_loopback_error = None;
-        st.active_extra_audio_apps.clear();
+        self.status.modify(|st| {
+            st.is_recording = false;
+            st.is_direct_recording = false;
+            st.direct_recording_secs = 0.0;
+            st.buffer_ram_mb = 0.0;
+            st.buffered_secs = 0.0;
+            st.encoded_video_bytes = 0;
+            st.capture_warning = None;
+            st.process_loopback_pid = None;
+            st.process_loopback_name = None;
+            st.process_loopback_error = None;
+            st.active_extra_audio_apps.clear();
+        });
     }
 
     pub fn restart(&self, new_config: AppConfig) -> Result<()> {
@@ -439,14 +492,20 @@ impl ReplayEngine {
     }
 
     pub fn is_running(&self) -> bool {
-        self.session.lock().unwrap().is_some()
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// Triggers an asynchronous replay save with a 1.0 s anti-duplicate debounce and re-entry guard.
     /// Returns `true` if the save request was queued, or `false` if debounced / paused / already saving.
     pub fn save_replay(&self) -> bool {
         {
-            let mut last = self.last_save_request.lock().unwrap();
+            let mut last = self
+                .last_save_request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(ts) = *last {
                 if ts.elapsed() < SAVE_REPLAY_DEBOUNCE {
                     info!(
@@ -463,11 +522,15 @@ impl ReplayEngine {
             *last = Some(Instant::now());
         }
 
-        let guard = self.session.lock().unwrap();
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref session) = *guard {
             if let Err(err) = session.cmd_tx.send(EngineCmd::SaveReplay { reply: None }) {
                 warn!(?err, "Could not send SaveReplay command to engine");
-                if let Some(ref cb) = *self.on_save_error.lock().unwrap() {
+                if let Some(ref cb) = *self
+                    .on_save_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
                     cb("Движок записи недоступен".to_string());
                 }
                 return false;
@@ -475,7 +538,11 @@ impl ReplayEngine {
             true
         } else {
             warn!("Save replay requested while recording is paused");
-            if let Some(ref cb) = *self.on_save_error.lock().unwrap() {
+            if let Some(ref cb) = *self
+                .on_save_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 cb("Запись на паузе — сначала возобновите буфер".to_string());
             }
             false
@@ -487,7 +554,7 @@ impl ReplayEngine {
     pub fn toggle_direct_recording(&self) -> Option<bool> {
         let (tx, rx) = mpsc::sync_channel::<bool>(1);
         {
-            let guard = self.session.lock().unwrap();
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let session = guard.as_ref()?;
             session
                 .cmd_tx
@@ -500,7 +567,7 @@ impl ReplayEngine {
     pub fn save_replay_blocking(&self) -> Result<PathBuf> {
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<PathBuf>>(1);
         {
-            let guard = self.session.lock().unwrap();
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let session = guard
                 .as_ref()
                 .context("Cannot save replay: ReplayEngine is not running")?;
@@ -517,7 +584,13 @@ impl ReplayEngine {
     }
 
     pub fn status(&self) -> EngineStatus {
-        self.status.lock().unwrap().clone()
+        self.status.snapshot()
+    }
+
+    /// Returns a cloned `EngineStatus` only when its atomic revision counter changed since
+    /// `*last_version`, avoiding mutex locks and heap clones on unchanged 60 FPS UI frames.
+    pub fn status_if_changed(&self, last_version: &mut u64) -> Option<EngineStatus> {
+        self.status.snapshot_if_changed(last_version)
     }
 }
 
@@ -1036,7 +1109,7 @@ fn run_engine_thread(
     simulate_reinit_secs: Option<f64>,
     cmd_rx: mpsc::Receiver<EngineCmd>,
     stop_flag: Arc<AtomicBool>,
-    status_shared: Arc<Mutex<EngineStatus>>,
+    status_shared: Arc<SharedEngineStatus>,
     mic_controls: Arc<MicRuntimeControls>,
     system_audio_controls: Arc<SystemAudioRuntimeControls>,
     extra_audio_apps: Arc<Mutex<Vec<String>>>,
@@ -1091,7 +1164,7 @@ fn run_session_inner(
     simulate_reinit_secs: Option<f64>,
     cmd_rx: mpsc::Receiver<EngineCmd>,
     stop_flag: Arc<AtomicBool>,
-    status_shared: Arc<Mutex<EngineStatus>>,
+    status_shared: Arc<SharedEngineStatus>,
     mic_controls: Arc<MicRuntimeControls>,
     system_audio_controls: Arc<SystemAudioRuntimeControls>,
     extra_audio_apps: Arc<Mutex<Vec<String>>>,
@@ -1403,27 +1476,28 @@ fn run_session_inner(
         || (config.mic_enabled && config.audio_mode == AudioModeConfig::Off && game_audio_worker.is_some());
 
     {
-        let mut st = status_shared.lock().unwrap();
-        st.is_recording = true;
-        st.is_direct_recording = false;
-        st.direct_recording_secs = 0.0;
-        st.active_codec = enc_info.codec_short_name.to_string();
-        st.capture_backend = capturer.backend_name().to_string();
-        st.resolution = (converter.output_width(), converter.output_height());
-        st.fps = target_fps;
-        st.buffer_ram_mb = 0.0;
-        st.buffered_secs = 0.0;
-        st.encoded_video_bytes = 0;
-        st.capture_warning = None;
-        st.last_error = None;
-        st.audio_track1_active = game_audio_worker.is_some();
-        st.mic_active = mic_active;
-        st.mic_mixed_into_track1 = mic_mixer_worker.is_some();
-        st.process_loopback_pid = current_process_pid;
-        st.process_loopback_name = current_process_name.clone();
-        st.process_loopback_error = initial_process_error;
-        st.active_extra_audio_apps.clear();
-        st.window_capture_waiting = capturer.is_window_waiting();
+        status_shared.modify(|st| {
+            st.is_recording = true;
+            st.is_direct_recording = false;
+            st.direct_recording_secs = 0.0;
+            st.active_codec = enc_info.codec_short_name.to_string();
+            st.capture_backend = capturer.backend_name().to_string();
+            st.resolution = (converter.output_width(), converter.output_height());
+            st.fps = target_fps;
+            st.buffer_ram_mb = 0.0;
+            st.buffered_secs = 0.0;
+            st.encoded_video_bytes = 0;
+            st.capture_warning = None;
+            st.last_error = None;
+            st.audio_track1_active = game_audio_worker.is_some();
+            st.mic_active = mic_active;
+            st.mic_mixed_into_track1 = mic_mixer_worker.is_some();
+            st.process_loopback_pid = current_process_pid;
+            st.process_loopback_name = current_process_name.clone();
+            st.process_loopback_error = initial_process_error;
+            st.active_extra_audio_apps.clear();
+            st.window_capture_waiting = capturer.is_window_waiting();
+        });
     }
     let _ = init_tx.send(Ok(()));
 
@@ -1532,11 +1606,13 @@ fn run_session_inner(
                             Err(err) => {
                                 error!(error = %err, "Failed to start direct recording");
                                 let msg = format!("{err:#}");
-                                {
-                                    let mut st = status_shared.lock().unwrap();
+                                status_shared.modify(|st| {
                                     st.last_error = Some(msg.clone());
-                                }
-                                if let Some(ref cb) = *on_save_error.lock().unwrap() {
+                                });
+                                if let Some(ref cb) = *on_save_error
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                {
                                     cb(msg);
                                 }
                                 false
@@ -1666,11 +1742,12 @@ fn run_session_inner(
                             .ok();
                         }
                     }
-                    let mut st = status_shared.lock().unwrap();
-                    st.audio_track1_active = game_audio_worker.is_some();
-                    st.process_loopback_pid = current_process_pid;
-                    st.process_loopback_name = current_process_name.clone();
-                    st.process_loopback_error = attach_error;
+                    status_shared.modify(|st| {
+                        st.audio_track1_active = game_audio_worker.is_some();
+                        st.process_loopback_pid = current_process_pid;
+                        st.process_loopback_name = current_process_name.clone();
+                        st.process_loopback_error = attach_error;
+                    });
                 }
             } else if let Some(active_pid) = current_process_pid {
                 // Keep capturing across Alt-Tab / temporary window minimize or HWND recreation
@@ -1700,11 +1777,12 @@ fn run_session_inner(
                         Arc::clone(&game_audio_stop),
                     )
                     .ok();
-                    let mut st = status_shared.lock().unwrap();
-                    st.audio_track1_active = game_audio_worker.is_some();
-                    st.process_loopback_pid = None;
-                    st.process_loopback_name = None;
-                    st.process_loopback_error = None;
+                    status_shared.modify(|st| {
+                        st.audio_track1_active = game_audio_worker.is_some();
+                        st.process_loopback_pid = None;
+                        st.process_loopback_name = None;
+                        st.process_loopback_error = None;
+                    });
                 }
             }
         }
@@ -1715,7 +1793,10 @@ fn run_session_inner(
         if let Some(ref mixer) = extra_apps_mixer {
             if last_extra_apps_check.elapsed() >= Duration::from_millis(1500) {
                 last_extra_apps_check = Instant::now();
-                let desired_exes = extra_audio_apps.lock().unwrap().clone();
+                let desired_exes = extra_audio_apps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
 
                 // Drop waiting-log entries for apps the user unchecked.
                 extra_app_waiting_logged.retain(|k| {
@@ -2005,7 +2086,11 @@ fn run_session_inner(
                 && !waiting_window
             {
                 if enc_bytes == 0 {
-                    if let Some(err_msg) = last_encode_error.lock().unwrap().clone() {
+                    if let Some(err_msg) = last_encode_error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
                         Some(format!("Ошибка кодирования видео (0 байт): {err_msg}"))
                     } else if total_captured_new_frames == 0 {
                         Some(format!(
@@ -2025,19 +2110,32 @@ fn run_session_inner(
                 None
             };
 
-            let mut st = status_shared.lock().unwrap();
-            st.buffer_ram_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
-            st.buffered_secs = stats.duration_secs;
-            st.encoded_video_bytes = enc_bytes;
-            st.capture_warning = capture_warning;
-            st.is_direct_recording = live_recorder.is_some();
-            st.direct_recording_secs = live_recorder.as_ref().map(|r| r.elapsed_secs()).unwrap_or(0.0);
-            st.window_capture_waiting = waiting_window;
-            st.capture_backend = capturer.backend_name().to_string();
-            st.active_extra_audio_apps = extra_app_workers
-                .iter()
-                .map(|w| w.exe_name.clone())
-                .collect();
+            let backend_str = capturer.backend_name();
+            status_shared.modify(|st| {
+                st.buffer_ram_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
+                st.buffered_secs = stats.duration_secs;
+                st.encoded_video_bytes = enc_bytes;
+                st.capture_warning = capture_warning;
+                st.is_direct_recording = live_recorder.is_some();
+                st.direct_recording_secs =
+                    live_recorder.as_ref().map(|r| r.elapsed_secs()).unwrap_or(0.0);
+                st.window_capture_waiting = waiting_window;
+                if st.capture_backend != backend_str {
+                    st.capture_backend.clear();
+                    st.capture_backend.push_str(backend_str);
+                }
+                let apps_changed = st.active_extra_audio_apps.len() != extra_app_workers.len()
+                    || st
+                        .active_extra_audio_apps
+                        .iter()
+                        .zip(extra_app_workers.iter())
+                        .any(|(a, w)| a != &w.exe_name);
+                if apps_changed {
+                    st.active_extra_audio_apps.clear();
+                    st.active_extra_audio_apps
+                        .extend(extra_app_workers.iter().map(|w| w.exe_name.clone()));
+                }
+            });
         }
     }
 
@@ -2131,10 +2229,11 @@ fn run_session_inner(
     drop(capturer);
     drop(gfx);
 
-    let mut st = status_shared.lock().unwrap();
-    st.is_recording = false;
-    st.is_direct_recording = false;
-    st.direct_recording_secs = 0.0;
+    status_shared.modify(|st| {
+        st.is_recording = false;
+        st.is_direct_recording = false;
+        st.direct_recording_secs = 0.0;
+    });
     let final_stats = ring_buffer.stats();
     info!(
         total_video_packets = total_video_packets.load(Ordering::Relaxed),
@@ -2156,7 +2255,7 @@ fn start_live_recording(
     track2_mic: Option<&AudioCaptureWorker>,
     options: SaveOptions,
     live_hub: &LivePacketHub,
-    status_shared: &Arc<Mutex<EngineStatus>>,
+    status_shared: &Arc<SharedEngineStatus>,
 ) -> Result<LiveMp4Recorder> {
     let media_types = MuxMediaTypes {
         video: video_media_type.clone_media_type()?,
@@ -2164,12 +2263,11 @@ fn start_live_recording(
         mic_audio: track2_mic.and_then(|w| w.clone_media_type().ok()),
     };
     let recorder = LiveMp4Recorder::start(media_types, options, live_hub)?;
-    {
-        let mut st = status_shared.lock().unwrap();
+    status_shared.modify(|st| {
         st.is_direct_recording = true;
         st.direct_recording_secs = 0.0;
         st.last_error = None;
-    }
+    });
     Ok(recorder)
 }
 
@@ -2177,25 +2275,26 @@ fn finish_live_recording(
     recorder: LiveMp4Recorder,
     live_hub: &LivePacketHub,
     save_sound: &Arc<Mutex<SaveSoundSettings>>,
-    status_shared: &Arc<Mutex<EngineStatus>>,
+    status_shared: &Arc<SharedEngineStatus>,
     on_saved: &Arc<Mutex<Option<SavedCallback>>>,
     on_save_error: &Arc<Mutex<Option<SaveErrorCallback>>>,
 ) {
     let res = recorder.finish(live_hub);
-    {
-        let mut st = status_shared.lock().unwrap();
+    status_shared.modify(|st| {
         st.is_direct_recording = false;
         st.direct_recording_secs = 0.0;
-    }
+    });
     match res {
         Ok((path, duration_secs, size_mb)) => {
-            {
-                let mut st = status_shared.lock().unwrap();
+            status_shared.modify(|st| {
                 st.last_saved_path = Some(path.clone());
                 st.last_error = None;
-            }
-            save_sound.lock().unwrap().play_if_enabled();
-            if let Some(ref cb) = *on_saved.lock().unwrap() {
+            });
+            save_sound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .play_if_enabled();
+            if let Some(ref cb) = *on_saved.lock().unwrap_or_else(|e| e.into_inner()) {
                 cb(SavedReplayInfo {
                     path,
                     duration_secs,
@@ -2207,11 +2306,10 @@ fn finish_live_recording(
         Err(err) => {
             error!(error = %err, "Failed to finalize direct MP4 recording");
             let msg = format!("{err:#}");
-            {
-                let mut st = status_shared.lock().unwrap();
+            status_shared.modify(|st| {
                 st.last_error = Some(msg.clone());
-            }
-            if let Some(ref cb) = *on_save_error.lock().unwrap() {
+            });
+            if let Some(ref cb) = *on_save_error.lock().unwrap_or_else(|e| e.into_inner()) {
                 cb(msg);
             }
         }
@@ -2226,7 +2324,7 @@ fn dispatch_save(
     track2_mic: Option<&AudioCaptureWorker>,
     options: SaveOptions,
     save_sound: &Arc<Mutex<SaveSoundSettings>>,
-    status_shared: &Arc<Mutex<EngineStatus>>,
+    status_shared: &Arc<SharedEngineStatus>,
     on_saved: &Arc<Mutex<Option<SavedCallback>>>,
     on_save_error: &Arc<Mutex<Option<SaveErrorCallback>>>,
     is_saving: &Arc<AtomicBool>,
@@ -2253,11 +2351,10 @@ fn dispatch_save(
     let Some(snapshot) = ring_buffer.snapshot() else {
         let msg = "Буфер ещё не готов — подождите пару секунд".to_string();
         warn!("RingBuffer snapshot is empty (no IDR keyframe captured yet); skipping save");
-        {
-            let mut st = status_shared.lock().unwrap();
+        status_shared.modify(|st| {
             st.last_error = Some(msg.clone());
-        }
-        if let Some(ref cb) = *on_save_error.lock().unwrap() {
+        });
+        if let Some(ref cb) = *on_save_error.lock().unwrap_or_else(|e| e.into_inner()) {
             cb(msg.clone());
         }
         if let Some(tx) = reply {
@@ -2275,11 +2372,10 @@ fn dispatch_save(
         Err(err) => {
             error!(error = %err, "Failed to clone video output IMFMediaType");
             let msg = format!("{err:#}");
-            {
-                let mut st = status_shared.lock().unwrap();
+            status_shared.modify(|st| {
                 st.last_error = Some(msg.clone());
-            }
-            if let Some(ref cb) = *on_save_error.lock().unwrap() {
+            });
+            if let Some(ref cb) = *on_save_error.lock().unwrap_or_else(|e| e.into_inner()) {
                 cb(msg);
             }
             if let Some(tx) = reply {
@@ -2310,8 +2406,11 @@ fn dispatch_save(
 
     let status_for_cb = Arc::clone(status_shared);
     let sound_for_cb = Arc::clone(save_sound);
-    let on_saved_cb = on_saved.lock().unwrap().clone();
-    let on_save_error_cb = on_save_error.lock().unwrap().clone();
+    let on_saved_cb = on_saved.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let on_save_error_cb = on_save_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let is_saving_fallback = Arc::clone(is_saving);
 
     match spawn_save_replay(snapshot, media_types, options, move |res| {
@@ -2321,12 +2420,14 @@ fn dispatch_save(
                 let size_mb = std::fs::metadata(path)
                     .map(|m| m.len() as f64 / (1024.0 * 1024.0))
                     .unwrap_or(0.0);
-                {
-                    let mut st = status_for_cb.lock().unwrap();
+                status_for_cb.modify(|st| {
                     st.last_saved_path = Some(path.clone());
                     st.last_error = None;
-                }
-                sound_for_cb.lock().unwrap().play_if_enabled();
+                });
+                sound_for_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .play_if_enabled();
                 if let Some(ref cb) = on_saved_cb {
                     cb(SavedReplayInfo {
                         path: path.clone(),
@@ -2341,10 +2442,9 @@ fn dispatch_save(
             }
             Err(err) => {
                 let msg = format!("{err:#}");
-                {
-                    let mut st = status_for_cb.lock().unwrap();
+                status_for_cb.modify(|st| {
                     st.last_error = Some(msg.clone());
-                }
+                });
                 if let Some(ref cb) = on_save_error_cb {
                     cb(msg);
                 }
@@ -2358,7 +2458,7 @@ fn dispatch_save(
         Err(err) => {
             is_saving_fallback.store(false, Ordering::Release);
             error!(error = %err, "Failed to spawn muxer thread");
-            if let Some(ref cb) = *on_save_error.lock().unwrap() {
+            if let Some(ref cb) = *on_save_error.lock().unwrap_or_else(|e| e.into_inner()) {
                 cb(format!("Не удалось запустить муксер: {err:#}"));
             }
         }

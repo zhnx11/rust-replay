@@ -179,6 +179,7 @@ impl UiPreviewTelemetry {
 
 struct ActivePreview {
     clip: LibraryClip,
+    header_meta_line: String,
     player: VideoPreviewPlayer,
     texture: Option<egui::TextureHandle>,
     trim_enabled: bool,
@@ -559,6 +560,10 @@ struct ReplayApp {
     clip_job: Option<ClipJobState>,
     compress_modal: Option<CompressModalState>,
 
+    // Cached engine status (refreshed only when atomic revision counter increments)
+    cached_status: replay_core::EngineStatus,
+    cached_status_ver: u64,
+
     // Smooth VU meter display values
     smooth_sys_vu: f32,
     smooth_mic_vu: f32,
@@ -570,6 +575,7 @@ struct ReplayApp {
     hotkey_controller: Option<HotkeyController>,
     hotkey_conflicts: Vec<(String, String)>,
     overlay: Option<OverlayManager>,
+    overlay_bridge_thread: Option<JoinHandle<()>>,
     _tray_icon: Option<TrayIcon>,
     save_menu_item: Option<MenuItem>,
     toggle_menu_item: Option<MenuItem>,
@@ -628,7 +634,7 @@ impl ReplayApp {
             }
         };
 
-        {
+        let overlay_bridge_thread = {
             let tx = cmd_tx.clone();
             let egui_ctx = ctx.clone();
             thread::Builder::new()
@@ -648,8 +654,8 @@ impl ReplayApp {
                         egui_ctx.request_repaint();
                     }
                 })
-                .ok();
-        }
+                .ok()
+        };
 
         {
             let tx = cmd_tx.clone();
@@ -696,6 +702,11 @@ impl ReplayApp {
             DurationUnit::Seconds
         };
 
+        let mut cached_status_ver = 0u64;
+        let cached_status = engine
+            .status_if_changed(&mut cached_status_ver)
+            .unwrap_or_default();
+
         let mut app = Self {
             ctx,
             engine,
@@ -729,6 +740,8 @@ impl ReplayApp {
             preview_muted: false,
             clip_job: None,
             compress_modal: None,
+            cached_status,
+            cached_status_ver,
             smooth_sys_vu: 0.0,
             smooth_mic_vu: 0.0,
             brand_logo_tex,
@@ -737,6 +750,7 @@ impl ReplayApp {
             hotkey_controller,
             hotkey_conflicts,
             overlay,
+            overlay_bridge_thread,
             _tray_icon: tray_icon,
             save_menu_item,
             toggle_menu_item,
@@ -853,8 +867,22 @@ impl ReplayApp {
             }),
         );
         let initial_out = clip.duration_secs.max(0.5);
+        let header_meta_line = match &clip.meta_summary {
+            Some(m) => format!(
+                "{} • {} • {}",
+                clip.timestamp_label,
+                format_bytes_human(clip.size_bytes),
+                m
+            ),
+            None => format!(
+                "{} • {}",
+                clip.timestamp_label,
+                format_bytes_human(clip.size_bytes)
+            ),
+        };
         self.active_preview = Some(ActivePreview {
             clip,
+            header_meta_line,
             player,
             texture: None,
             trim_enabled: false,
@@ -864,6 +892,22 @@ impl ReplayApp {
             active_trim_drag: None,
             telemetry: UiPreviewTelemetry::new(),
         });
+    }
+
+    /// Deterministically cancels active clip jobs, stops preview/hotkeys/overlay/bridge/tray,
+    /// and joins `ReplayEngine` on exit or self-update relaunch.
+    fn shutdown_background_workers(&mut self) {
+        if let Some(ref job) = self.clip_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.close_preview();
+        self.hotkey_controller.take();
+        self.overlay.take();
+        if let Some(handle) = self.overlay_bridge_thread.take() {
+            let _ = handle.join();
+        }
+        self._tray_icon.take();
+        self.engine.stop();
     }
 
     /// Immediately stops the background `IMFSourceReader` thread and frees the preview texture.
@@ -1165,20 +1209,111 @@ impl ReplayApp {
     }
 
     fn has_unsaved_changes(&self) -> bool {
-        let mut draft_normalized = self.draft.clone();
         let dir_trimmed = self.output_dir_text.trim();
-        draft_normalized.output_dir = if dir_trimmed.is_empty() {
-            PathBuf::from("replays")
+        let draft_dir = if dir_trimmed.is_empty() {
+            Path::new("replays")
         } else {
-            PathBuf::from(dir_trimmed)
+            Path::new(dir_trimmed)
         };
         let wav_trimmed = self.custom_sound_path_text.trim();
-        draft_normalized.save_sound_custom_path = if wav_trimmed.is_empty() {
+        let draft_wav = if wav_trimmed.is_empty() {
             None
         } else {
-            Some(PathBuf::from(wav_trimmed))
+            Some(Path::new(wav_trimmed))
         };
-        draft_normalized != self.active_config
+
+        let AppConfig {
+            buffer_secs,
+            fps,
+            bitrate_mbps,
+            codec,
+            capture_source,
+            output_resolution,
+            scale_mode,
+            capture_backend,
+            resolution_preset,
+            rate_control,
+            quality_qp,
+            gop_secs,
+            color_range,
+            latency_mode,
+            audio_mode,
+            output_device_id,
+            system_volume,
+            audio_offset_ms,
+            audio_bitrate_kbps,
+            extra_audio_apps,
+            mic_enabled,
+            mic_device_id,
+            mic_gain,
+            mic_noise_suppression,
+            mic_noise_suppression_strength,
+            mic_noise_gate,
+            mic_separate_track,
+            hotkey,
+            record_hotkey,
+            mic_mute_hotkey,
+            output_dir: _,
+            sort_by_game_folder,
+            max_folder_gb,
+            play_sound_on_save,
+            save_sound_preset,
+            save_sound_volume,
+            save_sound_custom_path: _,
+            autostart,
+            auto_check_updates,
+            minimize_to_tray_on_close,
+            overlay_toasts_enabled,
+            overlay_indicator_enabled,
+            overlay_corner,
+            overlay_hotkey,
+        } = &self.draft;
+        let act = &self.active_config;
+
+        *buffer_secs != act.buffer_secs
+            || *fps != act.fps
+            || *bitrate_mbps != act.bitrate_mbps
+            || *codec != act.codec
+            || *capture_source != act.capture_source
+            || *output_resolution != act.output_resolution
+            || *scale_mode != act.scale_mode
+            || *capture_backend != act.capture_backend
+            || *resolution_preset != act.resolution_preset
+            || *rate_control != act.rate_control
+            || *quality_qp != act.quality_qp
+            || *gop_secs != act.gop_secs
+            || *color_range != act.color_range
+            || *latency_mode != act.latency_mode
+            || *audio_mode != act.audio_mode
+            || *output_device_id != act.output_device_id
+            || *system_volume != act.system_volume
+            || *audio_offset_ms != act.audio_offset_ms
+            || *audio_bitrate_kbps != act.audio_bitrate_kbps
+            || *extra_audio_apps != act.extra_audio_apps
+            || *mic_enabled != act.mic_enabled
+            || *mic_device_id != act.mic_device_id
+            || *mic_gain != act.mic_gain
+            || *mic_noise_suppression != act.mic_noise_suppression
+            || *mic_noise_suppression_strength != act.mic_noise_suppression_strength
+            || *mic_noise_gate != act.mic_noise_gate
+            || *mic_separate_track != act.mic_separate_track
+            || *hotkey != act.hotkey
+            || *record_hotkey != act.record_hotkey
+            || *mic_mute_hotkey != act.mic_mute_hotkey
+            || draft_dir != act.output_dir.as_path()
+            || *sort_by_game_folder != act.sort_by_game_folder
+            || *max_folder_gb != act.max_folder_gb
+            || *play_sound_on_save != act.play_sound_on_save
+            || *save_sound_preset != act.save_sound_preset
+            || *save_sound_volume != act.save_sound_volume
+            || draft_wav != act.save_sound_custom_path.as_deref()
+            || *autostart != act.autostart
+            || *auto_check_updates != act.auto_check_updates
+            || *minimize_to_tray_on_close != act.minimize_to_tray_on_close
+            || *overlay_toasts_enabled != act.overlay_toasts_enabled
+            || *overlay_indicator_enabled != act.overlay_indicator_enabled
+            || *overlay_corner != act.overlay_corner
+            || *overlay_hotkey != act.overlay_hotkey
     }
 
     fn poll_background_thumbnails(&mut self, ctx: &egui::Context) {
@@ -1222,6 +1357,7 @@ impl ReplayApp {
                 UiCommand::ReplaySaved(info) => {
                     info!(path = %info.path.display(), "UI notified of saved clip");
                     self.refresh_library();
+                    ctx.request_repaint();
                     self.set_feedback(
                         format!(
                             "{} ({:.1} МБ)",
@@ -1392,11 +1528,7 @@ impl ReplayApp {
                     match res {
                         Ok(staged_path) => {
                             info!(path = %staged_path.display(), "Applying staged update and relaunching");
-                            self.close_preview();
-                            self.hotkey_controller.take();
-                            self.overlay.take();
-                            self._tray_icon.take();
-                            self.engine.stop();
+                            self.shutdown_background_workers();
                             match apply_staged_update_and_relaunch(&staged_path) {
                                 Ok(()) => {
                                     self.exiting = true;
@@ -1483,10 +1615,7 @@ impl ReplayApp {
                 UiCommand::Exit => {
                     info!("Exit requested from system tray");
                     self.exiting = true;
-                    self.close_preview();
-                    self.hotkey_controller.take();
-                    self.overlay.take();
-                    self.engine.stop();
+                    self.shutdown_background_workers();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -1846,7 +1975,10 @@ impl eframe::App for ReplayApp {
         self.handle_hotkey_capture(&ctx);
         self.poll_background_thumbnails(&ctx);
 
-        let status = self.engine.status();
+        if let Some(fresh_status) = self.engine.status_if_changed(&mut self.cached_status_ver) {
+            self.cached_status = fresh_status;
+        }
+        let status = self.cached_status.clone();
         let dirty = self.has_unsaved_changes();
 
         // ── 1. Narrow Left Icon Rail (48px, #0D0E12) ─────────────────────────
@@ -2081,11 +2213,7 @@ impl eframe::App for ReplayApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.close_preview();
-        self.hotkey_controller.take();
-        self.overlay.take();
-        self._tray_icon.take();
-        self.engine.stop();
+        self.shutdown_background_workers();
     }
 }
 
@@ -2553,13 +2681,14 @@ impl ReplayApp {
                 }
 
                 let query_lower = self.search_query.trim().to_ascii_lowercase();
-                let filtered: Vec<LibraryClip> = self
+                let filtered_indices: Vec<usize> = self
                     .library_clips
                     .iter()
-                    .filter(|c| {
+                    .enumerate()
+                    .filter_map(|(idx, c)| {
                         if let Some(ref game) = self.selected_game_filter {
                             if !c.game_name.eq_ignore_ascii_case(game) {
-                                return false;
+                                return None;
                             }
                         }
                         if !query_lower.is_empty() {
@@ -2568,15 +2697,14 @@ impl ReplayApp {
                             let in_date =
                                 c.timestamp_label.to_ascii_lowercase().contains(&query_lower);
                             if !in_name && !in_game && !in_date {
-                                return false;
+                                return None;
                             }
                         }
-                        true
+                        Some(idx)
                     })
-                    .cloned()
                     .collect();
 
-                if filtered.is_empty() {
+                if filtered_indices.is_empty() {
                     let top_pad = ((ui.available_height() - 120.0) * 0.35).max(32.0);
                     ui.add_space(top_pad);
                     ui.vertical_centered(|ui| {
@@ -2612,7 +2740,10 @@ impl ReplayApp {
                     .selected_game_filter
                     .as_deref()
                     .unwrap_or("Все клипы");
-                let filtered_bytes: u64 = filtered.iter().map(|c| c.size_bytes).sum();
+                let filtered_bytes: u64 = filtered_indices
+                    .iter()
+                    .map(|&idx| self.library_clips[idx].size_bytes)
+                    .sum();
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(header_title)
@@ -2624,7 +2755,7 @@ impl ReplayApp {
                     ui.label(
                         RichText::new(format!(
                             "{} • {}",
-                            filtered.len(),
+                            filtered_indices.len(),
                             format_bytes_human(filtered_bytes)
                         ))
                         .monospace()
@@ -2635,8 +2766,8 @@ impl ReplayApp {
                 ui.add_space(12.0);
 
                 // Responsive 16:9 Thumbnail Grid (strictly uniform card width across 2-3 columns)
-                let mut open_clip_req: Option<LibraryClip> = None;
-                let mut compress_clip_req: Option<LibraryClip> = None;
+                let mut open_clip_idx: Option<usize> = None;
+                let mut compress_clip_idx: Option<usize> = None;
                 let mut copy_path_req: Option<PathBuf> = None;
                 let mut reveal_path_req: Option<PathBuf> = None;
                 let mut delete_path_req: Option<PathBuf> = None;
@@ -2656,10 +2787,11 @@ impl ReplayApp {
                         };
                         let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
 
-                        for row in filtered.chunks(cols) {
+                        for row in filtered_indices.chunks(cols) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
-                                for clip in row {
+                                for &clip_idx in row {
+                                    let clip = &self.library_clips[clip_idx];
                                     // Request thumbnail lazily in background if not yet in texture cache.
                                     if !self.thumb_textures.contains_key(&clip.path) {
                                         self.thumb_service.request(
@@ -2693,10 +2825,10 @@ impl ReplayApp {
                                     match card_action {
                                         ClipCardAction::None => {}
                                         ClipCardAction::OpenPreview => {
-                                            open_clip_req = Some(clip.clone());
+                                            open_clip_idx = Some(clip_idx);
                                         }
                                         ClipCardAction::Compress => {
-                                            compress_clip_req = Some(clip.clone());
+                                            compress_clip_idx = Some(clip_idx);
                                         }
                                         ClipCardAction::Copy => {
                                             copy_path_req = Some(clip.path.clone());
@@ -2714,9 +2846,11 @@ impl ReplayApp {
                         }
                     });
 
-                if let Some(clip) = open_clip_req {
+                if let Some(idx) = open_clip_idx {
+                    let clip = self.library_clips[idx].clone();
                     self.open_preview(clip);
-                } else if let Some(clip) = compress_clip_req {
+                } else if let Some(idx) = compress_clip_idx {
+                    let clip = self.library_clips[idx].clone();
                     self.open_compress_modal(clip, 0, 0, true, None);
                 } else if let Some(path) = copy_path_req {
                     self.copy_clip(&path);
@@ -2817,7 +2951,7 @@ impl ReplayApp {
 
         // Pull at most one due frame from the bounded 3-frame lookahead queue and recycle its
         // RGBA buffer immediately after uploading into the reused `egui::TextureHandle`.
-        let (clip, snap, trim_enabled) = {
+        let (clip_dur, snap, trim_enabled) = {
             let Some(ref mut active) = self.active_preview else {
                 return;
             };
@@ -2917,17 +3051,19 @@ impl ReplayApp {
             {
                 active.player.seek(active.trim_in);
             }
-            (active.clip.clone(), snap, active.trim_enabled)
+            (active.clip.duration_secs, snap, active.trim_enabled)
         };
 
         let mut close_now = false;
         let mut delete_now = false;
         let mut copy_now = false;
         let mut open_compress_now = false;
+        let mut reveal_now = false;
+        let mut external_now = false;
         let mut trim_save_req: Option<(f64, f64, bool)> = None;
         let job_busy = self.clip_job.is_some();
 
-        // Top preview header bar
+        // Top preview header bar (reads `&active.clip` in-place with zero per-frame String/PathBuf clones)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
@@ -2947,35 +3083,29 @@ impl ReplayApp {
                 close_now = true;
             }
 
-            draw_game_pill(ui, &clip.game_name);
-
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(&clip.filename)
-                        .family(semibold_family())
-                        .size(13.0)
-                        .color(TEXT_PRIMARY),
-                );
-                let meta_line = match &clip.meta_summary {
-                    Some(m) => format!(
-                        "{} • {} • {}",
-                        clip.timestamp_label,
-                        format_bytes_human(clip.size_bytes),
-                        m
-                    ),
-                    None => format!(
-                        "{} • {}",
-                        clip.timestamp_label,
-                        format_bytes_human(clip.size_bytes)
-                    ),
-                };
-                ui.label(RichText::new(meta_line).size(11.0).color(TEXT_MUTED));
+            let is_copied = self.active_preview.as_ref().is_some_and(|a| {
+                self.copied_clip_feedback
+                    .as_ref()
+                    .is_some_and(|(p, t)| p == &a.clip.path && t.elapsed() < Duration::from_secs(2))
             });
 
-            let is_copied = self
-                .copied_clip_feedback
-                .as_ref()
-                .is_some_and(|(p, t)| p == &clip.path && t.elapsed() < Duration::from_secs(2));
+            if let Some(ref active) = self.active_preview {
+                draw_game_pill(ui, &active.clip.game_name);
+
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(&active.clip.filename)
+                            .family(semibold_family())
+                            .size(13.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(&active.header_meta_line)
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -2984,10 +3114,10 @@ impl ReplayApp {
                     delete_now = true;
                 }
                 if mini_icon_button(ui, MiniIcon::Folder, "Показать файл в проводнике").clicked() {
-                    reveal_file_in_explorer(&clip.path);
+                    reveal_now = true;
                 }
                 if mini_icon_button(ui, MiniIcon::External, "Открыть в плеере Windows").clicked() {
-                    open_file_with_default_app(&clip.path);
+                    external_now = true;
                 }
 
                 let copy_lbl = if is_copied { "Скопировано!" } else { "Копировать" };
@@ -3043,11 +3173,11 @@ impl ReplayApp {
                         active.trim_enabled = !active.trim_enabled;
                         active.confirm_replace_original = false;
                         active.active_trim_drag = None;
-                        if active.trim_enabled {
-                            if active.trim_out <= active.trim_in + 0.5 || active.trim_out > dur {
-                                active.trim_in = 0.0;
-                                active.trim_out = dur;
-                            }
+                        if active.trim_enabled
+                            && (active.trim_out <= active.trim_in + 0.5 || active.trim_out > dur)
+                        {
+                            active.trim_in = 0.0;
+                            active.trim_out = dur;
                         }
                     }
                 }
@@ -3141,7 +3271,7 @@ impl ReplayApp {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let total_dur = snap.duration_secs.max(clip.duration_secs).max(0.5);
+                let total_dur = snap.duration_secs.max(clip_dur).max(0.5);
                 let mut pos = snap.position_secs.clamp(0.0, total_dur);
 
                 if trim_enabled {
@@ -3553,29 +3683,47 @@ impl ReplayApp {
                 });
             });
 
+        if reveal_now {
+            if let Some(ref active) = self.active_preview {
+                reveal_file_in_explorer(&active.clip.path);
+            }
+        }
+        if external_now {
+            if let Some(ref active) = self.active_preview {
+                open_file_with_default_app(&active.clip.path);
+            }
+        }
         if let Some((tin, tout, replace_original)) = trim_save_req {
-            self.start_trim_job(clip, tin, tout, replace_original);
+            if let Some(clip) = self.active_preview.as_ref().map(|a| a.clip.clone()) {
+                self.start_trim_job(clip, tin, tout, replace_original);
+            }
         } else if open_compress_now {
-            let trim_range = self.active_preview.as_ref().and_then(|a| {
-                if a.trim_enabled {
+            if let Some((clip, trim_range)) = self.active_preview.as_ref().map(|a| {
+                let tr = if a.trim_enabled {
                     Some((a.trim_in, a.trim_out))
                 } else {
                     None
-                }
-            });
-            self.open_compress_modal(
-                clip,
-                snap.width,
-                snap.height,
-                snap.has_audio,
-                trim_range,
-            );
+                };
+                (a.clip.clone(), tr)
+            }) {
+                self.open_compress_modal(
+                    clip,
+                    snap.width,
+                    snap.height,
+                    snap.has_audio,
+                    trim_range,
+                );
+            }
         } else if close_now {
             self.close_preview();
         } else if delete_now {
-            self.delete_clip(&clip.path);
+            if let Some(path) = self.active_preview.as_ref().map(|a| a.clip.path.clone()) {
+                self.delete_clip(&path);
+            }
         } else if copy_now {
-            self.copy_clip(&clip.path);
+            if let Some(path) = self.active_preview.as_ref().map(|a| a.clip.path.clone()) {
+                self.copy_clip(&path);
+            }
         }
     }
 
@@ -4219,52 +4367,55 @@ impl ReplayApp {
             );
 
             ui.add_space(6.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                segmented_container(ui, |ui| {
-                    if segment_pill(ui, self.duration_unit == DurationUnit::Seconds, "сек")
-                        .clicked()
-                    {
-                        self.duration_unit = DurationUnit::Seconds;
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    segmented_container(ui, |ui| {
+                        if segment_pill(ui, self.duration_unit == DurationUnit::Seconds, "сек")
+                            .clicked()
+                        {
+                            self.duration_unit = DurationUnit::Seconds;
+                        }
+                        if segment_pill(ui, self.duration_unit == DurationUnit::Minutes, "мин")
+                            .clicked()
+                        {
+                            self.duration_unit = DurationUnit::Minutes;
+                        }
+                    });
+                    match self.duration_unit {
+                        DurationUnit::Seconds => {
+                            let mut secs = self.draft.buffer_secs;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut secs)
+                                        .range(5..=1200)
+                                        .speed(1.0)
+                                        .suffix(" с"),
+                                )
+                                .changed()
+                            {
+                                self.draft.buffer_secs = secs.clamp(5, 1200);
+                            }
+                        }
+                        DurationUnit::Minutes => {
+                            let mut mins = (self.draft.buffer_secs as f32 / 60.0).clamp(0.1, 20.0);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut mins)
+                                        .range(0.1..=20.0)
+                                        .speed(0.1)
+                                        .fixed_decimals(1)
+                                        .suffix(" мин"),
+                                )
+                                .changed()
+                            {
+                                self.draft.buffer_secs =
+                                    (mins * 60.0).round().clamp(5.0, 1200.0) as u32;
+                            }
+                        }
                     }
-                    if segment_pill(ui, self.duration_unit == DurationUnit::Minutes, "мин")
-                        .clicked()
-                    {
-                        self.duration_unit = DurationUnit::Minutes;
-                    }
+                    ui.label(RichText::new("Точно:").size(11.5).color(TEXT_MUTED));
                 });
-                match self.duration_unit {
-                    DurationUnit::Seconds => {
-                        let mut secs = self.draft.buffer_secs;
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut secs)
-                                    .range(5..=1200)
-                                    .speed(1.0)
-                                    .suffix(" с"),
-                            )
-                            .changed()
-                        {
-                            self.draft.buffer_secs = secs.clamp(5, 1200);
-                        }
-                    }
-                    DurationUnit::Minutes => {
-                        let mut mins = (self.draft.buffer_secs as f32 / 60.0).clamp(0.1, 20.0);
-                        if ui
-                            .add(
-                                egui::DragValue::new(&mut mins)
-                                    .range(0.1..=20.0)
-                                    .speed(0.1)
-                                    .fixed_decimals(1)
-                                    .suffix(" мин"),
-                            )
-                            .changed()
-                        {
-                            self.draft.buffer_secs = (mins * 60.0).round().clamp(5.0, 1200.0) as u32;
-                        }
-                    }
-                }
-                ui.label(RichText::new("Точно:").size(11.5).color(TEXT_MUTED));
             });
 
             setting_divider(ui);
@@ -4321,46 +4472,48 @@ impl ReplayApp {
             } = self.draft.output_resolution
             {
                 ui.add_space(6.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for (pw, ph) in [(1720u32, 1080u32), (1440, 1080), (1280, 960)] {
-                        let active = *width == pw && *height == ph;
-                        if segment_pill(ui, active, &format!("{pw}x{ph}")).clicked() {
-                            *width = pw;
-                            *height = ph;
-                            self.custom_res_w = pw;
-                            self.custom_res_h = ph;
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (pw, ph) in [(1720u32, 1080u32), (1440, 1080), (1280, 960)] {
+                            let active = *width == pw && *height == ph;
+                            if segment_pill(ui, active, &format!("{pw}x{ph}")).clicked() {
+                                *width = pw;
+                                *height = ph;
+                                self.custom_res_w = pw;
+                                self.custom_res_h = ph;
+                            }
                         }
-                    }
-                    if ui
-                        .add(
-                            egui::DragValue::new(height)
-                                .range(OutputResolution::MIN_H..=OutputResolution::MAX_H)
-                                .speed(2.0),
-                        )
-                        .changed()
-                    {
-                        let (w, h) = OutputResolution::clamp_even(*width, *height);
-                        *width = w;
-                        *height = h;
-                        self.custom_res_w = w;
-                        self.custom_res_h = h;
-                    }
-                    ui.label(RichText::new("×").size(12.0).color(TEXT_MUTED));
-                    if ui
-                        .add(
-                            egui::DragValue::new(width)
-                                .range(OutputResolution::MIN_W..=OutputResolution::MAX_W)
-                                .speed(2.0),
-                        )
-                        .changed()
-                    {
-                        let (w, h) = OutputResolution::clamp_even(*width, *height);
-                        *width = w;
-                        *height = h;
-                        self.custom_res_w = w;
-                        self.custom_res_h = h;
-                    }
+                        if ui
+                            .add(
+                                egui::DragValue::new(height)
+                                    .range(OutputResolution::MIN_H..=OutputResolution::MAX_H)
+                                    .speed(2.0),
+                            )
+                            .changed()
+                        {
+                            let (w, h) = OutputResolution::clamp_even(*width, *height);
+                            *width = w;
+                            *height = h;
+                            self.custom_res_w = w;
+                            self.custom_res_h = h;
+                        }
+                        ui.label(RichText::new("×").size(12.0).color(TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::DragValue::new(width)
+                                    .range(OutputResolution::MIN_W..=OutputResolution::MAX_W)
+                                    .speed(2.0),
+                            )
+                            .changed()
+                        {
+                            let (w, h) = OutputResolution::clamp_even(*width, *height);
+                            *width = w;
+                            *height = h;
+                            self.custom_res_w = w;
+                            self.custom_res_h = h;
+                        }
+                    });
                 });
             }
 
@@ -6028,7 +6181,7 @@ fn scan_library_clips(
 ) -> (Vec<LibraryClip>, Vec<(String, usize)>, u64) {
     let mut files = collect_mp4_files(dir);
     let total_bytes: u64 = files.iter().map(|(_, sz, _)| *sz).sum();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut game_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut clips = Vec::with_capacity(files.len().min(limit));

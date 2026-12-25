@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
@@ -118,9 +118,12 @@ enum GpuConvertOutcome {
     /// Frame was submitted asynchronously to the 3-slot staging ring; readback will arrive
     /// in 2 frames with zero GPU stall.
     Priming,
-    /// Sample is not a D3D11 surface; caller should use the CPU conversion fallback.
-    NotDxgiSurface,
+    /// Sample is not a D3D11 surface; returns the recycled buffer so the CPU fallback reuses it.
+    NotDxgiSurface(Vec<u8>),
 }
+
+/// Maximum number of DXVA array-slice input views cached per active clip/enumerator.
+const MAX_CACHED_PREVIEW_INPUT_VIEWS: usize = 32;
 
 /// Hardware D3D11 + DXVA2/D3D11VA pipeline for smooth 1440p/4K preview decoding and GPU
 /// `NV12 -> RGBA (<= 1280x720)` downscale + color conversion via `ID3D11VideoProcessor`.
@@ -137,6 +140,10 @@ struct PreviewGpuPipeline {
     processor: Option<ID3D11VideoProcessor>,
     out_tex: Option<ID3D11Texture2D>,
     out_view: Option<ID3D11VideoProcessorOutputView>,
+    /// Cached DXVA input views keyed by `(raw_tex_ptr, subresource_idx)` for the current clip &
+    /// enumerator; deterministically cleared with `ClearState() + Flush()` on clip switch, media
+    /// type change, processor rebuild, or `DXGI_ERROR_DEVICE_REMOVED`.
+    cached_input_views: Vec<((usize, u32), ID3D11VideoProcessorInputView)>,
     staging_ring: Vec<StagingSlot>,
     staging_write_idx: usize,
     out_format: DXGI_FORMAT,
@@ -212,6 +219,7 @@ impl PreviewGpuPipeline {
             processor: None,
             out_tex: None,
             out_view: None,
+            cached_input_views: Vec::with_capacity(16),
             staging_ring: Vec::new(),
             staging_write_idx: 0,
             out_format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -226,6 +234,33 @@ impl PreviewGpuPipeline {
         })
     }
 
+    /// Drops all cached `ID3D11VideoProcessorInputView` handles and flushes the D3D11 context so
+    /// no references to DXVA decoder surfaces remain bound in the pipeline.
+    fn clear_input_view_cache(&mut self) {
+        self.cached_input_views.clear();
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+
+    /// Deterministically releases all VideoProcessor views, staging textures, and cached DXVA
+    /// input views after unbinding and flushing D3D11 pipeline state.
+    fn release_processor_resources(&mut self) {
+        self.cached_input_views.clear();
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        self.out_view = None;
+        self.out_tex = None;
+        self.staging_ring.clear();
+        self.staging_write_idx = 0;
+        self.processor = None;
+        self.enumerator = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ensure_processor(
         &mut self,
         src_tex_w: u32,
@@ -248,12 +283,7 @@ impl PreviewGpuPipeline {
             return Ok(());
         }
 
-        self.out_view = None;
-        self.out_tex = None;
-        self.staging_ring.clear();
-        self.staging_write_idx = 0;
-        self.processor = None;
-        self.enumerator = None;
+        self.release_processor_resources();
 
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -538,19 +568,24 @@ impl PreviewGpuPipeline {
         rgba: Vec<u8>,
         sync_readback: bool,
     ) -> Result<GpuConvertOutcome> {
+        if let Err(removed_err) = unsafe { self.device.GetDeviceRemovedReason() } {
+            self.release_processor_resources();
+            return Err(removed_err).context("D3D11 preview device removed/reset");
+        }
+
         let buf = match unsafe { sample.GetBufferByIndex(0) } {
             Ok(b) => b,
-            Err(_) => return Ok(GpuConvertOutcome::NotDxgiSurface),
+            Err(_) => return Ok(GpuConvertOutcome::NotDxgiSurface(rgba)),
         };
         let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() else {
-            return Ok(GpuConvertOutcome::NotDxgiSurface);
+            return Ok(GpuConvertOutcome::NotDxgiSurface(rgba));
         };
         let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
         unsafe {
             dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex)?;
         }
         if raw_tex.is_null() {
-            return Ok(GpuConvertOutcome::NotDxgiSurface);
+            return Ok(GpuConvertOutcome::NotDxgiSurface(rgba));
         }
         let src_tex: ID3D11Texture2D = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
         let subresource_idx = unsafe { dxgi_buf.GetSubresourceIndex().unwrap_or(0) };
@@ -558,7 +593,7 @@ impl PreviewGpuPipeline {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut src_desc) };
         if src_desc.Width < 2 || src_desc.Height < 2 {
-            return Ok(GpuConvertOutcome::NotDxgiSurface);
+            return Ok(GpuConvertOutcome::NotDxgiSurface(rgba));
         }
 
         let eff_w = vis_w.clamp(2, src_desc.Width);
@@ -567,7 +602,7 @@ impl PreviewGpuPipeline {
         let out_w = (out_w.max(2)) & !1;
         let out_h = (out_h.max(2)) & !1;
 
-        self.ensure_processor(
+        if let Err(err) = self.ensure_processor(
             src_desc.Width,
             src_desc.Height,
             eff_w,
@@ -575,38 +610,64 @@ impl PreviewGpuPipeline {
             out_w,
             out_h,
             full_range,
-        )?;
+        ) {
+            self.release_processor_resources();
+            return Err(err);
+        }
 
         if sync_readback {
             self.reset_staging_ring();
         }
 
-        let enumerator = self.enumerator.as_ref().context("Missing VP enumerator")?;
+        let cache_key = (raw_tex as usize, subresource_idx);
+        let in_view = if let Some((_, view)) = self
+            .cached_input_views
+            .iter()
+            .find(|(k, _)| *k == cache_key)
+        {
+            view.clone()
+        } else {
+            let enumerator = self.enumerator.as_ref().context("Missing VP enumerator")?;
+            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: subresource_idx,
+                    },
+                },
+            };
+            let mut in_view_opt = None;
+            if let Err(err) = unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &src_tex,
+                    enumerator,
+                    &vpiv_desc,
+                    Some(&mut in_view_opt),
+                )
+            } {
+                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    self.release_processor_resources();
+                }
+                return Err(err).context("CreateVideoProcessorInputView(preview) failed");
+            }
+            let created_view = in_view_opt.context("CreateVideoProcessorInputView returned None")?;
+            if self.cached_input_views.len() >= MAX_CACHED_PREVIEW_INPUT_VIEWS {
+                self.cached_input_views.clear();
+            }
+            self.cached_input_views
+                .push((cache_key, created_view.clone()));
+            created_view
+        };
+
         let processor = self.processor.as_ref().context("Missing VideoProcessor")?;
         let out_view = self.out_view.as_ref().context("Missing VP output view")?;
         let out_tex = self.out_tex.as_ref().context("Missing VP output tex")?;
 
-        let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: subresource_idx,
-                },
-            },
-        };
-        let mut in_view_opt = None;
-        unsafe {
-            self.video_device
-                .CreateVideoProcessorInputView(&src_tex, enumerator, &vpiv_desc, Some(&mut in_view_opt))
-                .context("CreateVideoProcessorInputView(preview) failed")?;
-        }
-        let in_view = in_view_opt.context("CreateVideoProcessorInputView returned None")?;
-
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view.clone())),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
             ..Default::default()
         };
         let blt_res = unsafe {
@@ -614,11 +675,20 @@ impl PreviewGpuPipeline {
                 processor,
                 out_view,
                 self.frame_index,
-                &[stream],
+                std::slice::from_ref(&stream),
             )
         };
-        drop(in_view);
-        blt_res.context("VideoProcessorBlt(preview) failed")?;
+        let mut stream = stream;
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+        }
+        if let Err(err) = blt_res {
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                self.release_processor_resources();
+            }
+            return Err(err).context("VideoProcessorBlt(preview) failed");
+        }
         self.frame_index = self.frame_index.wrapping_add(1);
 
         let write_idx = self.staging_write_idx;
@@ -649,6 +719,12 @@ impl PreviewGpuPipeline {
     }
 }
 
+impl Drop for PreviewGpuPipeline {
+    fn drop(&mut self) {
+        self.release_processor_resources();
+    }
+}
+
 struct OpenedReader {
     // Field drop order matters: `reader` MUST drop BEFORE `gpu` so DXVA releases VRAM surfaces
     // while `ID3D11Device` and `IMFDXGIDeviceManager` are still alive!
@@ -661,6 +737,16 @@ struct OpenedReader {
     is_nv12: bool,
     is_full_range: bool,
     duration_secs: f64,
+}
+
+impl Drop for OpenedReader {
+    fn drop(&mut self) {
+        // Release cached VideoProcessor input views and flush D3D11 state BEFORE `reader` drops so
+        // no DXVA decoder surface reference outlives the IMFSourceReader!
+        if let Some(ref mut gpu) = self.gpu {
+            gpu.clear_input_view_cache();
+        }
+    }
 }
 
 fn open_video_reader(path: &Path) -> Result<OpenedReader> {
@@ -914,6 +1000,9 @@ fn read_next_raw_sample(opened: &mut OpenedReader) -> Result<RawSampleOutcome> {
         }
 
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+            if let Some(ref mut gpu) = opened.gpu {
+                gpu.clear_input_view_cache();
+            }
             if let Ok((w, h, s, full)) = query_reader_geometry(&opened.reader, opened.is_nv12) {
                 opened.width = w;
                 opened.height = h;
@@ -977,7 +1066,7 @@ fn decode_raw_sample_to_rgba_into(
             Ok(GpuConvertOutcome::Priming) => {
                 return Ok(None);
             }
-            Ok(GpuConvertOutcome::NotDxgiSurface) => {
+            Ok(GpuConvertOutcome::NotDxgiSurface(returned_buf)) => {
                 let buffer: IMFMediaBuffer = unsafe {
                     sample
                         .ConvertToContiguousBuffer()
@@ -991,7 +1080,7 @@ fn decode_raw_sample_to_rgba_into(
                         opened.stride,
                         opened.is_full_range,
                         max_width,
-                        Vec::new(),
+                        returned_buf,
                     )?
                 } else {
                     extract_rgba_from_buffer(
@@ -1000,7 +1089,7 @@ fn decode_raw_sample_to_rgba_into(
                         opened.height,
                         opened.stride,
                         max_width,
-                        Vec::new(),
+                        returned_buf,
                     )?
                 };
                 return Ok(Some((
@@ -1782,10 +1871,14 @@ fn load_or_generate_thumbnail(cache_dir: &Path, job: &ThumbJob) -> Result<(u32, 
 
     let thumb_img = fit_to_16_9_thumbnail(&frame.rgba, frame.width, frame.height)?;
 
-    // Save to cache atomically so half-written PNGs are never read.
+    // Save to cache atomically so half-written PNGs are never read; clean up tmp file on failure.
     let tmp_file = cache_file.with_extension("png.tmp");
     if thumb_img.save(&tmp_file).is_ok() {
-        let _ = std::fs::rename(&tmp_file, &cache_file);
+        if std::fs::rename(&tmp_file, &cache_file).is_err() {
+            let _ = std::fs::remove_file(&tmp_file);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_file);
     }
 
     let (w, h) = thumb_img.dimensions();
@@ -3353,7 +3446,8 @@ fn run_preview_audio_thread(
     let mut playing = false;
     let mut eof = false;
     let mut wasapi_started = false;
-    let mut pcm_queue: VecDeque<f32> = VecDeque::with_capacity(PREVIEW_AUDIO_RATE as usize);
+    let mut pcm_queue: VecDeque<f32> =
+        VecDeque::with_capacity((PREVIEW_AUDIO_RATE as usize) * (PREVIEW_AUDIO_CHANNELS as usize));
     let mut queue_head_pts: Option<f64> = None;
     let mut last_submitted_end_pts: f64 = 0.0;
     let mut seek_trim_target: Option<f64> = None;
