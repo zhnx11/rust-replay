@@ -17,7 +17,7 @@ pub use clip_ops::{
     compute_compress_plan, trim_clip_lossless, unique_sibling_path,
 };
 #[cfg(target_os = "windows")]
-pub use encoder::{EncoderConfig, HardwareEncoder, SendMediaType, VideoCodec};
+pub use encoder::{EncodeFrameTimings, EncoderConfig, HardwareEncoder, SendMediaType, VideoCodec};
 #[cfg(target_os = "windows")]
 pub use muxer::{
     LiveMp4Recorder, LiveMuxPacket, LivePacketHub, Mp4ClipMeta, MuxMediaTypes, SaveOptions,

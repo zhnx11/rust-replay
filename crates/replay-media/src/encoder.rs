@@ -157,6 +157,24 @@ impl EncoderConfig {
     }
 }
 
+/// Per-frame breakdown of hardware MFT encoding time (in milliseconds).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EncodeFrameTimings {
+    /// Time spent waiting for `METransformNeedInput` (async MFT backpressure / GPU queue wait).
+    pub wait_event_ms: f64,
+    /// Time spent wrapping the NV12 D3D11 surface and calling `IMFTransform::ProcessInput`.
+    pub process_input_ms: f64,
+    /// Time spent draining `METransformHaveOutput` and calling `IMFTransform::ProcessOutput`.
+    pub process_output_ms: f64,
+}
+
+impl EncodeFrameTimings {
+    #[inline]
+    pub fn total_ms(self) -> f64 {
+        self.wait_event_ms + self.process_input_ms + self.process_output_ms
+    }
+}
+
 /// Thread-safe wrapper around an independent cloned `IMFMediaType` (safe to pass between
 /// MTA COM threads initialized with `COINIT_MULTITHREADED`).
 pub struct SendMediaType(IMFMediaType);
@@ -303,6 +321,14 @@ impl HardwareEncoder {
         &self.mft_name
     }
 
+    pub fn is_async(&self) -> bool {
+        self.is_async
+    }
+
+    pub fn has_pending_input_slot(&self) -> bool {
+        !self.is_async || self.pending_input_requests > 0
+    }
+
     pub fn packets_produced(&self) -> u64 {
         self.packets_produced
     }
@@ -319,6 +345,22 @@ impl HardwareEncoder {
         SendMediaType::from_media_type(&self.output_media_type)
     }
 
+    /// Non-blocking drain of all currently queued Async MFT events (`METransformNeedInput` and
+    /// `METransformHaveOutput`). Safe to call while waiting for the next captured frame so output
+    /// packets are emitted immediately and input slots are already ready when the next frame arrives.
+    pub fn poll_events(&mut self) -> Result<(Vec<EncodedPacket>, f64)> {
+        if !self.is_async || self.device_lost || self.mft.is_none() {
+            return Ok((Vec::new(), 0.0));
+        }
+        let mut packets = Vec::new();
+        let mut output_ms = 0.0;
+        if let Err(err) = self.poll_async_events_nonblocking(&mut packets, &mut output_ms) {
+            self.check_and_handle_device_loss(&err);
+            return Err(err);
+        }
+        Ok((packets, output_ms))
+    }
+
     /// Submits a VRAM-resident NV12 `ID3D11Texture2D` to the hardware MFT via
     /// `MFCreateDXGISurfaceBuffer` and returns all compressed packets currently ready.
     pub fn encode_frame(
@@ -327,6 +369,18 @@ impl HardwareEncoder {
         pts_hns: i64,
         duration_hns: i64,
     ) -> Result<Vec<EncodedPacket>> {
+        self.encode_frame_timed(nv12_texture, pts_hns, duration_hns)
+            .map(|(packets, _)| packets)
+    }
+
+    /// Submits a VRAM-resident NV12 `ID3D11Texture2D` and returns ready compressed packets along
+    /// with separate timings for `wait_event_ms`, `process_input_ms`, and `process_output_ms`.
+    pub fn encode_frame_timed(
+        &mut self,
+        nv12_texture: &ID3D11Texture2D,
+        pts_hns: i64,
+        duration_hns: i64,
+    ) -> Result<(Vec<EncodedPacket>, EncodeFrameTimings)> {
         if self.device_lost || self.mft.is_none() {
             bail!("Hardware MFT is unavailable after GPU device removal/reset");
         }
@@ -342,10 +396,13 @@ impl HardwareEncoder {
         }
 
         let mut packets = Vec::new();
+        let mut timings = EncodeFrameTimings::default();
 
         // 1. Drain any pending MFT events before feeding the next surface.
         if self.is_async {
-            if let Err(err) = self.poll_async_events_nonblocking(&mut packets) {
+            if let Err(err) =
+                self.poll_async_events_nonblocking(&mut packets, &mut timings.process_output_ms)
+            {
                 self.check_and_handle_device_loss(&err);
                 return Err(err);
             }
@@ -353,14 +410,19 @@ impl HardwareEncoder {
             // Wait until the Async MFT signals METransformNeedInput (processing any output events
             // that arrive in the meantime).
             while self.pending_input_requests == 0 {
-                if let Err(err) = self.wait_next_async_event(&mut packets) {
+                if let Err(err) = self.wait_next_async_event(
+                    &mut packets,
+                    &mut timings.wait_event_ms,
+                    &mut timings.process_output_ms,
+                ) {
                     self.check_and_handle_device_loss(&err);
                     return Err(err);
                 }
             }
         }
 
-        // 2. Wrap the GPU NV12 texture in a zero-copy DXGI surface buffer and IMFSample.
+        // 2. Wrap the GPU NV12 texture in a zero-copy DXGI surface buffer and IMFSample, then feed ProcessInput.
+        let t_in = Instant::now();
         let sample = unsafe {
             let buffer =
                 MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_texture, 0, false)
@@ -407,23 +469,27 @@ impl HardwareEncoder {
             }
             return wrapped;
         }
+        timings.process_input_ms = t_in.elapsed().as_secs_f64() * 1000.0;
         self.frames_submitted += 1;
         if self.is_async {
             self.pending_input_requests = self.pending_input_requests.saturating_sub(1);
         }
 
-        // 4. Collect any output packets ready right away.
+        // 4. Collect any output packets ready right away (non-blocking).
         let pull_res = if self.is_async {
-            self.poll_async_events_nonblocking(&mut packets)
+            self.poll_async_events_nonblocking(&mut packets, &mut timings.process_output_ms)
         } else {
-            self.pull_sync_outputs(&mut packets)
+            let t_out = Instant::now();
+            let r = self.pull_sync_outputs(&mut packets);
+            timings.process_output_ms += t_out.elapsed().as_secs_f64() * 1000.0;
+            r
         };
         if let Err(err) = pull_res {
             self.check_and_handle_device_loss(&err);
             return Err(err);
         }
 
-        Ok(packets)
+        Ok((packets, timings))
     }
 
     fn check_and_handle_device_loss(&mut self, err: &anyhow::Error) {
@@ -671,15 +737,20 @@ impl HardwareEncoder {
         init_result
     }
 
-    fn poll_async_events_nonblocking(&mut self, packets: &mut Vec<EncodedPacket>) -> Result<()> {
+    fn poll_async_events_nonblocking(
+        &mut self,
+        packets: &mut Vec<EncodedPacket>,
+        output_ms: &mut f64,
+    ) -> Result<()> {
         loop {
             let Some(event_gen) = self.event_gen.as_ref() else {
                 return Ok(());
             };
             match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 Ok(event) => {
-                    let ev_type = unsafe { event.GetType().context("IMFMediaEvent::GetType failed")? };
-                    self.handle_event_type(ev_type, packets)?;
+                    let ev_type =
+                        unsafe { event.GetType().context("IMFMediaEvent::GetType failed")? };
+                    self.handle_event_type(ev_type, packets, output_ms)?;
                 }
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                 Err(e) => return Err(e).context("IMFMediaEventGenerator::GetEvent(NO_WAIT) failed"),
@@ -688,25 +759,39 @@ impl HardwareEncoder {
         Ok(())
     }
 
-    fn wait_next_async_event(&mut self, packets: &mut Vec<EncodedPacket>) -> Result<()> {
+    fn wait_next_async_event(
+        &mut self,
+        packets: &mut Vec<EncodedPacket>,
+        wait_ms: &mut f64,
+        output_ms: &mut f64,
+    ) -> Result<()> {
         let event_gen = self
             .event_gen
             .as_ref()
             .context("Missing IMFMediaEventGenerator")?;
+        let t_wait = Instant::now();
         let event = unsafe {
             event_gen
                 .GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))
                 .context("IMFMediaEventGenerator::GetEvent(blocking) failed")?
         };
+        *wait_ms += t_wait.elapsed().as_secs_f64() * 1000.0;
         let ev_type = unsafe { event.GetType().context("IMFMediaEvent::GetType failed")? };
-        self.handle_event_type(ev_type, packets)
+        self.handle_event_type(ev_type, packets, output_ms)
     }
 
-    fn handle_event_type(&mut self, ev_type: u32, packets: &mut Vec<EncodedPacket>) -> Result<()> {
+    fn handle_event_type(
+        &mut self,
+        ev_type: u32,
+        packets: &mut Vec<EncodedPacket>,
+        output_ms: &mut f64,
+    ) -> Result<()> {
         if ev_type == METransformNeedInput.0 as u32 {
             self.pending_input_requests += 1;
         } else if ev_type == METransformHaveOutput.0 as u32 {
+            let t_out = Instant::now();
             self.pull_one_output(packets)?;
+            *output_ms += t_out.elapsed().as_secs_f64() * 1000.0;
         } else if ev_type == METransformDrainComplete.0 as u32 {
             debug!("Async MFT signaled METransformDrainComplete");
         } else {
@@ -1075,6 +1160,8 @@ impl HardwareEncoder {
             "GOPSize",
             stage,
         );
+        // Keep B-frames = 0 so passthrough MP4 muxing preserves monotonic PTS == DTS without
+        // reorder delay.
         set_codec_u32(
             &codec_api,
             &CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -1091,12 +1178,15 @@ impl HardwareEncoder {
             "LowLatencyMode",
             stage,
         );
-        // Balanced QualityVsSpeed (65 in LowLatency, 90 in Quality) preserves sub-ms hardware
-        // encoding while enabling finer intra partition blocks so 1px UI/code text stays sharp.
+        // AMDav1Encoder MFT switches into an offline 16-frame Pre-Analysis/HighQuality tier at
+        // QualityVsSpeed > 70 (which blocks ProcessInput for ~16-18 ms/frame on 1440p60 and drops
+        // frames). Use 50 in LowLatency and 70 in Quality (highest real-time quality tier with
+        // AVLowLatencyMode=false, 0 frame drops @ 1440p60).
+        let quality_vs_speed = if is_low_latency { 50 } else { 70 };
         set_codec_u32(
             &codec_api,
             &CODECAPI_AVEncCommonQualityVsSpeed,
-            if is_low_latency { 65 } else { 90 },
+            quality_vs_speed,
             "QualityVsSpeed",
             stage,
         );

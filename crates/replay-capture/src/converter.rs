@@ -33,8 +33,8 @@ pub struct SendTexture2D(pub ID3D11Texture2D);
 unsafe impl Send for SendTexture2D {}
 
 /// Number of NV12 textures in the GPU ring pool so async hardware encoders never read a texture
-/// while the video processor is overwriting it.
-const NV12_POOL_SIZE: usize = 6;
+/// while the video processor is overwriting it (supports bounded(4) channel + active convert + cache).
+const NV12_POOL_SIZE: usize = 8;
 
 struct Nv12Slot {
     texture: ID3D11Texture2D,

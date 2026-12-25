@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossbeam_channel::{TrySendError, bounded};
+use crossbeam_channel::{RecvTimeoutError, TrySendError, bounded};
 use replay_capture::{
     AudioCaptureWorker, AudioMode, CaptureOutcome, DesktopCapturer, ExtraAppLoopbackWorker,
     ExtraAppsMixer, GpuConverter, GraphicsContext, MicMixerWorker, MicRuntimeControls,
@@ -22,8 +22,8 @@ use replay_core::{
     SaveSoundPreset, SavedReplayInfo,
 };
 use replay_media::{
-    EncoderConfig, HardwareEncoder, LiveMp4Recorder, LivePacketHub, MuxMediaTypes, SaveOptions,
-    SendMediaType, spawn_save_replay,
+    EncodeFrameTimings, EncoderConfig, HardwareEncoder, LiveMp4Recorder, LivePacketHub,
+    MuxMediaTypes, SaveOptions, SendMediaType, spawn_save_replay,
 };
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -90,26 +90,73 @@ struct EncoderThreadTelemetry {
     encode_count: u64,
     encode_sum_ms: f64,
     encode_max_ms: f64,
+    wait_sum_ms: f64,
+    wait_max_ms: f64,
+    input_sum_ms: f64,
+    input_max_ms: f64,
+    output_sum_ms: f64,
+    output_max_ms: f64,
+    encoded_packets: u64,
+}
+
+#[derive(Default)]
+struct EncoderTelemetrySnapshot {
+    encode_count: u64,
+    encode_sum_ms: f64,
+    encode_max_ms: f64,
+    wait_sum_ms: f64,
+    wait_max_ms: f64,
+    input_sum_ms: f64,
+    input_max_ms: f64,
+    output_sum_ms: f64,
+    output_max_ms: f64,
     encoded_packets: u64,
 }
 
 impl EncoderThreadTelemetry {
-    fn record(&mut self, ms: f64, packets: u64) {
+    fn record(&mut self, timings: EncodeFrameTimings, packets: u64) {
+        let total = timings.total_ms();
         self.encode_count += 1;
-        self.encode_sum_ms += ms;
-        if ms > self.encode_max_ms {
-            self.encode_max_ms = ms;
+        self.encode_sum_ms += total;
+        if total > self.encode_max_ms {
+            self.encode_max_ms = total;
+        }
+        self.wait_sum_ms += timings.wait_event_ms;
+        if timings.wait_event_ms > self.wait_max_ms {
+            self.wait_max_ms = timings.wait_event_ms;
+        }
+        self.input_sum_ms += timings.process_input_ms;
+        if timings.process_input_ms > self.input_max_ms {
+            self.input_max_ms = timings.process_input_ms;
+        }
+        self.output_sum_ms += timings.process_output_ms;
+        if timings.process_output_ms > self.output_max_ms {
+            self.output_max_ms = timings.process_output_ms;
         }
         self.encoded_packets += packets;
     }
 
-    fn take_snapshot(&mut self) -> (u64, f64, f64, u64) {
-        let snap = (
-            self.encode_count,
-            self.encode_sum_ms,
-            self.encode_max_ms,
-            self.encoded_packets,
-        );
+    fn record_poll_output(&mut self, output_ms: f64, packets: u64) {
+        self.output_sum_ms += output_ms;
+        if output_ms > self.output_max_ms {
+            self.output_max_ms = output_ms;
+        }
+        self.encoded_packets += packets;
+    }
+
+    fn take_snapshot(&mut self) -> EncoderTelemetrySnapshot {
+        let snap = EncoderTelemetrySnapshot {
+            encode_count: self.encode_count,
+            encode_sum_ms: self.encode_sum_ms,
+            encode_max_ms: self.encode_max_ms,
+            wait_sum_ms: self.wait_sum_ms,
+            wait_max_ms: self.wait_max_ms,
+            input_sum_ms: self.input_sum_ms,
+            input_max_ms: self.input_max_ms,
+            output_sum_ms: self.output_sum_ms,
+            output_max_ms: self.output_max_ms,
+            encoded_packets: self.encoded_packets,
+        };
         *self = Self::default();
         snap
     }
@@ -739,10 +786,28 @@ impl PipelineTelemetry {
         } else {
             0.0
         };
-        let (enc_count, enc_sum_ms, enc_max_ms, encoded_packets) =
-            enc_telemetry.lock().unwrap().take_snapshot();
-        let avg_encode_ms = if enc_count > 0 {
-            enc_sum_ms / enc_count as f64
+        let enc_snap = enc_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_snapshot();
+        let enc_denom = enc_snap.encode_count.max(1) as f64;
+        let avg_encode_ms = if enc_snap.encode_count > 0 {
+            enc_snap.encode_sum_ms / enc_denom
+        } else {
+            0.0
+        };
+        let avg_wait_ms = if enc_snap.encode_count > 0 {
+            enc_snap.wait_sum_ms / enc_denom
+        } else {
+            0.0
+        };
+        let avg_input_ms = if enc_snap.encode_count > 0 {
+            enc_snap.input_sum_ms / enc_denom
+        } else {
+            0.0
+        };
+        let avg_output_ms = if enc_snap.encode_count > 0 {
+            enc_snap.output_sum_ms / enc_denom
         } else {
             0.0
         };
@@ -758,7 +823,7 @@ impl PipelineTelemetry {
             dropped_frames = self.dropped_frames,
             reinit_ticks = self.reinit_ticks,
             dxgi_access_lost,
-            encoded_packets,
+            encoded_packets = enc_snap.encoded_packets,
             src_res = format_args!("{}x{}", capturer.width(), capturer.height()),
             src_fmt = capturer.format_id(),
             avg_capture_ms = format_args!("{:.2}", avg_capture_ms),
@@ -766,7 +831,13 @@ impl PipelineTelemetry {
             avg_convert_ms = format_args!("{:.2}", avg_convert_ms),
             max_convert_ms = format_args!("{:.2}", self.convert_max_ms),
             avg_encode_ms = format_args!("{:.2}", avg_encode_ms),
-            max_encode_ms = format_args!("{:.2}", enc_max_ms),
+            max_encode_ms = format_args!("{:.2}", enc_snap.encode_max_ms),
+            avg_wait_ms = format_args!("{:.2}", avg_wait_ms),
+            max_wait_ms = format_args!("{:.2}", enc_snap.wait_max_ms),
+            avg_input_ms = format_args!("{:.2}", avg_input_ms),
+            max_input_ms = format_args!("{:.2}", enc_snap.input_max_ms),
+            avg_output_ms = format_args!("{:.2}", avg_output_ms),
+            max_output_ms = format_args!("{:.2}", enc_snap.output_max_ms),
             "Pipeline telemetry"
         );
 
@@ -835,48 +906,89 @@ fn spawn_encoder_thread(
                 video_media_type: Arc::clone(&shared_mt),
             }));
 
-            while let Ok(job) = frame_rx.recv() {
-                let t_enc = Instant::now();
-                let enc_res =
-                    encoder.encode_frame(&job.texture.0, job.pts_100ns, job.duration_100ns);
-                let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-
+            let publish_packets = |packets: Vec<replay_core::EncodedPacket>,
+                                   encoder: &HardwareEncoder,
+                                   last_mt_ver: &mut u64| {
                 // Publish refreshed sequence header (av1C / SPS+PPS) as soon as MFT finalizes it.
                 let cur_ver = encoder.output_type_version();
-                if cur_ver != last_mt_ver {
+                if cur_ver != *last_mt_ver {
                     if let Ok(updated_mt) = encoder.clone_output_media_type() {
                         shared_mt.update(updated_mt);
-                        last_mt_ver = cur_ver;
+                        *last_mt_ver = cur_ver;
+                    }
+                }
+                let count = packets.len() as u64;
+                if count > 0 {
+                    total_packets_produced.fetch_add(count, Ordering::Relaxed);
+                    let mut err_guard =
+                        last_encode_error.lock().unwrap_or_else(|e| e.into_inner());
+                    if err_guard.is_some() {
+                        *err_guard = None;
+                    }
+                }
+                for pkt in packets {
+                    encoded_video_bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
+                    let pkt = Arc::new(pkt);
+                    live_hub.send_video(&pkt);
+                    ring_buffer.push_video(pkt);
+                }
+                count
+            };
+
+            let is_async = encoder.is_async();
+            loop {
+                // Non-blocking event drain for Async MFTs: consume METransformHaveOutput and
+                // accumulate METransformNeedInput tokens continuously between captured frames so
+                // ProcessInput never stalls behind queued outputs.
+                if is_async {
+                    match encoder.poll_events() {
+                        Ok((ready_pkts, out_ms)) => {
+                            let count = publish_packets(ready_pkts, &encoder, &mut last_mt_ver);
+                            if count > 0 || out_ms > 0.0 {
+                                enc_telemetry
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_poll_output(out_ms, count);
+                            }
+                        }
+                        Err(err) => {
+                            let err_msg = format!("{err:#}");
+                            *last_encode_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(err_msg.clone());
+                            warn!(error = %err_msg, "Hardware MFT transient async poll error");
+                        }
                     }
                 }
 
+                let job = if is_async {
+                    match frame_rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(j) => j,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match frame_rx.recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    }
+                };
+
+                let enc_res =
+                    encoder.encode_frame_timed(&job.texture.0, job.pts_100ns, job.duration_100ns);
+
                 match enc_res {
-                    Ok(packets) => {
-                        let count = packets.len() as u64;
+                    Ok((packets, timings)) => {
+                        let count = publish_packets(packets, &encoder, &mut last_mt_ver);
                         enc_telemetry
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .record(enc_ms, count);
-                        if count > 0 {
-                            total_packets_produced.fetch_add(count, Ordering::Relaxed);
-                            let mut err_guard =
-                                last_encode_error.lock().unwrap_or_else(|e| e.into_inner());
-                            if err_guard.is_some() {
-                                *err_guard = None;
-                            }
-                        }
-                        for pkt in packets {
-                            encoded_video_bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
-                            let pkt = Arc::new(pkt);
-                            live_hub.send_video(&pkt);
-                            ring_buffer.push_video(pkt);
-                        }
+                            .record(timings, count);
                     }
                     Err(err) => {
                         enc_telemetry
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .record(enc_ms, 0);
+                            .record(EncodeFrameTimings::default(), 0);
                         let err_msg = format!("{err:#}");
                         *last_encode_error.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(err_msg.clone());
@@ -999,7 +1111,7 @@ fn run_session_inner(
     let total_video_packets = Arc::new(AtomicU64::new(0));
     let encoded_video_bytes = Arc::new(AtomicU64::new(0));
     let last_encode_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let (frame_tx, frame_rx) = bounded::<EncodeFrameJob>(2);
+    let (frame_tx, frame_rx) = bounded::<EncodeFrameJob>(4);
 
     let init_res = (|| -> Result<(
         GraphicsContext,
