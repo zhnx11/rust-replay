@@ -8,24 +8,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use image::{ImageBuffer, Rgba, RgbaImage, imageops::FilterType};
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Asynchronous, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Texture2D, ID3D11VideoContext,
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIResource};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -61,9 +64,250 @@ const THUMB_HEIGHT: u32 = 180;
 const PREVIEW_MAX_WIDTH: u32 = 1280;
 const PREVIEW_QUEUE_CAP: usize = 3;
 const STAGING_RING_SIZE: usize = 3;
+pub const SHARED_VRAM_SLOTS: usize = 3;
 const PREVIEW_AUDIO_RATE: u32 = 48_000;
 const PREVIEW_AUDIO_CHANNELS: u16 = 2;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+
+/// DXGI adapter LUID identifying the GPU where `PreviewGpuPipeline` allocated its shared textures,
+/// ensuring the UI OpenGL/D3D11 interop presenter opens resources on the exact same physical GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SharedAdapterLuid {
+    pub low_part: u32,
+    pub high_part: i32,
+}
+
+/// Explicit 4-state lifecycle for each of the 3 zero-copy shared VRAM slots.
+/// Prevents overwriting a texture that is still executing `VideoProcessorBlt` on the GPU,
+/// sitting in `frame_queue`, or mid-`glBlitFramebuffer` on the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SlotState {
+    Free,
+    GpuInFlight { pts_secs: f64, order: u64 },
+    QueuedForUi { pts_secs: f64 },
+    UiPresenting,
+}
+
+struct SharedVramPoolInner {
+    generation: u64,
+    next_order: u64,
+    slots: [SlotState; SHARED_VRAM_SLOTS],
+}
+
+/// Thread-safe state machine managing the 3 zero-copy shared VRAM textures across the background
+/// DXVA decoder thread and the UI OpenGL thread.
+pub struct SharedVramPoolState {
+    inner: Mutex<SharedVramPoolInner>,
+}
+
+impl SharedVramPoolState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(SharedVramPoolInner {
+                generation: 1,
+                next_order: 1,
+                slots: [SlotState::Free; SHARED_VRAM_SLOTS],
+            }),
+        })
+    }
+
+    fn bump_generation_and_reset(&self) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1).max(1);
+        g.next_order = 1;
+        g.slots = [SlotState::Free; SHARED_VRAM_SLOTS];
+        g.generation
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// Finds an available `Free` slot for the current generation without mutating its state yet
+    /// (it transitions to `GpuInFlight` only once `VideoProcessorBlt` + `End(query)` succeed).
+    fn find_free_slot(&self) -> Option<(usize, u64)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, st) in g.slots.iter().enumerate() {
+            if matches!(st, SlotState::Free) {
+                return Some((idx, g.generation));
+            }
+        }
+        None
+    }
+
+    fn mark_in_flight(&self, slot_idx: usize, generation: u64, pts_secs: f64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation != generation || slot_idx >= SHARED_VRAM_SLOTS {
+            return false;
+        }
+        if !matches!(g.slots[slot_idx], SlotState::Free) {
+            return false;
+        }
+        let order = g.next_order;
+        g.next_order = g.next_order.wrapping_add(1);
+        g.slots[slot_idx] = SlotState::GpuInFlight { pts_secs, order };
+        true
+    }
+
+    /// Returns all currently `GpuInFlight` slots sorted in FIFO submission order (`order`).
+    fn in_flight_ordered(&self, generation: u64) -> Vec<(usize, f64, u64)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation != generation {
+            return Vec::new();
+        }
+        let mut list = Vec::with_capacity(SHARED_VRAM_SLOTS);
+        for (idx, st) in g.slots.iter().enumerate() {
+            if let SlotState::GpuInFlight { pts_secs, order } = *st {
+                list.push((idx, pts_secs, order));
+            }
+        }
+        list.sort_by_key(|&(_, _, ord)| ord);
+        list
+    }
+
+    fn promote_to_queued(&self, slot_idx: usize, generation: u64) -> Option<f64> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation != generation || slot_idx >= SHARED_VRAM_SLOTS {
+            return None;
+        }
+        if let SlotState::GpuInFlight { pts_secs, .. } = g.slots[slot_idx] {
+            g.slots[slot_idx] = SlotState::QueuedForUi { pts_secs };
+            Some(pts_secs)
+        } else {
+            None
+        }
+    }
+
+    fn mark_presenting(&self, slot_idx: usize, generation: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation != generation || slot_idx >= SHARED_VRAM_SLOTS {
+            return false;
+        }
+        if matches!(g.slots[slot_idx], SlotState::QueuedForUi { .. }) {
+            g.slots[slot_idx] = SlotState::UiPresenting;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn discard_in_flight(&self, slot_idx: usize, generation: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation == generation
+            && slot_idx < SHARED_VRAM_SLOTS
+            && matches!(g.slots[slot_idx], SlotState::GpuInFlight { .. })
+        {
+            g.slots[slot_idx] = SlotState::Free;
+        }
+    }
+
+    fn release_slot(&self, slot_idx: usize, generation: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.generation == generation && slot_idx < SHARED_VRAM_SLOTS {
+            g.slots[slot_idx] = SlotState::Free;
+        }
+    }
+
+    #[cfg(test)]
+    fn slot_state(&self, slot_idx: usize) -> SlotState {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).slots[slot_idx]
+    }
+}
+
+/// RAII lease representing a GPU-completed shared VRAM slot (`DXGI_FORMAT_B8G8R8A8_UNORM`).
+/// Dropping this lease — whether after `glBlitFramebuffer`, queue eviction, `Seek`, `Pause`,
+/// or window close — deterministically returns the slot to `SlotState::Free`.
+pub struct SharedSlotLease {
+    pool: Arc<SharedVramPoolState>,
+    slot_idx: usize,
+    generation: u64,
+    shared_handle: usize,
+    all_slot_handles: [usize; SHARED_VRAM_SLOTS],
+    adapter_luid: SharedAdapterLuid,
+    width: u32,
+    height: u32,
+}
+
+impl SharedSlotLease {
+    pub fn slot_idx(&self) -> usize {
+        self.slot_idx
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn shared_handle(&self) -> usize {
+        self.shared_handle
+    }
+
+    pub fn all_slot_handles(&self) -> [usize; SHARED_VRAM_SLOTS] {
+        self.all_slot_handles
+    }
+
+    pub fn adapter_luid(&self) -> SharedAdapterLuid {
+        self.adapter_luid
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Transitions the slot from `QueuedForUi` to `UiPresenting`. Returns `false` if the pool
+    /// already moved to a newer `generation` (e.g. resolution change or close), in which case
+    /// the presenter must skip blitting this stale lease.
+    pub fn begin_presenting(&self) -> bool {
+        self.pool.mark_presenting(self.slot_idx, self.generation)
+    }
+}
+
+impl Drop for SharedSlotLease {
+    fn drop(&mut self) {
+        self.pool.release_slot(self.slot_idx, self.generation);
+    }
+}
+
+struct SharedVramSlot {
+    #[allow(dead_code)]
+    tex: ID3D11Texture2D,
+    view: ID3D11VideoProcessorOutputView,
+    query: ID3D11Query,
+    shared_handle: usize,
+}
+
+/// Checks `ID3D11DeviceContext::GetData` on a `D3D11_QUERY_EVENT` query using the raw COM vtable
+/// so `S_FALSE` (`HRESULT(1)`, GPU still executing) is never confused with `S_OK` (`0`, finished).
+fn is_d3d11_event_query_complete(
+    context: &ID3D11DeviceContext,
+    query: &ID3D11Query,
+    flags: u32,
+) -> Result<bool> {
+    let mut done: i32 = 0;
+    let async_obj: ID3D11Asynchronous = query
+        .cast()
+        .context("QueryInterface(ID3D11Asynchronous) failed")?;
+    let hr = unsafe {
+        (Interface::vtable(context).GetData)(
+            Interface::as_raw(context),
+            Interface::as_raw(&async_obj),
+            (&mut done as *mut i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+            flags,
+        )
+    };
+    if hr.is_err() {
+        return Err(windows::core::Error::from(hr))
+            .context("ID3D11DeviceContext::GetData(D3D11_QUERY_EVENT) failed");
+    }
+    Ok(hr == S_OK && done != 0)
+}
 
 /// RAII guard for COM MTA + Media Foundation on worker threads.
 struct MfWorkerGuard {
@@ -122,20 +366,43 @@ enum GpuConvertOutcome {
     NotDxgiSurface(Vec<u8>),
 }
 
+struct DecodedSharedFrame {
+    width: u32,
+    height: u32,
+    lease: SharedSlotLease,
+    pts_secs: f64,
+}
+
+enum DecodedPreviewPayload {
+    Cpu(DecodedRgbaFrame),
+    ZeroCopy(DecodedSharedFrame),
+}
+
+enum GpuZeroCopyOutcome {
+    Frames(Vec<DecodedSharedFrame>),
+    Priming,
+    FallbackToStaging,
+    NotDxgiSurface,
+}
+
 /// Maximum number of DXVA array-slice input views cached per active clip/enumerator.
 const MAX_CACHED_PREVIEW_INPUT_VIEWS: usize = 32;
 
 /// Hardware D3D11 + DXVA2/D3D11VA pipeline for smooth 1440p/4K preview decoding and GPU
 /// `NV12 -> RGBA (<= 1280x720)` downscale + color conversion via `ID3D11VideoProcessor`.
-/// Uses a 3-slot `staging_ring` so `Map(D3D11_MAP_READ)` reads back a texture submitted
-/// 2 frames earlier without stalling the GPU queue (eliminating 160 ms+ driver stalls under
-/// concurrent OpenGL UI + DXGI ReplayEngine capture).
+/// Supports two paths with seamless runtime fallback:
+/// 1. **Zero-Copy VRAM path (`shared_slots`):** `VideoProcessorBlt` writes directly into a 3-slot
+///    `DXGI_FORMAT_B8G8R8A8_UNORM` (`D3D11_RESOURCE_MISC_SHARED`) pool governed by an explicit
+///    4-state machine + `ID3D11Query(D3D11_QUERY_EVENT)` for `WGL_NV_DX_interop2` OpenGL blitting.
+/// 2. **Automatic Fallback (`staging_ring`):** 3-slot async `D3D11_USAGE_STAGING` ring reading back
+///    textures submitted 2 frames earlier with zero GPU stall.
 struct PreviewGpuPipeline {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     dxgi_manager: IMFDXGIDeviceManager,
+    adapter_luid: SharedAdapterLuid,
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     processor: Option<ID3D11VideoProcessor>,
     out_tex: Option<ID3D11Texture2D>,
@@ -144,6 +411,10 @@ struct PreviewGpuPipeline {
     /// enumerator; deterministically cleared with `ClearState() + Flush()` on clip switch, media
     /// type change, processor rebuild, or `DXGI_ERROR_DEVICE_REMOVED`.
     cached_input_views: Vec<((usize, u32), ID3D11VideoProcessorInputView)>,
+    shared_pool_state: Arc<SharedVramPoolState>,
+    shared_slots: Vec<SharedVramSlot>,
+    shared_handles: [usize; SHARED_VRAM_SLOTS],
+    shared_init_warned: bool,
     staging_ring: Vec<StagingSlot>,
     staging_write_idx: usize,
     out_format: DXGI_FORMAT,
@@ -209,17 +480,34 @@ impl PreviewGpuPipeline {
                 .context("IMFDXGIDeviceManager::ResetDevice(preview) failed")?;
         }
 
+        let adapter_luid = unsafe {
+            device
+                .cast::<IDXGIDevice>()
+                .and_then(|dxgi_dev| dxgi_dev.GetAdapter())
+                .and_then(|adapter: IDXGIAdapter| adapter.GetDesc())
+                .map(|desc| SharedAdapterLuid {
+                    low_part: desc.AdapterLuid.LowPart,
+                    high_part: desc.AdapterLuid.HighPart,
+                })
+                .unwrap_or_default()
+        };
+
         Ok(Self {
             device,
             context,
             video_device,
             video_context,
             dxgi_manager,
+            adapter_luid,
             enumerator: None,
             processor: None,
             out_tex: None,
             out_view: None,
             cached_input_views: Vec::with_capacity(16),
+            shared_pool_state: SharedVramPoolState::new(),
+            shared_slots: Vec::new(),
+            shared_handles: [0; SHARED_VRAM_SLOTS],
+            shared_init_warned: false,
             staging_ring: Vec::new(),
             staging_write_idx: 0,
             out_format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -244,20 +532,109 @@ impl PreviewGpuPipeline {
         }
     }
 
-    /// Deterministically releases all VideoProcessor views, staging textures, and cached DXVA
-    /// input views after unbinding and flushing D3D11 pipeline state.
+    /// Deterministically releases all VideoProcessor views, shared VRAM textures, staging textures,
+    /// and cached DXVA input views after unbinding and flushing D3D11 pipeline state.
     fn release_processor_resources(&mut self) {
+        self.shared_pool_state.bump_generation_and_reset();
         self.cached_input_views.clear();
         unsafe {
             self.context.ClearState();
             self.context.Flush();
         }
+        self.shared_slots.clear();
+        self.shared_handles = [0; SHARED_VRAM_SLOTS];
         self.out_view = None;
         self.out_tex = None;
         self.staging_ring.clear();
         self.staging_write_idx = 0;
         self.processor = None;
         self.enumerator = None;
+    }
+
+    fn create_shared_vram_slots(
+        device: &ID3D11Device,
+        video_device: &ID3D11VideoDevice,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<(Vec<SharedVramSlot>, [usize; SHARED_VRAM_SLOTS])> {
+        let shared_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let query_desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+
+        let mut slots = Vec::with_capacity(SHARED_VRAM_SLOTS);
+        let mut handles = [0usize; SHARED_VRAM_SLOTS];
+
+        for slot_item in handles.iter_mut().take(SHARED_VRAM_SLOTS) {
+            let mut tex_opt: Option<ID3D11Texture2D> = None;
+            unsafe {
+                device
+                    .CreateTexture2D(&shared_desc, None, Some(&mut tex_opt))
+                    .context("CreateTexture2D(preview shared VRAM slot) failed")?;
+            }
+            let tex = tex_opt.context("CreateTexture2D(preview shared VRAM slot) returned None")?;
+
+            let dxgi_res: IDXGIResource = tex
+                .cast()
+                .context("QueryInterface(IDXGIResource) on shared preview texture failed")?;
+            let handle = unsafe {
+                dxgi_res
+                    .GetSharedHandle()
+                    .context("IDXGIResource::GetSharedHandle failed")?
+            };
+            if handle.is_invalid() || handle.0.is_null() {
+                bail!("IDXGIResource::GetSharedHandle returned null handle");
+            }
+            let raw_handle = handle.0 as usize;
+
+            let mut view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                video_device
+                    .CreateVideoProcessorOutputView(&tex, enumerator, &vpov_desc, Some(&mut view_opt))
+                    .context("CreateVideoProcessorOutputView(shared B8G8R8A8_UNORM) failed")?;
+            }
+            let view = view_opt.context("CreateVideoProcessorOutputView(shared) returned None")?;
+
+            let mut query_opt: Option<ID3D11Query> = None;
+            unsafe {
+                device
+                    .CreateQuery(&query_desc, Some(&mut query_opt))
+                    .context("CreateQuery(D3D11_QUERY_EVENT) failed")?;
+            }
+            let query = query_opt.context("CreateQuery(D3D11_QUERY_EVENT) returned None")?;
+
+            *slot_item = raw_handle;
+            slots.push(SharedVramSlot {
+                tex,
+                view,
+                query,
+                shared_handle: raw_handle,
+            });
+        }
+
+        Ok((slots, handles))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -453,10 +830,35 @@ impl PreviewGpuPipeline {
             }
         }
 
+        let (shared_slots, shared_handles) = match Self::create_shared_vram_slots(
+            &self.device,
+            &self.video_device,
+            &enumerator,
+            out_w,
+            out_h,
+        ) {
+            Ok(pair) => {
+                self.shared_pool_state.bump_generation_and_reset();
+                pair
+            }
+            Err(err) => {
+                if !self.shared_init_warned {
+                    self.shared_init_warned = true;
+                    warn!(
+                        error = %err,
+                        "Shared VRAM output surfaces unavailable on this GPU; using 3-slot staging_ring fallback"
+                    );
+                }
+                (Vec::new(), [0; SHARED_VRAM_SLOTS])
+            }
+        };
+
         self.enumerator = Some(enumerator);
         self.processor = Some(processor);
         self.out_tex = Some(out_tex);
         self.out_view = Some(out_view);
+        self.shared_slots = shared_slots;
+        self.shared_handles = shared_handles;
         self.staging_ring = staging_ring;
         self.staging_write_idx = 0;
         self.out_format = chosen_fmt;
@@ -475,6 +877,322 @@ impl PreviewGpuPipeline {
             slot.pending_pts = None;
         }
         self.staging_write_idx = 0;
+    }
+
+    /// Waits briefly for any `GpuInFlight` shared VRAM slots to retire on the GPU and transitions
+    /// them back to `SlotState::Free` without disturbing any slot currently in `UiPresenting`.
+    fn reset_shared_in_flight(&mut self) {
+        if self.shared_slots.len() != SHARED_VRAM_SLOTS {
+            return;
+        }
+        let generation = self.shared_pool_state.generation();
+        let in_flight = self.shared_pool_state.in_flight_ordered(generation);
+        if in_flight.is_empty() {
+            return;
+        }
+        unsafe {
+            self.context.Flush();
+        }
+        let deadline = Instant::now() + Duration::from_millis(25);
+        for (slot_idx, _, _) in in_flight {
+            while Instant::now() < deadline {
+                match is_d3d11_event_query_complete(
+                    &self.context,
+                    &self.shared_slots[slot_idx].query,
+                    0,
+                ) {
+                    Ok(true) | Err(_) => break,
+                    Ok(false) => std::thread::sleep(Duration::from_micros(200)),
+                }
+            }
+            self.shared_pool_state
+                .discard_in_flight(slot_idx, generation);
+        }
+    }
+
+    fn reset_all_rings(&mut self) {
+        self.reset_staging_ring();
+        self.reset_shared_in_flight();
+    }
+
+    fn has_free_shared_slot(&self) -> bool {
+        if self.shared_slots.len() != SHARED_VRAM_SLOTS {
+            return true;
+        }
+        self.shared_pool_state.find_free_slot().is_some()
+    }
+
+    fn make_shared_lease(&self, slot_idx: usize, generation: u64) -> SharedSlotLease {
+        SharedSlotLease {
+            pool: Arc::clone(&self.shared_pool_state),
+            slot_idx,
+            generation,
+            shared_handle: self.shared_slots[slot_idx].shared_handle,
+            all_slot_handles: self.shared_handles,
+            adapter_luid: self.adapter_luid,
+            width: self.cfg_out_w,
+            height: self.cfg_out_h,
+        }
+    }
+
+    /// Non-blocking poll (or bounded wait when `wait_all == true`) promoting GPU-finished
+    /// `GpuInFlight` slots to `QueuedForUi` in strict FIFO submission order.
+    fn collect_completed_shared_frames(&mut self, wait_all: bool) -> Result<Vec<DecodedSharedFrame>> {
+        let mut ready = Vec::new();
+        if self.shared_slots.len() != SHARED_VRAM_SLOTS {
+            return Ok(ready);
+        }
+        let generation = self.shared_pool_state.generation();
+        let in_flight = self.shared_pool_state.in_flight_ordered(generation);
+        if in_flight.is_empty() {
+            return Ok(ready);
+        }
+        if wait_all {
+            unsafe {
+                self.context.Flush();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(45);
+        for (slot_idx, _, _) in in_flight {
+            let query = &self.shared_slots[slot_idx].query;
+            let done = if wait_all {
+                let mut completed = false;
+                while Instant::now() < deadline {
+                    if is_d3d11_event_query_complete(&self.context, query, 0)? {
+                        completed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                completed
+            } else {
+                is_d3d11_event_query_complete(
+                    &self.context,
+                    query,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                )?
+            };
+
+            if done {
+                if let Some(pts_secs) = self
+                    .shared_pool_state
+                    .promote_to_queued(slot_idx, generation)
+                {
+                    ready.push(DecodedSharedFrame {
+                        width: self.cfg_out_w,
+                        height: self.cfg_out_h,
+                        lease: self.make_shared_lease(slot_idx, generation),
+                        pts_secs,
+                    });
+                }
+            } else if !wait_all {
+                // Preserve strict FIFO PTS ordering: stop at the first still-running slot.
+                break;
+            } else {
+                // Timed out waiting for GPU event query: discard safely so we never hang.
+                self.shared_pool_state
+                    .discard_in_flight(slot_idx, generation);
+            }
+        }
+        Ok(ready)
+    }
+
+    /// Zero-copy GPU conversion path: `VideoProcessorBlt` writes `DXGI_FORMAT_B8G8R8A8_UNORM`
+    /// (`<= max_width`, BT.709 gamma 0..255) directly into a `SlotState::Free` shared VRAM texture,
+    /// signals `ID3D11Query(D3D11_QUERY_EVENT)`, and promotes completed slots to `QueuedForUi`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_convert_sample_zero_copy(
+        &mut self,
+        sample: &IMFSample,
+        pts_secs: f64,
+        vis_w: u32,
+        vis_h: u32,
+        full_range: bool,
+        max_width: u32,
+        sync_readback: bool,
+        evict_oldest_queued: &mut dyn FnMut() -> bool,
+    ) -> Result<GpuZeroCopyOutcome> {
+        if let Err(removed_err) = unsafe { self.device.GetDeviceRemovedReason() } {
+            self.release_processor_resources();
+            return Err(removed_err).context("D3D11 preview device removed/reset");
+        }
+
+        let buf = match unsafe { sample.GetBufferByIndex(0) } {
+            Ok(b) => b,
+            Err(_) => return Ok(GpuZeroCopyOutcome::NotDxgiSurface),
+        };
+        let Ok(dxgi_buf) = buf.cast::<IMFDXGIBuffer>() else {
+            return Ok(GpuZeroCopyOutcome::NotDxgiSurface);
+        };
+        let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe {
+            dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex)?;
+        }
+        if raw_tex.is_null() {
+            return Ok(GpuZeroCopyOutcome::NotDxgiSurface);
+        }
+        let src_tex: ID3D11Texture2D = unsafe { ID3D11Texture2D::from_raw(raw_tex) };
+        let subresource_idx = unsafe { dxgi_buf.GetSubresourceIndex().unwrap_or(0) };
+
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut src_desc) };
+        if src_desc.Width < 2 || src_desc.Height < 2 {
+            return Ok(GpuZeroCopyOutcome::NotDxgiSurface);
+        }
+
+        let eff_w = vis_w.clamp(2, src_desc.Width);
+        let eff_h = vis_h.clamp(2, src_desc.Height);
+        let (out_w, out_h) = compute_downscale_size(eff_w, eff_h, max_width);
+        let out_w = (out_w.max(2)) & !1;
+        let out_h = (out_h.max(2)) & !1;
+
+        if let Err(err) = self.ensure_processor(
+            src_desc.Width,
+            src_desc.Height,
+            eff_w,
+            eff_h,
+            out_w,
+            out_h,
+            full_range,
+        ) {
+            self.release_processor_resources();
+            return Err(err);
+        }
+
+        if self.shared_slots.len() != SHARED_VRAM_SLOTS {
+            return Ok(GpuZeroCopyOutcome::FallbackToStaging);
+        }
+
+        if sync_readback {
+            self.reset_all_rings();
+        }
+
+        // 1. Promote any previously submitted `GpuInFlight` frames that have already finished on GPU.
+        let mut ready_frames = self.collect_completed_shared_frames(false)?;
+
+        // 2. Acquire a `SlotState::Free` slot (never writing over `GpuInFlight`, `QueuedForUi`, or `UiPresenting`).
+        let mut free_slot = self.shared_pool_state.find_free_slot();
+        if free_slot.is_none() {
+            // Wait up to 8 ms for an older `GpuInFlight` query to complete first.
+            let wait_deadline = Instant::now() + Duration::from_millis(8);
+            while free_slot.is_none() && Instant::now() < wait_deadline {
+                let newly_ready = self.collect_completed_shared_frames(false)?;
+                ready_frames.extend(newly_ready);
+                free_slot = self.shared_pool_state.find_free_slot();
+                if free_slot.is_none() {
+                    // Reclaim the oldest `QueuedForUi` lease from `frame_queue` or local `ready_frames`.
+                    if !evict_oldest_queued() {
+                        if !ready_frames.is_empty() {
+                            ready_frames.remove(0);
+                        } else {
+                            std::thread::sleep(Duration::from_micros(250));
+                        }
+                    }
+                    free_slot = self.shared_pool_state.find_free_slot();
+                }
+            }
+        }
+        let Some((slot_idx, generation)) = free_slot else {
+            warn!("Zero-copy 3-slot VRAM pool stayed saturated for 8 ms; falling back to staging_ring");
+            return Ok(GpuZeroCopyOutcome::FallbackToStaging);
+        };
+
+        let cache_key = (raw_tex as usize, subresource_idx);
+        let in_view = if let Some((_, view)) = self
+            .cached_input_views
+            .iter()
+            .find(|(k, _)| *k == cache_key)
+        {
+            view.clone()
+        } else {
+            let enumerator = self.enumerator.as_ref().context("Missing VP enumerator")?;
+            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: subresource_idx,
+                    },
+                },
+            };
+            let mut in_view_opt = None;
+            if let Err(err) = unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &src_tex,
+                    enumerator,
+                    &vpiv_desc,
+                    Some(&mut in_view_opt),
+                )
+            } {
+                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    self.release_processor_resources();
+                }
+                return Err(err).context("CreateVideoProcessorInputView(preview zero-copy) failed");
+            }
+            let created_view = in_view_opt.context("CreateVideoProcessorInputView returned None")?;
+            if self.cached_input_views.len() >= MAX_CACHED_PREVIEW_INPUT_VIEWS {
+                self.cached_input_views.clear();
+            }
+            self.cached_input_views
+                .push((cache_key, created_view.clone()));
+            created_view
+        };
+
+        let processor = self.processor.as_ref().context("Missing VideoProcessor")?;
+        let target_view = &self.shared_slots[slot_idx].view;
+        let target_query = &self.shared_slots[slot_idx].query;
+
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
+            ..Default::default()
+        };
+        let blt_res = unsafe {
+            self.video_context.VideoProcessorBlt(
+                processor,
+                target_view,
+                self.frame_index,
+                std::slice::from_ref(&stream),
+            )
+        };
+        let mut stream = stream;
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+        }
+        if let Err(err) = blt_res {
+            if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                self.release_processor_resources();
+            }
+            return Err(err).context("VideoProcessorBlt(preview shared VRAM) failed");
+        }
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        unsafe {
+            self.context.End(target_query);
+            self.context.Flush();
+        }
+        if !self
+            .shared_pool_state
+            .mark_in_flight(slot_idx, generation, pts_secs)
+        {
+            return Ok(GpuZeroCopyOutcome::FallbackToStaging);
+        }
+
+        let newly_completed = self.collect_completed_shared_frames(sync_readback)?;
+        ready_frames.extend(newly_completed);
+
+        if sync_readback && ready_frames.is_empty() {
+            // GPU event query timed out during sync readback: fall back safely to staging_ring.
+            return Ok(GpuZeroCopyOutcome::FallbackToStaging);
+        }
+
+        if ready_frames.is_empty() {
+            Ok(GpuZeroCopyOutcome::Priming)
+        } else {
+            Ok(GpuZeroCopyOutcome::Frames(ready_frames))
+        }
     }
 
     fn readback_staging_slot(&mut self, slot_idx: usize, mut rgba: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
@@ -1958,12 +2676,30 @@ pub struct PreviewStateSnapshot {
     pub error: Option<String>,
 }
 
+pub enum PreviewFramePayload {
+    CpuRgba(Vec<u8>),
+    SharedVram(SharedSlotLease),
+}
+
 pub struct PreviewFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub payload: PreviewFramePayload,
     pub pts_secs: f64,
     pub seq: u64,
+}
+
+fn retire_preview_frame(frame: PreviewFrame, recycle_tx: &mpsc::Sender<Vec<u8>>) {
+    match frame.payload {
+        PreviewFramePayload::CpuRgba(rgba) => {
+            if !rgba.is_empty() {
+                let _ = recycle_tx.send(rgba);
+            }
+        }
+        PreviewFramePayload::SharedVram(lease) => {
+            drop(lease);
+        }
+    }
 }
 
 enum PreviewCmd {
@@ -2037,6 +2773,7 @@ pub struct MetricSummary {
 pub struct PreviewPerfReport {
     pub hw_decode_active: bool,
     pub gpu_convert_active: bool,
+    pub zero_copy_active: bool,
     pub src_width: u32,
     pub src_height: u32,
     pub out_width: u32,
@@ -2055,6 +2792,7 @@ pub struct PreviewPerfReport {
 struct PerfSamples {
     hw_decode_active: bool,
     gpu_convert_active: bool,
+    zero_copy_active: bool,
     src_width: u32,
     src_height: u32,
     out_width: u32,
@@ -2109,6 +2847,7 @@ impl PerfSamples {
         PreviewPerfReport {
             hw_decode_active: self.hw_decode_active,
             gpu_convert_active: self.gpu_convert_active,
+            zero_copy_active: self.zero_copy_active,
             src_width: self.src_width,
             src_height: self.src_height,
             out_width: self.out_width,
@@ -2131,6 +2870,7 @@ pub struct VideoPreviewPlayer {
     frame_queue: Arc<Mutex<VecDeque<PreviewFrame>>>,
     recycle_tx: mpsc::Sender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
+    zero_copy_enabled: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
     perf: Arc<Mutex<PerfSamples>>,
     volume_bits: Arc<AtomicU32>,
@@ -2146,11 +2886,22 @@ impl VideoPreviewPlayer {
         initial_muted: bool,
         on_state: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::open_with_options(path, initial_volume, initial_muted, true, on_state)
+    }
+
+    pub fn open_with_options(
+        path: PathBuf,
+        initial_volume: f32,
+        initial_muted: bool,
+        allow_zero_copy: bool,
+        on_state: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PreviewCmd>();
         let (audio_tx, audio_rx) = mpsc::channel::<PreviewAudioCmd>();
         let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(PREVIEW_QUEUE_CAP + 1)));
         let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let zero_copy_enabled = Arc::new(AtomicBool::new(allow_zero_copy));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
         let muted = Arc::new(AtomicBool::new(initial_muted));
         let shared = Arc::new(Mutex::new(SharedPreviewState {
@@ -2196,6 +2947,7 @@ impl VideoPreviewPlayer {
 
         let thread_path = path.clone();
         let thread_stop = Arc::clone(&stop_flag);
+        let thread_zero_copy = Arc::clone(&zero_copy_enabled);
         let thread_shared = Arc::clone(&shared);
         let thread_perf = Arc::clone(&perf);
         let thread_queue = Arc::clone(&frame_queue);
@@ -2212,6 +2964,7 @@ impl VideoPreviewPlayer {
                     recycle_rx,
                     thread_recycle_tx,
                     thread_stop,
+                    thread_zero_copy,
                     thread_shared,
                     thread_perf,
                     on_state,
@@ -2225,6 +2978,7 @@ impl VideoPreviewPlayer {
             frame_queue,
             recycle_tx,
             stop_flag,
+            zero_copy_enabled,
             shared,
             perf,
             volume_bits,
@@ -2232,6 +2986,16 @@ impl VideoPreviewPlayer {
             thread,
             audio_thread,
         }
+    }
+
+    /// Seamlessly disables the zero-copy shared VRAM path at runtime so the background decoder
+    /// immediately switches to the 3-slot `staging_ring` fallback without interrupting playback.
+    pub fn disable_zero_copy_fallback(&self) {
+        self.zero_copy_enabled.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_zero_copy_enabled(&self) -> bool {
+        self.zero_copy_enabled.load(Ordering::Relaxed)
     }
 
     pub fn path(&self) -> &Path {
@@ -2347,7 +3111,7 @@ impl VideoPreviewPlayer {
             let mut latest = q.pop_front();
             while let Some(next) = q.pop_front() {
                 if let Some(old) = latest.replace(next) {
-                    let _ = self.recycle_tx.send(old.rgba);
+                    retire_preview_frame(old, &self.recycle_tx);
                 }
             }
             return latest;
@@ -2362,7 +3126,7 @@ impl VideoPreviewPlayer {
         {
             if let Some(stale) = q.pop_front() {
                 skipped += 1;
-                let _ = self.recycle_tx.send(stale.rgba);
+                retire_preview_frame(stale, &self.recycle_tx);
             }
         }
         if skipped > 0 {
@@ -2405,28 +3169,58 @@ fn clear_frame_queue(
 ) {
     let mut q = frame_queue.lock().unwrap_or_else(|e| e.into_inner());
     while let Some(f) = q.pop_front() {
-        let _ = recycle_tx.send(f.rgba);
+        retire_preview_frame(f, recycle_tx);
     }
 }
 
-fn enqueue_preview_frame(
+fn evict_one_queued_frame(
+    frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_tx: &mpsc::Sender<Vec<u8>>,
+) -> bool {
+    let popped = {
+        let mut q = frame_queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.pop_front()
+    };
+    if let Some(f) = popped {
+        retire_preview_frame(f, recycle_tx);
+        true
+    } else {
+        false
+    }
+}
+
+fn enqueue_preview_payload(
     shared: &Arc<Mutex<SharedPreviewState>>,
     frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
     recycle_tx: &mpsc::Sender<Vec<u8>>,
-    frame: DecodedRgbaFrame,
+    payload: DecodedPreviewPayload,
     playing: bool,
     finished: bool,
     notify_ui: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) {
+    let (width, height, pts_secs, frame_payload) = match payload {
+        DecodedPreviewPayload::Cpu(f) => (
+            f.width,
+            f.height,
+            f.pts_secs,
+            PreviewFramePayload::CpuRgba(f.rgba),
+        ),
+        DecodedPreviewPayload::ZeroCopy(sf) => (
+            sf.width,
+            sf.height,
+            sf.pts_secs,
+            PreviewFramePayload::SharedVram(sf.lease),
+        ),
+    };
     let seq = {
         let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
-        g.width = frame.width;
-        g.height = frame.height;
-        if frame.pts_secs > g.duration_secs {
-            g.duration_secs = frame.pts_secs;
+        g.width = width;
+        g.height = height;
+        if pts_secs > g.duration_secs {
+            g.duration_secs = pts_secs;
         }
         if !playing || finished {
-            g.base_pos = frame.pts_secs;
+            g.base_pos = pts_secs;
             g.start_instant = Instant::now();
         }
         g.playing = playing;
@@ -2438,19 +3232,154 @@ fn enqueue_preview_frame(
         let mut q = frame_queue.lock().unwrap_or_else(|e| e.into_inner());
         while q.len() >= PREVIEW_QUEUE_CAP {
             if let Some(old) = q.pop_front() {
-                let _ = recycle_tx.send(old.rgba);
+                retire_preview_frame(old, recycle_tx);
             }
         }
         q.push_back(PreviewFrame {
-            width: frame.width,
-            height: frame.height,
-            rgba: frame.rgba,
-            pts_secs: frame.pts_secs,
+            width,
+            height,
+            payload: frame_payload,
+            pts_secs,
             seq,
         });
     }
     if let Some(cb) = notify_ui {
         cb();
+    }
+}
+
+struct PlayerDecodeBatch {
+    frames: Vec<DecodedPreviewPayload>,
+    used_gpu_convert: bool,
+    used_zero_copy: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_sample_for_player(
+    opened: &mut OpenedReader,
+    sample: &IMFSample,
+    pts_secs: f64,
+    max_width: u32,
+    zero_copy_enabled: &AtomicBool,
+    frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_rx: &mpsc::Receiver<Vec<u8>>,
+    recycle_tx: &mpsc::Sender<Vec<u8>>,
+    sync_readback: bool,
+) -> Result<PlayerDecodeBatch> {
+    if zero_copy_enabled.load(Ordering::Relaxed) {
+        if let Some(ref mut gpu) = opened.gpu {
+            let mut evict_cb = || evict_one_queued_frame(frame_queue, recycle_tx);
+            match gpu.try_convert_sample_zero_copy(
+                sample,
+                pts_secs,
+                opened.width,
+                opened.height,
+                opened.is_full_range,
+                max_width,
+                sync_readback,
+                &mut evict_cb,
+            ) {
+                Ok(GpuZeroCopyOutcome::Frames(shared_frames)) => {
+                    return Ok(PlayerDecodeBatch {
+                        frames: shared_frames
+                            .into_iter()
+                            .map(DecodedPreviewPayload::ZeroCopy)
+                            .collect(),
+                        used_gpu_convert: true,
+                        used_zero_copy: true,
+                    });
+                }
+                Ok(GpuZeroCopyOutcome::Priming) => {
+                    return Ok(PlayerDecodeBatch {
+                        frames: Vec::new(),
+                        used_gpu_convert: true,
+                        used_zero_copy: true,
+                    });
+                }
+                Ok(GpuZeroCopyOutcome::FallbackToStaging) => {
+                    zero_copy_enabled.store(false, Ordering::SeqCst);
+                }
+                Ok(GpuZeroCopyOutcome::NotDxgiSurface) => {
+                    // Sample is CPU-resident; fall through to CPU conversion below.
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Zero-copy GPU VideoProcessor convert failed; falling back seamlessly to 3-slot staging_ring"
+                    );
+                    zero_copy_enabled.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    let rgba_buf = recycle_rx.try_recv().unwrap_or_default();
+    match decode_raw_sample_to_rgba_into(opened, sample, pts_secs, max_width, rgba_buf, sync_readback)?
+    {
+        Some((frame, used_gpu)) => Ok(PlayerDecodeBatch {
+            frames: vec![DecodedPreviewPayload::Cpu(frame)],
+            used_gpu_convert: used_gpu,
+            used_zero_copy: false,
+        }),
+        None => Ok(PlayerDecodeBatch {
+            frames: Vec::new(),
+            used_gpu_convert: true,
+            used_zero_copy: false,
+        }),
+    }
+}
+
+enum SyncPlayerFrameOutcome {
+    Frame {
+        payload: DecodedPreviewPayload,
+        pts_secs: f64,
+        out_w: u32,
+        out_h: u32,
+        used_gpu_convert: bool,
+        used_zero_copy: bool,
+    },
+    EndOfStream,
+}
+
+fn read_next_sync_player_frame(
+    opened: &mut OpenedReader,
+    max_width: u32,
+    zero_copy_enabled: &AtomicBool,
+    frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_rx: &mpsc::Receiver<Vec<u8>>,
+    recycle_tx: &mpsc::Sender<Vec<u8>>,
+) -> Result<SyncPlayerFrameOutcome> {
+    match read_next_raw_sample(opened)? {
+        RawSampleOutcome::Sample { sample, pts_secs } => {
+            let mut batch = decode_sample_for_player(
+                opened,
+                &sample,
+                pts_secs,
+                max_width,
+                zero_copy_enabled,
+                frame_queue,
+                recycle_rx,
+                recycle_tx,
+                true,
+            )?;
+            if let Some(payload) = batch.frames.pop() {
+                let (out_w, out_h, frame_pts) = match &payload {
+                    DecodedPreviewPayload::Cpu(f) => (f.width, f.height, f.pts_secs),
+                    DecodedPreviewPayload::ZeroCopy(sf) => (sf.width, sf.height, sf.pts_secs),
+                };
+                Ok(SyncPlayerFrameOutcome::Frame {
+                    payload,
+                    pts_secs: frame_pts,
+                    out_w,
+                    out_h,
+                    used_gpu_convert: batch.used_gpu_convert,
+                    used_zero_copy: batch.used_zero_copy,
+                })
+            } else {
+                Ok(SyncPlayerFrameOutcome::EndOfStream)
+            }
+        }
+        RawSampleOutcome::EndOfStream => Ok(SyncPlayerFrameOutcome::EndOfStream),
     }
 }
 
@@ -2593,6 +3522,7 @@ fn run_preview_thread(
     recycle_rx: mpsc::Receiver<Vec<u8>>,
     recycle_tx: mpsc::Sender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
+    zero_copy_enabled: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
     perf: Arc<Mutex<PerfSamples>>,
     on_state: Arc<dyn Fn() + Send + Sync>,
@@ -2636,6 +3566,7 @@ fn run_preview_thread(
     let mut clock = PlaybackClock::new();
     let mut last_queued_pts: f64 = -1.0;
     let mut last_notified_seq: u64 = 0;
+    let mut was_zero_copy = zero_copy_enabled.load(Ordering::Relaxed);
 
     // Wake `egui` strictly once per video frame when the head of `frame_queue` reaches its PTS,
     // avoiding 165/240 Hz idle OpenGL repaints on high-refresh monitors.
@@ -2663,26 +3594,48 @@ fn run_preview_thread(
 
     // Decode first frame immediately so UI paints right away, then start WASAPI audio from
     // the exact same `frame.pts_secs` so video and audio launch in lockstep.
-    match read_next_rgba_frame_into(&mut opened, PREVIEW_MAX_WIDTH, take_buf(&recycle_rx)) {
-        Ok(ReadFrameOutcome::Frame(frame)) => {
-            last_queued_pts = frame.pts_secs;
-            clock.reset_at(frame.pts_secs);
+    match read_next_sync_player_frame(
+        &mut opened,
+        PREVIEW_MAX_WIDTH,
+        &zero_copy_enabled,
+        &frame_queue,
+        &recycle_rx,
+        &recycle_tx,
+    ) {
+        Ok(SyncPlayerFrameOutcome::Frame {
+            payload,
+            pts_secs,
+            out_w,
+            out_h,
+            used_gpu_convert,
+            used_zero_copy,
+        }) => {
+            {
+                let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+                pf.gpu_convert_active = used_gpu_convert;
+                pf.zero_copy_active = used_zero_copy;
+                pf.out_width = out_w;
+                pf.out_height = out_h;
+            }
+            was_zero_copy = used_zero_copy;
+            last_queued_pts = pts_secs;
+            clock.reset_at(pts_secs);
             clock.sync_to_shared(&shared, playing, false);
             let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                secs: frame.pts_secs,
+                secs: pts_secs,
                 playing: true,
             });
-            enqueue_preview_frame(
+            enqueue_preview_payload(
                 &shared,
                 &frame_queue,
                 &recycle_tx,
-                frame,
+                payload,
                 playing,
                 false,
                 Some(&on_state),
             );
         }
-        Ok(ReadFrameOutcome::EndOfStream) => {
+        Ok(SyncPlayerFrameOutcome::EndOfStream) => {
             playing = false;
             finished = true;
             clock.sync_to_shared(&shared, false, true);
@@ -2759,7 +3712,25 @@ fn run_preview_thread(
             }
         };
 
-        if !playing {
+        // Seamlessly clean up queued shared VRAM leases if UI triggered a runtime fallback
+        // from WGL zero-copy to the 3-slot staging_ring.
+        let cur_zero_copy = zero_copy_enabled.load(Ordering::Relaxed);
+        if was_zero_copy && !cur_zero_copy {
+            was_zero_copy = false;
+            clear_frame_queue(&frame_queue, &recycle_tx);
+            if let Some(ref mut gpu) = opened.gpu {
+                gpu.reset_shared_in_flight();
+            }
+            perf.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .zero_copy_active = false;
+            if !playing {
+                // Re-decode current paused frame synchronously through staging_ring so UI repaints immediately.
+                pending_seek = Some(clock.current_pos(false));
+            }
+        }
+
+        if !playing && pending_seek.is_none() {
             match cmd_rx.recv_timeout(Duration::from_millis(35)) {
                 Ok(cmd) => handle_cmd(
                     cmd,
@@ -2794,7 +3765,7 @@ fn run_preview_thread(
         if let Some(target_secs) = pending_seek {
             clear_frame_queue(&frame_queue, &recycle_tx);
             if let Some(ref mut gpu) = opened.gpu {
-                gpu.reset_staging_ring();
+                gpu.reset_all_rings();
             }
             last_notified_seq = 0;
             let clamped = if opened.duration_secs > 0.0 {
@@ -2809,22 +3780,41 @@ fn run_preview_thread(
                     secs: clamped,
                     playing: audio_play,
                 });
-            } else if let Ok(ReadFrameOutcome::Frame(frame)) =
-                read_next_rgba_frame_into(&mut opened, PREVIEW_MAX_WIDTH, take_buf(&recycle_rx))
-            {
-                // Seek audio to the EXACT keyframe `frame.pts_secs` where video actually landed!
-                last_queued_pts = frame.pts_secs;
-                clock.reset_at(frame.pts_secs);
+            } else if let Ok(SyncPlayerFrameOutcome::Frame {
+                payload,
+                pts_secs,
+                out_w,
+                out_h,
+                used_gpu_convert,
+                used_zero_copy,
+            }) = read_next_sync_player_frame(
+                &mut opened,
+                PREVIEW_MAX_WIDTH,
+                &zero_copy_enabled,
+                &frame_queue,
+                &recycle_rx,
+                &recycle_tx,
+            ) {
+                {
+                    let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+                    pf.gpu_convert_active = used_gpu_convert;
+                    pf.zero_copy_active = used_zero_copy;
+                    pf.out_width = out_w;
+                    pf.out_height = out_h;
+                }
+                // Seek audio to the EXACT keyframe `pts_secs` where video actually landed!
+                last_queued_pts = pts_secs;
+                clock.reset_at(pts_secs);
                 clock.sync_to_shared(&shared, playing, false);
                 let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                    secs: frame.pts_secs,
+                    secs: pts_secs,
                     playing: audio_play,
                 });
-                enqueue_preview_frame(
+                enqueue_preview_payload(
                     &shared,
                     &frame_queue,
                     &recycle_tx,
-                    frame,
+                    payload,
                     playing,
                     false,
                     Some(&on_state),
@@ -2842,7 +3832,7 @@ fn run_preview_thread(
             if !playing {
                 clear_frame_queue(&frame_queue, &recycle_tx);
                 if let Some(ref mut gpu) = opened.gpu {
-                    gpu.reset_staging_ring();
+                    gpu.reset_all_rings();
                 }
                 last_notified_seq = 0;
             }
@@ -2866,6 +3856,27 @@ fn run_preview_thread(
         // Phase-lock video clock to live WASAPI audio master clock (when playing at 1.0x).
         clock.sync_with_audio_master(&shared, &perf, playing, finished);
 
+        // Promote any GPU-finished zero-copy `GpuInFlight` frames into `frame_queue` BEFORE
+        // checking queue/slot backpressure so completed VRAM textures become visible immediately
+        // and we never over-submit when all 3 shared slots are already occupied.
+        if zero_copy_enabled.load(Ordering::Relaxed) {
+            if let Some(ref mut gpu) = opened.gpu {
+                if let Ok(completed) = gpu.collect_completed_shared_frames(false) {
+                    for sf in completed {
+                        enqueue_preview_payload(
+                            &shared,
+                            &frame_queue,
+                            &recycle_tx,
+                            DecodedPreviewPayload::ZeroCopy(sf),
+                            playing,
+                            false,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
         // Before checking whether the 3-frame lookahead queue is full:
         // 1) Evict any genuinely expired head frame (`pts < logical_pos - 35 ms`) so a brief UI
         //    hitch can never stall the decoder with stale frames.
@@ -2879,7 +3890,7 @@ fn run_preview_thread(
                     .is_some_and(|f| f.pts_secs < now_pos - 0.035)
             {
                 if let Some(stale) = q.pop_front() {
-                    let _ = recycle_tx.send(stale.rgba);
+                    retire_preview_frame(stale, &recycle_tx);
                     evicted += 1;
                 }
             }
@@ -2891,8 +3902,13 @@ fn run_preview_thread(
             q.len()
         };
         let due_delta = notify_due_ui_frame(&frame_queue, now_pos, &mut last_notified_seq, &on_state);
+        let zero_copy_slots_busy = zero_copy_enabled.load(Ordering::Relaxed)
+            && opened
+                .gpu
+                .as_ref()
+                .is_some_and(|g| !g.has_free_shared_slot());
 
-        if q_len >= PREVIEW_QUEUE_CAP {
+        if q_len >= PREVIEW_QUEUE_CAP || zero_copy_slots_busy {
             let sleep_ms = match due_delta {
                 Some(d) if d <= 0.002 => 2u64,
                 Some(d) => ((d / clock.speed as f64) * 1000.0).clamp(1.0, 5.0) as u64,
@@ -2917,7 +3933,7 @@ fn run_preview_thread(
                     if let Some(target_secs) = pending_seek {
                         clear_frame_queue(&frame_queue, &recycle_tx);
                         if let Some(ref mut gpu) = opened.gpu {
-                            gpu.reset_staging_ring();
+                            gpu.reset_all_rings();
                         }
                         last_notified_seq = 0;
                         let clamped = if opened.duration_secs > 0.0 {
@@ -2927,23 +3943,40 @@ fn run_preview_thread(
                         };
                         let audio_play = playing && speed_allows_audio(clock.speed);
                         let _ = seek_reader_secs(&opened.reader, clamped);
-                        if let Ok(ReadFrameOutcome::Frame(frame)) = read_next_rgba_frame_into(
+                        if let Ok(SyncPlayerFrameOutcome::Frame {
+                            payload,
+                            pts_secs,
+                            out_w,
+                            out_h,
+                            used_gpu_convert,
+                            used_zero_copy,
+                        }) = read_next_sync_player_frame(
                             &mut opened,
                             PREVIEW_MAX_WIDTH,
-                            take_buf(&recycle_rx),
+                            &zero_copy_enabled,
+                            &frame_queue,
+                            &recycle_rx,
+                            &recycle_tx,
                         ) {
-                            last_queued_pts = frame.pts_secs;
-                            clock.reset_at(frame.pts_secs);
+                            {
+                                let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+                                pf.gpu_convert_active = used_gpu_convert;
+                                pf.zero_copy_active = used_zero_copy;
+                                pf.out_width = out_w;
+                                pf.out_height = out_h;
+                            }
+                            last_queued_pts = pts_secs;
+                            clock.reset_at(pts_secs);
                             clock.sync_to_shared(&shared, playing, false);
                             let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                                secs: frame.pts_secs,
+                                secs: pts_secs,
                                 playing: audio_play,
                             });
-                            enqueue_preview_frame(
+                            enqueue_preview_payload(
                                 &shared,
                                 &frame_queue,
                                 &recycle_tx,
-                                frame,
+                                payload,
                                 playing,
                                 false,
                                 Some(&on_state),
@@ -2958,7 +3991,7 @@ fn run_preview_thread(
                         if !playing {
                             clear_frame_queue(&frame_queue, &recycle_tx);
                             if let Some(ref mut gpu) = opened.gpu {
-                                gpu.reset_staging_ring();
+                                gpu.reset_all_rings();
                             }
                             last_notified_seq = 0;
                         }
@@ -3031,44 +4064,59 @@ fn run_preview_thread(
                 }
 
                 let t_conv = Instant::now();
-                let conv_res = decode_raw_sample_to_rgba_into(
+                let conv_res = decode_sample_for_player(
                     &mut opened,
                     &sample,
                     pts_secs,
                     PREVIEW_MAX_WIDTH,
-                    take_buf(&recycle_rx),
+                    &zero_copy_enabled,
+                    &frame_queue,
+                    &recycle_rx,
+                    &recycle_tx,
                     false,
                 );
                 let conv_ms = t_conv.elapsed().as_secs_f32() * 1000.0;
                 match conv_res {
-                    Ok(Some((frame, used_gpu_convert))) => {
-                        {
+                    Ok(batch) => {
+                        was_zero_copy = batch.used_zero_copy;
+                        last_queued_pts = pts_secs;
+                        if !batch.frames.is_empty() {
+                            let (out_w, out_h) = match &batch.frames[0] {
+                                DecodedPreviewPayload::Cpu(f) => (f.width, f.height),
+                                DecodedPreviewPayload::ZeroCopy(sf) => (sf.width, sf.height),
+                            };
+                            {
+                                let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+                                pf.gpu_convert_active = batch.used_gpu_convert;
+                                pf.zero_copy_active = batch.used_zero_copy;
+                                PerfSamples::push_capped(&mut pf.convert_rgba_ms, conv_ms);
+                                pf.out_width = out_w;
+                                pf.out_height = out_h;
+                            }
+                            for payload in batch.frames {
+                                enqueue_preview_payload(
+                                    &shared,
+                                    &frame_queue,
+                                    &recycle_tx,
+                                    payload,
+                                    playing,
+                                    false,
+                                    None,
+                                );
+                            }
+                            let _ = notify_due_ui_frame(
+                                &frame_queue,
+                                clock.current_pos(true),
+                                &mut last_notified_seq,
+                                &on_state,
+                            );
+                        } else {
+                            // Priming (first 1-2 async frames): record submission time too.
                             let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
-                            pf.gpu_convert_active = used_gpu_convert;
+                            pf.gpu_convert_active = batch.used_gpu_convert;
+                            pf.zero_copy_active = batch.used_zero_copy;
                             PerfSamples::push_capped(&mut pf.convert_rgba_ms, conv_ms);
-                            pf.out_width = frame.width;
-                            pf.out_height = frame.height;
                         }
-                        last_queued_pts = pts_secs;
-                        enqueue_preview_frame(
-                            &shared,
-                            &frame_queue,
-                            &recycle_tx,
-                            frame,
-                            playing,
-                            false,
-                            None,
-                        );
-                        let _ = notify_due_ui_frame(
-                            &frame_queue,
-                            clock.current_pos(true),
-                            &mut last_notified_seq,
-                            &on_state,
-                        );
-                    }
-                    Ok(None) => {
-                        // 3-slot staging ring priming (first 2 frames): keep feeding immediately.
-                        last_queued_pts = pts_secs;
                     }
                     Err(err) => {
                         warn!(error = %err, "Skipped malformed preview frame");
@@ -3076,16 +4124,31 @@ fn run_preview_thread(
                 }
             }
             Ok(RawSampleOutcome::EndOfStream) => {
-                // Flush the remaining 1–2 frames from the 3-slot async staging ring before EOF.
+                // Flush remaining frames from either the zero-copy shared VRAM pool or the
+                // 3-slot async staging ring before EOF.
                 if let Some(ref mut gpu) = opened.gpu {
+                    if let Ok(shared_tail) = gpu.collect_completed_shared_frames(true) {
+                        for sf in shared_tail {
+                            last_queued_pts = last_queued_pts.max(sf.pts_secs);
+                            enqueue_preview_payload(
+                                &shared,
+                                &frame_queue,
+                                &recycle_tx,
+                                DecodedPreviewPayload::ZeroCopy(sf),
+                                playing,
+                                false,
+                                None,
+                            );
+                        }
+                    }
                     let tail_frames = gpu.drain_staging_ring(|| take_buf(&recycle_rx));
                     for frame in tail_frames {
                         last_queued_pts = last_queued_pts.max(frame.pts_secs);
-                        enqueue_preview_frame(
+                        enqueue_preview_payload(
                             &shared,
                             &frame_queue,
                             &recycle_tx,
-                            frame,
+                            DecodedPreviewPayload::Cpu(frame),
                             playing,
                             false,
                             None,
@@ -3124,7 +4187,7 @@ fn run_preview_thread(
                             playing = false;
                             clear_frame_queue(&frame_queue, &recycle_tx);
                             if let Some(ref mut gpu) = opened.gpu {
-                                gpu.reset_staging_ring();
+                                gpu.reset_all_rings();
                             }
                             last_notified_seq = 0;
                             clock.sync_to_shared(&shared, false, false);
@@ -3154,7 +4217,7 @@ fn run_preview_thread(
                 if let Some(target_secs) = pending_seek {
                     clear_frame_queue(&frame_queue, &recycle_tx);
                     if let Some(ref mut gpu) = opened.gpu {
-                        gpu.reset_staging_ring();
+                        gpu.reset_all_rings();
                     }
                     last_notified_seq = 0;
                     let clamped = if opened.duration_secs > 0.0 {
@@ -3164,23 +4227,40 @@ fn run_preview_thread(
                     };
                     let audio_play = playing && speed_allows_audio(clock.speed);
                     let _ = seek_reader_secs(&opened.reader, clamped);
-                    if let Ok(ReadFrameOutcome::Frame(frame)) = read_next_rgba_frame_into(
+                    if let Ok(SyncPlayerFrameOutcome::Frame {
+                        payload,
+                        pts_secs,
+                        out_w,
+                        out_h,
+                        used_gpu_convert,
+                        used_zero_copy,
+                    }) = read_next_sync_player_frame(
                         &mut opened,
                         PREVIEW_MAX_WIDTH,
-                        take_buf(&recycle_rx),
+                        &zero_copy_enabled,
+                        &frame_queue,
+                        &recycle_rx,
+                        &recycle_tx,
                     ) {
-                        last_queued_pts = frame.pts_secs;
-                        clock.reset_at(frame.pts_secs);
+                        {
+                            let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
+                            pf.gpu_convert_active = used_gpu_convert;
+                            pf.zero_copy_active = used_zero_copy;
+                            pf.out_width = out_w;
+                            pf.out_height = out_h;
+                        }
+                        last_queued_pts = pts_secs;
+                        clock.reset_at(pts_secs);
                         clock.sync_to_shared(&shared, playing, false);
                         let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                            secs: frame.pts_secs,
+                            secs: pts_secs,
                             playing: audio_play,
                         });
-                        enqueue_preview_frame(
+                        enqueue_preview_payload(
                             &shared,
                             &frame_queue,
                             &recycle_tx,
-                            frame,
+                            payload,
                             playing,
                             false,
                             Some(&on_state),
@@ -3718,4 +4798,84 @@ fn run_preview_audio_thread(
     drop(render_client);
     drop(audio_client);
     drop(reader);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_vram_pool_state_machine_and_raii_lease() {
+        let pool = SharedVramPoolState::new();
+        let gen1 = pool.generation();
+
+        // Acquire and submit all 3 slots in order 0 -> 1 -> 2.
+        for expected_idx in 0..SHARED_VRAM_SLOTS {
+            let (idx, g) = pool.find_free_slot().expect("expected free slot");
+            assert_eq!(idx, expected_idx);
+            assert_eq!(g, gen1);
+            assert!(pool.mark_in_flight(idx, g, expected_idx as f64 * 0.016));
+        }
+        // Pool is now full (`GpuInFlight` on all 3 slots) — never overwrites busy slots!
+        assert!(pool.find_free_slot().is_none());
+
+        // FIFO submission order check.
+        let ordered = pool.in_flight_ordered(gen1);
+        assert_eq!(ordered.len(), 3);
+        assert_eq!((ordered[0].0, ordered[1].0, ordered[2].0), (0, 1, 2));
+
+        // Promote slot 1 -> QueuedForUi -> lease -> UiPresenting -> Drop -> Free!
+        assert_eq!(pool.promote_to_queued(1, gen1), Some(0.016));
+        let lease1 = SharedSlotLease {
+            pool: Arc::clone(&pool),
+            slot_idx: 1,
+            generation: gen1,
+            shared_handle: 0x1111,
+            all_slot_handles: [0x1000, 0x1111, 0x2222],
+            adapter_luid: SharedAdapterLuid::default(),
+            width: 1280,
+            height: 720,
+        };
+        assert!(lease1.begin_presenting());
+        assert_eq!(pool.slot_state(1), SlotState::UiPresenting);
+        // Still no Free slot while slot 1 is presenting!
+        assert!(pool.find_free_slot().is_none());
+
+        // Dropping the RAII lease deterministically returns slot 1 (and ONLY slot 1) to Free.
+        drop(lease1);
+        assert_eq!(pool.slot_state(1), SlotState::Free);
+        assert_eq!(pool.find_free_slot(), Some((1, gen1)));
+    }
+
+    #[test]
+    fn shared_vram_stale_generation_lease_drop_is_ignored() {
+        let pool = SharedVramPoolState::new();
+        let gen1 = pool.generation();
+        assert!(pool.mark_in_flight(0, gen1, 0.5));
+        assert_eq!(pool.promote_to_queued(0, gen1), Some(0.5));
+
+        let stale_lease = SharedSlotLease {
+            pool: Arc::clone(&pool),
+            slot_idx: 0,
+            generation: gen1,
+            shared_handle: 0xAAAA,
+            all_slot_handles: [0xAAAA, 0xBBBB, 0xCCCC],
+            adapter_luid: SharedAdapterLuid::default(),
+            width: 1280,
+            height: 720,
+        };
+
+        // Simulate processor rebuild / resolution change bumping generation.
+        let gen2 = pool.bump_generation_and_reset();
+        assert_ne!(gen1, gen2);
+        assert!(!stale_lease.begin_presenting());
+
+        // New generation occupies slot 0; dropping stale_lease must NOT corrupt gen2's slot 0!
+        assert!(pool.mark_in_flight(0, gen2, 1.0));
+        drop(stale_lease);
+        assert!(matches!(
+            pool.slot_state(0),
+            SlotState::GpuInFlight { pts_secs, .. } if (pts_secs - 1.0).abs() < 1e-6
+        ));
+    }
 }

@@ -42,9 +42,9 @@ use replay_core::{
     SavedReplayInfo, ScaleMode,
 };
 use replay_media::{
-    ClipOpResult, CompressMode, CompressRequest, Mp4ClipMeta, ThumbnailService, TrimRequest,
-    VideoPreviewPlayer, collect_mp4_files, compress_clip, compute_compress_plan, peek_mp4_metadata,
-    trim_clip_lossless, unique_sibling_path,
+    ClipOpResult, CompressMode, CompressRequest, Mp4ClipMeta, PreviewFramePayload, ThumbnailService,
+    TrimRequest, VideoPreviewPlayer, collect_mp4_files, compress_clip, compute_compress_plan,
+    peek_mp4_metadata, trim_clip_lossless, unique_sibling_path,
 };
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
@@ -57,6 +57,7 @@ use crate::updater::{
     AvailableUpdate, DownloadProgress, UpdateCheckOutcome, apply_staged_update_and_relaunch,
     check_latest_release, download_update_binary,
 };
+use crate::wgl_interop::WglDxInteropPresenter;
 use crate::ui_widgets::{
     ACCENT_AMBER, ACCENT_BRAND, ACCENT_BRAND_SOFT, ACCENT_GREEN, ACCENT_RED, BG_BASE, BG_CARD,
     BG_ELEVATED, BG_RAIL, BG_SUBBAR, BG_TOPBAR, BORDER_HOVER, BORDER_SUBTLE, BORDER_TOPBAR,
@@ -182,6 +183,7 @@ struct ActivePreview {
     header_meta_line: String,
     player: VideoPreviewPlayer,
     texture: Option<egui::TextureHandle>,
+    display_tex_info: Option<(egui::TextureId, Vec2)>,
     trim_enabled: bool,
     trim_in: f64,
     trim_out: f64,
@@ -555,6 +557,7 @@ struct ReplayApp {
     thumb_service: ThumbnailService,
     thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
     active_preview: Option<ActivePreview>,
+    zero_copy_presenter: WglDxInteropPresenter,
     preview_volume: f32,
     preview_muted: bool,
     clip_job: Option<ClipJobState>,
@@ -736,6 +739,7 @@ impl ReplayApp {
             thumb_service,
             thumb_textures: HashMap::new(),
             active_preview: None,
+            zero_copy_presenter: WglDxInteropPresenter::new(),
             preview_volume: 0.8,
             preview_muted: false,
             clip_job: None,
@@ -858,10 +862,12 @@ impl ReplayApp {
     fn open_preview(&mut self, clip: LibraryClip) {
         self.close_preview();
         let repaint_ctx = self.ctx.clone();
-        let player = VideoPreviewPlayer::open(
+        let allow_zero_copy = !self.zero_copy_presenter.is_permanently_unsupported();
+        let player = VideoPreviewPlayer::open_with_options(
             clip.path.clone(),
             self.preview_volume,
             self.preview_muted,
+            allow_zero_copy,
             Arc::new(move || {
                 repaint_ctx.request_repaint();
             }),
@@ -885,6 +891,7 @@ impl ReplayApp {
             header_meta_line,
             player,
             texture: None,
+            display_tex_info: None,
             trim_enabled: false,
             trim_in: 0.0,
             trim_out: initial_out,
@@ -912,7 +919,9 @@ impl ReplayApp {
 
     /// Immediately stops the background `IMFSourceReader` thread and frees the preview texture.
     fn close_preview(&mut self) {
-        self.active_preview.take();
+        if self.active_preview.take().is_some() {
+            self.zero_copy_presenter.mark_slots_stale();
+        }
     }
 
     fn open_compress_modal(
@@ -1959,8 +1968,13 @@ impl eframe::App for ReplayApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.active_preview.is_none() {
+            if let Some(gl) = frame.gl() {
+                self.zero_copy_presenter.release_clip_slots_if_stale(gl);
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.exiting
             && self.active_config.minimize_to_tray_on_close
@@ -2182,7 +2196,7 @@ impl eframe::App for ReplayApp {
 
         // ── 4. Main Content Area ─────────────────────────────────────────────
         if self.active_tab == NavTab::Clips {
-            self.render_clips_tab(ui, &status);
+            self.render_clips_tab(ui, frame, &status);
         } else {
             egui::CentralPanel::default()
                 .frame(
@@ -2212,8 +2226,9 @@ impl eframe::App for ReplayApp {
         self.render_compress_modal(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.shutdown_background_workers();
+        self.zero_copy_presenter.destroy(gl);
     }
 }
 
@@ -2496,7 +2511,12 @@ impl ReplayApp {
 // ── Clips Tab (Library Sidebar + Empty State + 16:9 Grid + Built-in Preview) ───────────
 
 impl ReplayApp {
-    fn render_clips_tab(&mut self, ui: &mut egui::Ui, status: &replay_core::EngineStatus) {
+    fn render_clips_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &mut eframe::Frame,
+        status: &replay_core::EngineStatus,
+    ) {
         // Inner Left Library Column (180px, #16171C)
         egui::Panel::left("library_subbar")
             .exact_size(LIBRARY_SUBBAR_W)
@@ -2667,7 +2687,7 @@ impl ReplayApp {
                 self.render_status_warnings(ui, status);
 
                 if self.active_preview.is_some() {
-                    self.render_preview_player(ui);
+                    self.render_preview_player(ui, frame);
                     return;
                 }
 
@@ -2928,7 +2948,7 @@ impl ReplayApp {
         }
     }
 
-    fn render_preview_player(&mut self, ui: &mut egui::Ui) {
+    fn render_preview_player(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Keyboard shortcuts for preview: Esc = Close modal / Exit trim / Back, Space = Play/Pause
         let wants_kb = ui.ctx().egui_wants_keyboard_input();
         if !wants_kb && self.compress_modal.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -2969,33 +2989,71 @@ impl ReplayApp {
             } else {
                 active.telemetry.last_paint = None;
             }
-            if let Some(frame) = active.player.drain_latest_frame(snap.position_secs, snap.playing) {
-                let t_ci = Instant::now();
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &frame.rgba,
-                );
-                let ci_ms = t_ci.elapsed().as_secs_f32() * 1000.0;
-                // Return the pixel buffer back to the decoder's zero-alloc pool immediately.
-                active.player.recycle_buffer(frame.rgba);
+            if let Some(pframe) =
+                active.player.drain_latest_frame(snap.position_secs, snap.playing)
+            {
+                match pframe.payload {
+                    PreviewFramePayload::SharedVram(lease) => {
+                        let t_tex = Instant::now();
+                        let gl_opt = frame.gl().cloned();
+                        let zc_res = match gl_opt {
+                            Some(ref gl) => self.zero_copy_presenter.present_lease_in_eframe(
+                                gl,
+                                &lease,
+                                |native_tex| frame.register_native_glow_texture(native_tex),
+                            ),
+                            None => Err(anyhow::anyhow!("eframe::Frame::gl() unavailable")),
+                        };
+                        drop(lease);
+                        let tex_ms = t_tex.elapsed().as_secs_f32() * 1000.0;
 
-                let t_tex = Instant::now();
-                if let Some(ref mut tex) = active.texture {
-                    tex.set(img, egui::TextureOptions::LINEAR);
-                } else {
-                    active.texture = Some(ui.ctx().load_texture(
-                        "video_preview_frame",
-                        img,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-                let tex_ms = t_tex.elapsed().as_secs_f32() * 1000.0;
+                        match zc_res {
+                            Ok((tex_id, size_vec)) => {
+                                active.display_tex_info = Some((tex_id, size_vec));
+                                if active.telemetry.color_image_ms.len() < 1024 {
+                                    active.telemetry.color_image_ms.push(0.0);
+                                    active.telemetry.tex_set_ms.push(tex_ms);
+                                }
+                                active.telemetry.uploaded_frames += 1;
+                            }
+                            Err(err) => {
+                                self.zero_copy_presenter.log_fallback_once(&err);
+                                active.player.disable_zero_copy_fallback();
+                            }
+                        }
+                    }
+                    PreviewFramePayload::CpuRgba(rgba) => {
+                        let t_ci = Instant::now();
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [pframe.width as usize, pframe.height as usize],
+                            &rgba,
+                        );
+                        let ci_ms = t_ci.elapsed().as_secs_f32() * 1000.0;
+                        // Return the pixel buffer back to the decoder's zero-alloc pool immediately.
+                        active.player.recycle_buffer(rgba);
 
-                if active.telemetry.color_image_ms.len() < 1024 {
-                    active.telemetry.color_image_ms.push(ci_ms);
-                    active.telemetry.tex_set_ms.push(tex_ms);
+                        let t_tex = Instant::now();
+                        if let Some(ref mut tex) = active.texture {
+                            tex.set(img, egui::TextureOptions::LINEAR);
+                        } else {
+                            active.texture = Some(ui.ctx().load_texture(
+                                "video_preview_frame",
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                        if let Some(ref tex) = active.texture {
+                            active.display_tex_info = Some((tex.id(), tex.size_vec2()));
+                        }
+                        let tex_ms = t_tex.elapsed().as_secs_f32() * 1000.0;
+
+                        if active.telemetry.color_image_ms.len() < 1024 {
+                            active.telemetry.color_image_ms.push(ci_ms);
+                            active.telemetry.tex_set_ms.push(tex_ms);
+                        }
+                        active.telemetry.uploaded_frames += 1;
+                    }
                 }
-                active.telemetry.uploaded_frames += 1;
             }
             if snap.playing && active.telemetry.last_log.elapsed() >= Duration::from_secs(3) {
                 let perf = active.player.take_perf_window();
@@ -3006,6 +3064,7 @@ impl ReplayApp {
                 let (tx_avg, tx_p95, tx_max) =
                     UiPreviewTelemetry::summarize(&active.telemetry.tex_set_ms);
                 info!(
+                    zero_copy = perf.zero_copy_active,
                     hw_decode = perf.hw_decode_active,
                     gpu_convert = perf.gpu_convert_active,
                     src_res = format_args!("{}x{}", perf.src_width, perf.src_height),
@@ -3211,8 +3270,7 @@ impl ReplayApp {
                 Color32::from_rgb(248, 113, 113),
             );
         } else if let Some(ref active) = self.active_preview {
-            if let Some(ref tex) = active.texture {
-                let tex_size = tex.size_vec2();
+            if let Some((tex_id, tex_size)) = active.display_tex_info {
                 let aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.2);
                 let inner = stage_rect.shrink(4.0);
                 // Snap fitted dimensions to exact integer pixels so 16:9 text has zero fractional stretch.
@@ -3227,7 +3285,7 @@ impl ReplayApp {
                 let top = (inner.center().y - fit_h * 0.5).round();
                 let vid_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(fit_w, fit_h));
                 p.image(
-                    tex.id(),
+                    tex_id,
                     vid_rect,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,

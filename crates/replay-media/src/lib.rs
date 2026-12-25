@@ -17,7 +17,10 @@ pub use clip_ops::{
     compute_compress_plan, trim_clip_lossless, unique_sibling_path,
 };
 #[cfg(target_os = "windows")]
-pub use encoder::{EncodeFrameTimings, EncoderConfig, HardwareEncoder, SendMediaType, VideoCodec};
+pub use encoder::{
+    EncodeFrameTimings, EncoderConfig, GpuVendor, HardwareEncoder, QUALITY_VS_SPEED_FLOOR,
+    SendMediaType, VideoCodec, select_initial_quality_vs_speed,
+};
 #[cfg(target_os = "windows")]
 pub use muxer::{
     LiveMp4Recorder, LiveMuxPacket, LivePacketHub, Mp4ClipMeta, MuxMediaTypes, SaveOptions,
@@ -25,6 +28,7 @@ pub use muxer::{
 };
 #[cfg(target_os = "windows")]
 pub use preview::{
-    MetricSummary, PreviewFrame, PreviewPerfReport, PreviewStateSnapshot, ReadyThumbnail,
-    ThumbnailService, VideoPreviewPlayer,
+    MetricSummary, PreviewFrame, PreviewFramePayload, PreviewPerfReport, PreviewStateSnapshot,
+    ReadyThumbnail, SHARED_VRAM_SLOTS, SharedAdapterLuid, SharedSlotLease, ThumbnailService,
+    VideoPreviewPlayer,
 };

@@ -96,6 +96,7 @@ pub struct GraphicsContext {
     #[allow(dead_code)]
     pub reset_token: u32,
     pub adapter_name: String,
+    pub vendor_id: u32,
 }
 
 impl GraphicsContext {
@@ -158,10 +159,12 @@ impl GraphicsContext {
         // game render queues or causes frametime spikes, while keeping frame latency minimal.
         Self::configure_dxgi_latency(&device);
 
-        // Query GPU adapter description for diagnostics.
-        let adapter_name = Self::query_adapter_name(&device).unwrap_or_else(|_| "Unknown GPU".into());
+        // Query GPU adapter description and PCI VendorId for diagnostics & adaptive encoder tuning.
+        let (adapter_name, vendor_id) =
+            Self::query_adapter_info(&device).unwrap_or_else(|_| ("Unknown GPU".into(), 0));
         info!(
             adapter = %adapter_name,
+            vendor_id = format_args!("0x{:04x}", vendor_id),
             feature_level = format_args!("0x{:x}", selected_level.0),
             gpu_priority = 0,
             "D3D11 device initialized with multithread protection (default GPU priority)"
@@ -189,6 +192,7 @@ impl GraphicsContext {
             dxgi_manager,
             reset_token,
             adapter_name,
+            vendor_id,
         })
     }
 
@@ -201,7 +205,7 @@ impl GraphicsContext {
         }
     }
 
-    fn query_adapter_name(device: &ID3D11Device) -> Result<String> {
+    fn query_adapter_info(device: &ID3D11Device) -> Result<(String, u32)> {
         let dxgi_device: IDXGIDevice = device.cast()?;
         let adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter()? };
         let desc = unsafe { adapter.GetDesc()? };
@@ -210,6 +214,9 @@ impl GraphicsContext {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(desc.Description.len());
-        Ok(String::from_utf16_lossy(&desc.Description[..len]))
+        Ok((
+            String::from_utf16_lossy(&desc.Description[..len]),
+            desc.VendorId,
+        ))
     }
 }

@@ -18,12 +18,12 @@ use replay_capture::{
     spawn_process_loopback_idle_worker, spawn_process_loopback_worker,
 };
 use replay_core::{
-    AppConfig, AudioModeConfig, AudioTrack, CaptureSource, EngineStatus, RingBuffer,
-    SaveSoundPreset, SavedReplayInfo,
+    AppConfig, AudioModeConfig, AudioTrack, CaptureSource, EncoderLatencyMode, EngineStatus,
+    RingBuffer, SaveSoundPreset, SavedReplayInfo,
 };
 use replay_media::{
     EncodeFrameTimings, EncoderConfig, HardwareEncoder, LiveMp4Recorder, LivePacketHub,
-    MuxMediaTypes, SaveOptions, SendMediaType, spawn_save_replay,
+    MuxMediaTypes, QUALITY_VS_SPEED_FLOOR, SaveOptions, SendMediaType, spawn_save_replay,
 };
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -925,6 +925,142 @@ struct EncoderThreadInit {
     video_media_type: Arc<SharedVideoMediaType>,
 }
 
+const QUALITY_WATCHDOG_WARMUP_SECS: f64 = 2.0;
+const QUALITY_WATCHDOG_WINDOW_SECS: f64 = 4.0;
+const QUALITY_WATCHDOG_COOLDOWN_SECS: f64 = 10.0;
+const QUALITY_WATCHDOG_MAX_INPUT_MS: f64 = 12.0;
+const QUALITY_WATCHDOG_MIN_DROPPED: u64 = 3;
+const QUALITY_WATCHDOG_STEP: u32 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogAction {
+    None,
+    TryLiveStepDown { from_qvs: u32, to_qvs: u32 },
+    ReinitMft { from_qvs: u32, to_qvs: u32 },
+}
+
+/// 2-window (`2 × 4.0 s`) hysteresis watchdog for `latency_mode == EncoderLatencyMode::Quality`.
+/// Never triggers during healthy capture (e.g. RX 9070 XT `avg_input_ms = 0.13 ms, drops = 0`).
+/// If a slower/older GPU stalls (`window_avg_input_ms > 12.0` AND `window_dropped >= 3`):
+/// - Window #1 tries a non-disruptive live `ICodecAPI::SetValue(QualityVsSpeed - 15)`.
+/// - Window #2 (if overload persists) performs an in-place MFT re-init on `replay-encoder`
+///   with a `10.0 s` post-reinit cooldown and latches `at_floor = true` once re-initialized at `35`.
+struct QualityWatchdog {
+    enabled: bool,
+    current_qvs: u32,
+    consecutive_overload_windows: u32,
+    pending_target_qvs: Option<u32>,
+    last_live_set_applied: bool,
+    cooldown_remaining_secs: f64,
+    at_floor: bool,
+}
+
+impl QualityWatchdog {
+    fn new(latency_mode: EncoderLatencyMode, initial_qvs: u32) -> Self {
+        Self {
+            enabled: latency_mode == EncoderLatencyMode::Quality,
+            current_qvs: initial_qvs,
+            consecutive_overload_windows: 0,
+            pending_target_qvs: None,
+            last_live_set_applied: false,
+            cooldown_remaining_secs: 0.0,
+            at_floor: false,
+        }
+    }
+
+    fn record_live_set_outcome(&mut self, target_qvs: u32, applied: bool) {
+        self.last_live_set_applied = applied;
+        if applied {
+            self.current_qvs = target_qvs;
+        }
+    }
+
+    fn record_reinit_completed(&mut self, new_qvs: u32) {
+        self.current_qvs = new_qvs;
+        self.consecutive_overload_windows = 0;
+        self.pending_target_qvs = None;
+        self.last_live_set_applied = false;
+        self.cooldown_remaining_secs = QUALITY_WATCHDOG_COOLDOWN_SECS;
+        if new_qvs <= QUALITY_VS_SPEED_FLOOR {
+            self.at_floor = true;
+        }
+    }
+
+    fn evaluate_window(
+        &mut self,
+        session_elapsed_secs: f64,
+        window_secs: f64,
+        window_frames: u64,
+        window_avg_input_ms: f64,
+        window_dropped_frames: u64,
+    ) -> WatchdogAction {
+        if !self.enabled || self.at_floor {
+            return WatchdogAction::None;
+        }
+        if session_elapsed_secs < QUALITY_WATCHDOG_WARMUP_SECS + QUALITY_WATCHDOG_WINDOW_SECS * 0.5 {
+            return WatchdogAction::None;
+        }
+        if self.cooldown_remaining_secs > 0.0 {
+            self.cooldown_remaining_secs = (self.cooldown_remaining_secs - window_secs).max(0.0);
+            self.consecutive_overload_windows = 0;
+            self.pending_target_qvs = None;
+            return WatchdogAction::None;
+        }
+
+        let overloaded = window_frames >= 15
+            && window_avg_input_ms > QUALITY_WATCHDOG_MAX_INPUT_MS
+            && window_dropped_frames >= QUALITY_WATCHDOG_MIN_DROPPED;
+
+        if !overloaded {
+            self.consecutive_overload_windows = 0;
+            self.pending_target_qvs = None;
+            self.last_live_set_applied = false;
+            return WatchdogAction::None;
+        }
+
+        self.consecutive_overload_windows = self.consecutive_overload_windows.saturating_add(1);
+
+        if self.consecutive_overload_windows == 1 {
+            let target_qvs = self
+                .current_qvs
+                .saturating_sub(QUALITY_WATCHDOG_STEP)
+                .max(QUALITY_VS_SPEED_FLOOR);
+            if target_qvs < self.current_qvs {
+                self.pending_target_qvs = Some(target_qvs);
+                return WatchdogAction::TryLiveStepDown {
+                    from_qvs: self.current_qvs,
+                    to_qvs: target_qvs,
+                };
+            }
+            // Already at floor value without having done an MFT reinit at floor yet.
+            return WatchdogAction::ReinitMft {
+                from_qvs: self.current_qvs,
+                to_qvs: QUALITY_VS_SPEED_FLOOR,
+            };
+        }
+
+        // Window #2 consecutively overloaded: escalate to in-place MFT re-initialization.
+        let from_qvs = self.current_qvs;
+        let to_qvs = if self.last_live_set_applied {
+            // Live SetValue succeeded in Window #1 (e.g. 70 -> 55), yet Window #2 STILL overloaded:
+            // step down once more on re-init (e.g. 55 -> 40, floored at 35).
+            self.current_qvs
+                .saturating_sub(QUALITY_WATCHDOG_STEP)
+                .max(QUALITY_VS_SPEED_FLOOR)
+        } else {
+            // Driver latched QualityVsSpeed at stream start and ignored live SetValue:
+            // re-init at the target chosen in Window #1 (e.g. 70 -> 55).
+            self.pending_target_qvs.unwrap_or_else(|| {
+                self.current_qvs
+                    .saturating_sub(QUALITY_WATCHDOG_STEP)
+                    .max(QUALITY_VS_SPEED_FLOOR)
+            })
+        };
+
+        WatchdogAction::ReinitMft { from_qvs, to_qvs }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_encoder_thread(
     dxgi_manager: SendDxgiManager,
@@ -935,6 +1071,7 @@ fn spawn_encoder_thread(
     enc_telemetry: Arc<Mutex<EncoderThreadTelemetry>>,
     total_packets_produced: Arc<AtomicU64>,
     encoded_video_bytes: Arc<AtomicU64>,
+    dropped_encode_frames: Arc<AtomicU64>,
     last_encode_error: Arc<Mutex<Option<String>>>,
 ) -> Result<(EncoderThreadInit, JoinHandle<()>)> {
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<EncoderThreadInit>>(1);
@@ -980,7 +1117,7 @@ fn spawn_encoder_thread(
             }));
 
             let publish_packets = |packets: Vec<replay_core::EncodedPacket>,
-                                   encoder: &HardwareEncoder,
+                                   encoder: &mut HardwareEncoder,
                                    last_mt_ver: &mut u64| {
                 // Publish refreshed sequence header (av1C / SPS+PPS) as soon as MFT finalizes it.
                 let cur_ver = encoder.output_type_version();
@@ -988,6 +1125,15 @@ fn spawn_encoder_thread(
                     if let Ok(updated_mt) = encoder.clone_output_media_type() {
                         shared_mt.update(updated_mt);
                         *last_mt_ver = cur_ver;
+                    }
+                }
+                if encoder.take_sequence_header_changed() {
+                    if let Some(first_kf) = packets.iter().find(|p| p.is_keyframe) {
+                        warn!(
+                            new_idr_pts_100ns = first_kf.pts_100ns,
+                            "MFT sequence header changed across QualityVsSpeed reinit; trimming pre-reinit video GOPs to new IDR"
+                        );
+                        ring_buffer.trim_video_before_pts(first_kf.pts_100ns);
                     }
                 }
                 let count = packets.len() as u64;
@@ -1008,7 +1154,15 @@ fn spawn_encoder_thread(
                 count
             };
 
-            let is_async = encoder.is_async();
+            let enc_session_start = Instant::now();
+            let mut watchdog =
+                QualityWatchdog::new(encoder.latency_mode(), encoder.current_quality_vs_speed());
+            let mut wd_window_start = Instant::now();
+            let mut wd_window_frames: u64 = 0;
+            let mut wd_window_input_sum_ms: f64 = 0.0;
+            let mut wd_prev_dropped: u64 = dropped_encode_frames.load(Ordering::Relaxed);
+
+            let mut is_async = encoder.is_async();
             loop {
                 // Non-blocking event drain for Async MFTs: consume METransformHaveOutput and
                 // accumulate METransformNeedInput tokens continuously between captured frames so
@@ -1016,7 +1170,7 @@ fn spawn_encoder_thread(
                 if is_async {
                     match encoder.poll_events() {
                         Ok((ready_pkts, out_ms)) => {
-                            let count = publish_packets(ready_pkts, &encoder, &mut last_mt_ver);
+                            let count = publish_packets(ready_pkts, &mut encoder, &mut last_mt_ver);
                             if count > 0 || out_ms > 0.0 {
                                 enc_telemetry
                                     .lock()
@@ -1051,11 +1205,13 @@ fn spawn_encoder_thread(
 
                 match enc_res {
                     Ok((packets, timings)) => {
-                        let count = publish_packets(packets, &encoder, &mut last_mt_ver);
+                        let count = publish_packets(packets, &mut encoder, &mut last_mt_ver);
                         enc_telemetry
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .record(timings, count);
+                        wd_window_frames += 1;
+                        wd_window_input_sum_ms += timings.wait_event_ms + timings.process_input_ms;
                     }
                     Err(err) => {
                         enc_telemetry
@@ -1067,6 +1223,104 @@ fn spawn_encoder_thread(
                             Some(err_msg.clone());
                         warn!(error = %err_msg, "Hardware MFT transient encode error; skipping frame");
                     }
+                }
+
+                // Evaluate 4.0-second QualityVsSpeed watchdog window (active only in Quality mode).
+                let wd_elapsed = wd_window_start.elapsed().as_secs_f64();
+                if wd_elapsed >= QUALITY_WATCHDOG_WINDOW_SECS {
+                    let cur_dropped = dropped_encode_frames.load(Ordering::Relaxed);
+                    let window_dropped = cur_dropped.saturating_sub(wd_prev_dropped);
+                    let window_avg_input_ms = if wd_window_frames > 0 {
+                        wd_window_input_sum_ms / wd_window_frames as f64
+                    } else {
+                        0.0
+                    };
+
+                    match watchdog.evaluate_window(
+                        enc_session_start.elapsed().as_secs_f64(),
+                        wd_elapsed,
+                        wd_window_frames,
+                        window_avg_input_ms,
+                        window_dropped,
+                    ) {
+                        WatchdogAction::None => {}
+                        WatchdogAction::TryLiveStepDown { from_qvs, to_qvs } => {
+                            let applied = encoder.try_set_quality_vs_speed_live(to_qvs);
+                            watchdog.record_live_set_outcome(to_qvs, applied);
+                            warn!(
+                                mft = %encoder.mft_name(),
+                                stage = "live-setvalue",
+                                from_qvs,
+                                to_qvs,
+                                applied,
+                                window_avg_input_ms = format_args!("{:.2}", window_avg_input_ms),
+                                window_dropped,
+                                "Quality watchdog detected real-time MFT overload (window #1); stepping down QualityVsSpeed"
+                            );
+                        }
+                        WatchdogAction::ReinitMft { from_qvs, to_qvs } => {
+                            warn!(
+                                mft = %encoder.mft_name(),
+                                stage = "mft-reinit",
+                                from_qvs,
+                                to_qvs,
+                                window_avg_input_ms = format_args!("{:.2}", window_avg_input_ms),
+                                window_dropped,
+                                "Quality watchdog detected persistent MFT overload (window #2); reinitializing MFT in-place"
+                            );
+                            match encoder.reinit_with_quality_vs_speed(&dxgi_manager.0, to_qvs) {
+                                Ok(flushed_pkts) => {
+                                    if !flushed_pkts.is_empty() {
+                                        let _ = publish_packets(
+                                            flushed_pkts,
+                                            &mut encoder,
+                                            &mut last_mt_ver,
+                                        );
+                                    }
+                                    is_async = encoder.is_async();
+                                    watchdog.record_reinit_completed(
+                                        encoder.current_quality_vs_speed(),
+                                    );
+
+                                    // Drain stale pre-reinit backlog from `frame_rx`, keeping ONLY
+                                    // the freshest captured frame with its original monotonic
+                                    // `pts_100ns` so encoding resumes with an immediate IDR keyframe
+                                    // and zero A/V timestamp drift!
+                                    let mut freshest_job: Option<EncodeFrameJob> = None;
+                                    while let Ok(pending_job) = frame_rx.try_recv() {
+                                        freshest_job = Some(pending_job);
+                                    }
+                                    if let Some(fresh) = freshest_job {
+                                        if let Ok((pkts, timings)) = encoder.encode_frame_timed(
+                                            &fresh.texture.0,
+                                            fresh.pts_100ns,
+                                            fresh.duration_100ns,
+                                        ) {
+                                            let count =
+                                                publish_packets(pkts, &mut encoder, &mut last_mt_ver);
+                                            enc_telemetry
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .record(timings, count);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        error = %format!("{err:#}"),
+                                        to_qvs,
+                                        "In-place QualityVsSpeed MFT reinit failed; arming cooldown to preserve session"
+                                    );
+                                    watchdog.record_reinit_completed(to_qvs);
+                                }
+                            }
+                        }
+                    }
+
+                    wd_window_start = Instant::now();
+                    wd_window_frames = 0;
+                    wd_window_input_sum_ms = 0.0;
+                    wd_prev_dropped = dropped_encode_frames.load(Ordering::Relaxed);
                 }
             }
 
@@ -1183,6 +1437,7 @@ fn run_session_inner(
     let enc_telemetry = Arc::new(Mutex::new(EncoderThreadTelemetry::default()));
     let total_video_packets = Arc::new(AtomicU64::new(0));
     let encoded_video_bytes = Arc::new(AtomicU64::new(0));
+    let dropped_encode_frames = Arc::new(AtomicU64::new(0));
     let last_encode_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (frame_tx, frame_rx) = bounded::<EncodeFrameJob>(4);
 
@@ -1229,7 +1484,8 @@ fn run_session_inner(
             config.color_range,
             config.latency_mode,
             config.codec,
-        );
+        )
+        .with_gpu_adapter(gfx.vendor_id, gfx.adapter_name.clone());
         let (enc_info, encoder_thread) = spawn_encoder_thread(
             SendDxgiManager(gfx.dxgi_manager.clone()),
             enc_config,
@@ -1239,6 +1495,7 @@ fn run_session_inner(
             Arc::clone(&enc_telemetry),
             Arc::clone(&total_video_packets),
             Arc::clone(&encoded_video_bytes),
+            Arc::clone(&dropped_encode_frames),
             Arc::clone(&last_encode_error),
         )?;
         let timer = HighResTimer::new()?;
@@ -2066,6 +2323,7 @@ fn run_session_inner(
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
                         pipeline_telemetry.dropped_frames += 1;
+                        dropped_encode_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         warn!("Hardware encoder channel disconnected unexpectedly");
@@ -2478,5 +2736,105 @@ fn reap_finished_muxers(active_muxers: &mut Vec<JoinHandle<Result<PathBuf>>>) {
         } else {
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_watchdog_stays_silent_on_healthy_capture_and_transient_blips() {
+        let mut wd = QualityWatchdog::new(EncoderLatencyMode::Quality, 70);
+
+        // Normal RX 9070 XT operation: avg_input_ms = 0.13 ms, dropped = 0 -> None.
+        assert_eq!(
+            wd.evaluate_window(6.0, 4.0, 240, 0.13, 0),
+            WatchdogAction::None
+        );
+        // Single OS scheduler blip (< 3 dropped frames) -> None.
+        assert_eq!(
+            wd.evaluate_window(10.0, 4.0, 240, 14.5, 2),
+            WatchdogAction::None
+        );
+        // Drops without MFT input overload (avg_input_ms <= 12.0) -> None.
+        assert_eq!(
+            wd.evaluate_window(14.0, 4.0, 240, 4.0, 5),
+            WatchdogAction::None
+        );
+        // Disabled in LowLatency mode.
+        let mut wd_ll = QualityWatchdog::new(EncoderLatencyMode::LowLatency, 50);
+        assert_eq!(
+            wd_ll.evaluate_window(10.0, 4.0, 240, 20.0, 20),
+            WatchdogAction::None
+        );
+    }
+
+    #[test]
+    fn quality_watchdog_2x4s_hysteresis_cooldown_and_floor_latch() {
+        let mut wd = QualityWatchdog::new(EncoderLatencyMode::Quality, 70);
+
+        // Window #1 overloaded -> tries live SetValue(70 -> 55).
+        assert_eq!(
+            wd.evaluate_window(6.0, 4.0, 200, 16.5, 8),
+            WatchdogAction::TryLiveStepDown {
+                from_qvs: 70,
+                to_qvs: 55
+            }
+        );
+        // Simulate driver ignoring live SetValue (`applied = false`).
+        wd.record_live_set_outcome(55, false);
+
+        // Window #2 still overloaded -> escalates to MFT reinit at 55!
+        assert_eq!(
+            wd.evaluate_window(10.0, 4.0, 200, 16.8, 10),
+            WatchdogAction::ReinitMft {
+                from_qvs: 70,
+                to_qvs: 55
+            }
+        );
+        wd.record_reinit_completed(55);
+
+        // 10-second cooldown suppresses triggers during the next two 4s windows (4s + 4s = 8s)
+        // and final 2s remainder (4s window clears cooldown).
+        assert_eq!(
+            wd.evaluate_window(14.0, 4.0, 200, 18.0, 10),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            wd.evaluate_window(18.0, 4.0, 200, 18.0, 10),
+            WatchdogAction::None
+        );
+        assert_eq!(
+            wd.evaluate_window(22.0, 4.0, 200, 18.0, 10),
+            WatchdogAction::None
+        );
+
+        // After cooldown expires: Window #1 overloaded at 55 -> tries live SetValue(55 -> 40).
+        assert_eq!(
+            wd.evaluate_window(26.0, 4.0, 200, 15.0, 6),
+            WatchdogAction::TryLiveStepDown {
+                from_qvs: 55,
+                to_qvs: 40
+            }
+        );
+        // Simulate live SetValue succeeding (`applied = true`), yet Window #2 STILL overloaded ->
+        // reinit steps down once more to floor 35 and latches `at_floor = true`!
+        wd.record_live_set_outcome(40, true);
+        assert_eq!(
+            wd.evaluate_window(30.0, 4.0, 200, 14.0, 5),
+            WatchdogAction::ReinitMft {
+                from_qvs: 40,
+                to_qvs: QUALITY_VS_SPEED_FLOOR
+            }
+        );
+        wd.record_reinit_completed(QUALITY_VS_SPEED_FLOOR);
+        assert!(wd.at_floor);
+
+        // Once latched at floor 35, watchdog NEVER enters an infinite MFT restart loop!
+        assert_eq!(
+            wd.evaluate_window(50.0, 4.0, 200, 20.0, 30),
+            WatchdogAction::None
+        );
     }
 }

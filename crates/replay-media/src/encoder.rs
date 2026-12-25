@@ -78,6 +78,83 @@ impl VideoCodec {
     }
 }
 
+pub const QUALITY_VS_SPEED_FLOOR: u32 = 35;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+    Other,
+}
+
+impl GpuVendor {
+    pub fn name(self) -> &'static str {
+        match self {
+            GpuVendor::Amd => "AMD",
+            GpuVendor::Nvidia => "NVIDIA",
+            GpuVendor::Intel => "Intel",
+            GpuVendor::Other => "Other",
+        }
+    }
+
+    pub fn detect(vendor_id: u32, adapter_name: &str, mft_name: &str) -> Self {
+        match vendor_id {
+            0x1002 | 0x1022 => return GpuVendor::Amd,
+            0x10DE => return GpuVendor::Nvidia,
+            0x8086 => return GpuVendor::Intel,
+            _ => {}
+        }
+        let hay = format!("{} {}", adapter_name, mft_name).to_ascii_lowercase();
+        if hay.contains("amd") || hay.contains("radeon") {
+            GpuVendor::Amd
+        } else if hay.contains("nvidia")
+            || hay.contains("geforce")
+            || hay.contains("nvenc")
+            || hay.contains("rtx")
+            || hay.contains("gtx")
+        {
+            GpuVendor::Nvidia
+        } else if hay.contains("intel")
+            || hay.contains("qsv")
+            || hay.contains("quicksync")
+            || hay.contains("arc")
+            || hay.contains("iris")
+            || hay.contains("uhd")
+        {
+            GpuVendor::Intel
+        } else {
+            GpuVendor::Other
+        }
+    }
+}
+
+/// Selects the initial `CODECAPI_AVEncCommonQualityVsSpeed` (`0..=100`) ceiling per GPU vendor:
+/// - `LowLatency` mode: always `50` for minimum latency.
+/// - `Quality` mode:
+///   - **AMD (`0x1002`):** strictly **`70`** (never > 70 — `>= 74` enables 16-frame offline
+///     Pre-Analysis on `AMDav1Encoder` that stalls 1440p60 real-time capture).
+///   - **NVIDIA (`0x10DE`):** **`75`** (NVENC P4/P5 high-efficiency real-time tier without deep
+///     32-frame lookahead; auto-stepped down by runtime watchdog if an older laptop GPU drops frames).
+///   - **Intel (`0x8086`):** **`70`** (QuickSync TU4 real-time quality tier).
+///   - **Other / unknown:** **`65`** (conservative real-time ceiling).
+pub fn select_initial_quality_vs_speed(
+    vendor_id: u32,
+    adapter_name: &str,
+    mft_name: &str,
+    latency_mode: EncoderLatencyMode,
+) -> u32 {
+    if latency_mode == EncoderLatencyMode::LowLatency {
+        return 50;
+    }
+    match GpuVendor::detect(vendor_id, adapter_name, mft_name) {
+        GpuVendor::Amd => 70,
+        GpuVendor::Nvidia => 75,
+        GpuVendor::Intel => 70,
+        GpuVendor::Other => 65,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
     pub width: u32,
@@ -90,6 +167,9 @@ pub struct EncoderConfig {
     pub color_range: ColorRangeMode,
     pub latency_mode: EncoderLatencyMode,
     pub codec_choice: CodecChoice,
+    pub gpu_vendor_id: u32,
+    pub gpu_adapter_name: String,
+    pub quality_vs_speed_override: Option<u32>,
 }
 
 impl EncoderConfig {
@@ -124,6 +204,33 @@ impl EncoderConfig {
             color_range,
             latency_mode,
             codec_choice,
+            gpu_vendor_id: 0,
+            gpu_adapter_name: String::new(),
+            quality_vs_speed_override: None,
+        }
+    }
+
+    pub fn with_gpu_adapter(mut self, vendor_id: u32, adapter_name: impl Into<String>) -> Self {
+        self.gpu_vendor_id = vendor_id;
+        self.gpu_adapter_name = adapter_name.into();
+        self
+    }
+
+    pub fn resolved_quality_vs_speed(&self, mft_name: &str) -> u32 {
+        let vendor = GpuVendor::detect(self.gpu_vendor_id, &self.gpu_adapter_name, mft_name);
+        let ceiling = select_initial_quality_vs_speed(
+            self.gpu_vendor_id,
+            &self.gpu_adapter_name,
+            mft_name,
+            self.latency_mode,
+        );
+        match self.quality_vs_speed_override {
+            Some(ov) => {
+                // Hard safety guard: NEVER exceed 70 on AMD even if an override was requested.
+                let max_allowed = if vendor == GpuVendor::Amd { 70 } else { 75 };
+                ov.clamp(QUALITY_VS_SPEED_FLOOR, max_allowed)
+            }
+            None => ceiling,
         }
     }
 
@@ -207,6 +314,7 @@ pub struct HardwareEncoder {
     codec: VideoCodec,
     mft_name: String,
     config: EncoderConfig,
+    active_quality_vs_speed: u32,
     input_stream_id: u32,
     output_stream_id: u32,
     is_async: bool,
@@ -216,6 +324,8 @@ pub struct HardwareEncoder {
     output_media_type: IMFMediaType,
     output_type_version: u64,
     output_type_refreshed_after_first_frame: bool,
+    pre_reinit_seq_header: Option<Vec<u8>>,
+    seq_header_changed_on_reinit: bool,
     frames_submitted: u64,
     packets_produced: u64,
     drained: bool,
@@ -286,9 +396,17 @@ impl HardwareEncoder {
                                 "Hardware encoder fell back automatically because requested codec was unsupported on this GPU"
                             );
                         }
+                        let detected_vendor = GpuVendor::detect(
+                            config.gpu_vendor_id,
+                            &config.gpu_adapter_name,
+                            &encoder.mft_name,
+                        );
                         info!(
                             codec = codec.name(),
                             mft = %encoder.mft_name,
+                            gpu_vendor = detected_vendor.name(),
+                            quality_vs_speed = encoder.active_quality_vs_speed,
+                            latency_mode = ?config.latency_mode,
                             is_async = encoder.is_async,
                             mft_provides_samples = encoder.mft_provides_samples,
                             "Direct Hardware MFT ready"
@@ -331,6 +449,125 @@ impl HardwareEncoder {
 
     pub fn packets_produced(&self) -> u64 {
         self.packets_produced
+    }
+
+    pub fn current_quality_vs_speed(&self) -> u32 {
+        self.active_quality_vs_speed
+    }
+
+    pub fn latency_mode(&self) -> EncoderLatencyMode {
+        self.config.latency_mode
+    }
+
+    /// Returns `true` once if the most recent MFT re-initialization produced different
+    /// `MF_MT_MPEG_SEQUENCE_HEADER` extradata bytes after its first IDR packet.
+    pub fn take_sequence_header_changed(&mut self) -> bool {
+        std::mem::replace(&mut self.seq_header_changed_on_reinit, false)
+    }
+
+    /// Non-disruptive live step-down of `CODECAPI_AVEncCommonQualityVsSpeed` on the active MFT
+    /// without restarting the stream or touching `AVLowLatencyMode` / `DefaultBPictureCount`.
+    pub fn try_set_quality_vs_speed_live(&mut self, new_qvs: u32) -> bool {
+        let vendor = GpuVendor::detect(
+            self.config.gpu_vendor_id,
+            &self.config.gpu_adapter_name,
+            &self.mft_name,
+        );
+        let max_allowed = if vendor == GpuVendor::Amd { 70 } else { 75 };
+        let clamped = new_qvs.clamp(QUALITY_VS_SPEED_FLOOR, max_allowed);
+        let Some(ref mft) = self.mft else {
+            return false;
+        };
+        let Ok(codec_api) = mft.cast::<ICodecAPI>() else {
+            return false;
+        };
+        let variant = VARIANT::from(clamped);
+        if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &variant) }.is_ok() {
+            self.active_quality_vs_speed = clamped;
+            self.config.quality_vs_speed_override = Some(clamped);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-initializes the hardware MFT in-place on the encoder thread with a reduced
+    /// `QualityVsSpeed` (`AVLowLatencyMode = false` and `DefaultBPictureCount = 0` stay intact).
+    /// Flushes any already-encoded packets within a 40 ms cap before shutting down the old MFT
+    /// and re-enumerates a fresh `IMFActivate` so drivers never fail on repeated `ActivateObject`.
+    pub fn reinit_with_quality_vs_speed(
+        &mut self,
+        dxgi_manager: &IMFDXGIDeviceManager,
+        new_qvs: u32,
+    ) -> Result<Vec<EncodedPacket>> {
+        let vendor = GpuVendor::detect(
+            self.config.gpu_vendor_id,
+            &self.config.gpu_adapter_name,
+            &self.mft_name,
+        );
+        let max_allowed = if vendor == GpuVendor::Amd { 70 } else { 75 };
+        let clamped = new_qvs.clamp(QUALITY_VS_SPEED_FLOOR, max_allowed);
+
+        let flushed = self
+            .drain_with_timeout(Duration::from_millis(40))
+            .unwrap_or_default();
+        let prev_seq_hdr = extract_sequence_header_blob(&self.output_media_type);
+        let prev_frames = self.frames_submitted;
+        let prev_packets = self.packets_produced;
+        let next_ver = self.output_type_version.wrapping_add(1);
+
+        // Cleanly detach and shut down the old MFT instance before re-activating.
+        if let Some(ref mft) = self.mft {
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+        }
+        self.event_gen.take();
+        self.mft.take();
+        unsafe {
+            let _ = self.activate.ShutdownObject();
+        }
+
+        let mut updated_cfg = self.config.clone();
+        updated_cfg.quality_vs_speed_override = Some(clamped);
+
+        // Prefer a freshly enumerated IMFActivate for the exact same codec & MFT name because
+        // Media Foundation activators are single-use after `ShutdownObject()` on several drivers.
+        let candidates = enumerate_hardware_activates(Some(self.codec.mf_subtype()))?;
+        let mut chosen_activate: Option<(String, IMFActivate)> = None;
+        let mut other_activates: Vec<(String, IMFActivate)> = Vec::new();
+        for (name, act) in candidates {
+            if chosen_activate.is_none() && name == self.mft_name {
+                chosen_activate = Some((name, act));
+            } else {
+                other_activates.push((name, act));
+            }
+        }
+        if chosen_activate.is_none() && !other_activates.is_empty() {
+            chosen_activate = Some(other_activates.remove(0));
+        }
+
+        let mut rebuilt = if let Some((name, act)) = chosen_activate {
+            Self::try_init_mft(act, name, dxgi_manager, &updated_cfg, self.codec)?
+        } else {
+            Self::new(dxgi_manager, &updated_cfg)?
+        };
+
+        rebuilt.frames_submitted = prev_frames;
+        rebuilt.packets_produced = prev_packets;
+        rebuilt.output_type_version = next_ver;
+        if !prev_seq_hdr.is_empty() {
+            let cur_hdr = extract_sequence_header_blob(&rebuilt.output_media_type);
+            if !cur_hdr.is_empty() {
+                rebuilt.seq_header_changed_on_reinit = cur_hdr != prev_seq_hdr;
+            } else {
+                rebuilt.pre_reinit_seq_header = Some(prev_seq_hdr);
+            }
+        }
+
+        *self = rebuilt;
+        Ok(flushed)
     }
 
     /// Monotonically incremented whenever `output_media_type` is refreshed (e.g. after the first
@@ -513,6 +750,10 @@ impl HardwareEncoder {
 
     /// Signals end-of-stream and drains all remaining buffered packets from the hardware MFT.
     pub fn drain(&mut self) -> Result<Vec<EncodedPacket>> {
+        self.drain_with_timeout(Duration::from_millis(400))
+    }
+
+    fn drain_with_timeout(&mut self, timeout: Duration) -> Result<Vec<EncodedPacket>> {
         if self.drained {
             return Ok(Vec::new());
         }
@@ -529,9 +770,9 @@ impl HardwareEncoder {
         }
 
         if self.is_async {
-            // Poll non-blocking until METransformDrainComplete with a hard 400 ms wall-clock
+            // Poll non-blocking until METransformDrainComplete with a hard wall-clock
             // deadline so a stalled hardware MFT (e.g. AMDav1Encoder) can never hang shutdown.
-            let deadline = Instant::now() + Duration::from_millis(400);
+            let deadline = Instant::now() + timeout;
             let mut drain_complete = false;
             for _ in 0..256 {
                 if Instant::now() >= deadline {
@@ -560,8 +801,9 @@ impl HardwareEncoder {
             if !drain_complete {
                 warn!(
                     codec = self.codec.name(),
+                    timeout_ms = timeout.as_millis() as u64,
                     drained_packets = packets.len(),
-                    "Hardware MFT drain reached 400 ms timeout; proceeding with clean shutdown"
+                    "Hardware MFT drain reached timeout; proceeding with clean shutdown"
                 );
             }
         } else {
@@ -625,7 +867,8 @@ impl HardwareEncoder {
                 };
 
             // 4. Configure ICodecAPI before setting media types (preferred by AMD AMF / Intel QSV).
-            Self::configure_codec_api(&mft, config, codec, "pre-type");
+            let resolved_qvs = config.resolved_quality_vs_speed(&mft_name);
+            Self::configure_codec_api(&mft, config, codec, resolved_qvs, "pre-type");
 
             // 5. Set compressed OUTPUT media type first (required order for video encoder MFTs).
             // If an older GPU driver (e.g. GTX 1650/1660, RX 580/5700) rejects strict profile or
@@ -673,7 +916,7 @@ impl HardwareEncoder {
 
             // Re-apply ICodecAPI after media types in case the MFT only accepts certain properties
             // once resolution/framerate are established.
-            Self::configure_codec_api(&mft, config, codec, "post-type");
+            Self::configure_codec_api(&mft, config, codec, resolved_qvs, "post-type");
 
             // 7. Query output stream allocation flags.
             let out_info = unsafe {
@@ -713,6 +956,7 @@ impl HardwareEncoder {
                 codec,
                 mft_name,
                 config: config.clone(),
+                active_quality_vs_speed: resolved_qvs,
                 input_stream_id,
                 output_stream_id,
                 is_async,
@@ -722,6 +966,8 @@ impl HardwareEncoder {
                 output_media_type: current_output_type,
                 output_type_version: 0,
                 output_type_refreshed_after_first_frame: false,
+                pre_reinit_seq_header: None,
+                seq_header_changed_on_reinit: false,
                 frames_submitted: 0,
                 packets_produced: 0,
                 drained: false,
@@ -895,14 +1141,17 @@ impl HardwareEncoder {
             Self::snapshot_current_output_type(mft, self.output_stream_id, &self.config)?;
         self.output_type_version = self.output_type_version.wrapping_add(1);
 
-        let seq_header_len = unsafe {
-            self.output_media_type
-                .GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
-                .unwrap_or(0)
-        };
+        let seq_hdr = extract_sequence_header_blob(&self.output_media_type);
+        if !seq_hdr.is_empty() {
+            if let Some(prev_hdr) = self.pre_reinit_seq_header.take() {
+                if seq_hdr != prev_hdr {
+                    self.seq_header_changed_on_reinit = true;
+                }
+            }
+        }
         info!(
             codec = self.codec.name(),
-            sequence_header_bytes = seq_header_len,
+            sequence_header_bytes = seq_hdr.len(),
             "Captured finalized MFT output IMFMediaType"
         );
         Ok(())
@@ -983,6 +1232,7 @@ impl HardwareEncoder {
         mft: &IMFTransform,
         config: &EncoderConfig,
         codec: VideoCodec,
+        quality_vs_speed: u32,
         stage: &str,
     ) {
         let Ok(codec_api) = mft.cast::<ICodecAPI>() else {
@@ -1178,11 +1428,9 @@ impl HardwareEncoder {
             "LowLatencyMode",
             stage,
         );
-        // AMDav1Encoder MFT switches into an offline 16-frame Pre-Analysis/HighQuality tier at
-        // QualityVsSpeed > 70 (which blocks ProcessInput for ~16-18 ms/frame on 1440p60 and drops
-        // frames). Use 50 in LowLatency and 70 in Quality (highest real-time quality tier with
-        // AVLowLatencyMode=false, 0 frame drops @ 1440p60).
-        let quality_vs_speed = if is_low_latency { 50 } else { 70 };
+        // Per-vendor adaptive ceiling (`70` on AMD/Intel, `75` on NVIDIA, `65` on Other in Quality
+        // mode; `50` in LowLatency). Never exceeds `70` on AMDav1Encoder where >= 74 activates an
+        // offline 16-frame Pre-Analysis queue.
         set_codec_u32(
             &codec_api,
             &CODECAPI_AVEncCommonQualityVsSpeed,
@@ -1390,6 +1638,19 @@ fn codec_fallback_priority(choice: CodecChoice) -> [VideoCodec; 3] {
     }
 }
 
+fn extract_sequence_header_blob(mt: &IMFMediaType) -> Vec<u8> {
+    let size = unsafe { mt.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).unwrap_or(0) };
+    if size == 0 || size > 65_536 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { mt.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None) }.is_ok() {
+        buf
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,6 +1672,97 @@ mod tests {
         assert_eq!(
             codec_fallback_priority(CodecChoice::H264),
             [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+        );
+    }
+
+    #[test]
+    fn adaptive_quality_vs_speed_respects_amd_70_ceiling_and_vendor_tiers() {
+        // AMD RX 9070 XT / AMDav1Encoder MUST stay at 70 in Quality mode (never > 70).
+        assert_eq!(
+            select_initial_quality_vs_speed(
+                0x1002,
+                "AMD Radeon RX 9070 XT",
+                "AMDav1Encoder",
+                EncoderLatencyMode::Quality,
+            ),
+            70
+        );
+        assert_eq!(
+            select_initial_quality_vs_speed(
+                0,
+                "Unknown Adapter",
+                "AMD H.265 Hardware MFT",
+                EncoderLatencyMode::Quality,
+            ),
+            70
+        );
+
+        // NVIDIA NVENC gets 75 in Quality mode.
+        assert_eq!(
+            select_initial_quality_vs_speed(
+                0x10DE,
+                "NVIDIA GeForce RTX 4070",
+                "NVIDIA AV1 Encoder MFT",
+                EncoderLatencyMode::Quality,
+            ),
+            75
+        );
+
+        // Intel QuickSync gets 70 in Quality mode.
+        assert_eq!(
+            select_initial_quality_vs_speed(
+                0x8086,
+                "Intel(R) Arc(TM) A770 Graphics",
+                "Intel(R) Hardware AV1 Encoder MFT",
+                EncoderLatencyMode::Quality,
+            ),
+            70
+        );
+
+        // Unknown vendor gets conservative 65 in Quality mode.
+        assert_eq!(
+            select_initial_quality_vs_speed(
+                0x5143,
+                "Custom Adapter",
+                "Generic HW Encoder",
+                EncoderLatencyMode::Quality,
+            ),
+            65
+        );
+
+        // LowLatency mode always uses 50 regardless of vendor.
+        for vid in [0x1002, 0x10DE, 0x8086, 0] {
+            assert_eq!(
+                select_initial_quality_vs_speed(
+                    vid,
+                    "GPU",
+                    "Encoder",
+                    EncoderLatencyMode::LowLatency,
+                ),
+                50
+            );
+        }
+
+        // Override clamping never lets AMD exceed 70 or drop below floor 35.
+        let mut cfg = EncoderConfig::from_app_settings(
+            2560,
+            1440,
+            60,
+            25,
+            2,
+            RateControlMode::Quality,
+            23,
+            ColorRangeMode::Full,
+            EncoderLatencyMode::Quality,
+            CodecChoice::Auto,
+        )
+        .with_gpu_adapter(0x1002, "AMD Radeon RX 9070 XT");
+        cfg.quality_vs_speed_override = Some(90);
+        assert_eq!(cfg.resolved_quality_vs_speed("AMDav1Encoder"), 70);
+        cfg.quality_vs_speed_override = Some(10);
+        assert_eq!(
+            cfg.resolved_quality_vs_speed("AMDav1Encoder"),
+            QUALITY_VS_SPEED_FLOOR
         );
     }
 }

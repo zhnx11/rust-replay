@@ -6,6 +6,7 @@ mod platform;
 mod ui;
 mod ui_widgets;
 mod updater;
+mod wgl_interop;
 
 use std::backtrace::Backtrace;
 use std::fs::{File, OpenOptions};
@@ -824,15 +825,156 @@ fn run_headless_regression_test(
 }
 
 fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
-    use replay_media::VideoPreviewPlayer;
+    use crate::wgl_interop::{HeadlessWglContext, WglDxInteropPresenter};
+    use replay_media::{PreviewFramePayload, VideoPreviewPlayer};
 
-    info!(path = %path.display(), "Running headless VideoPreviewPlayer timing benchmark (1.0x / 0.5x / 2.0x)");
-    for speed in [1.0f32, 0.5, 2.0] {
+    info!(
+        path = %path.display(),
+        "Running headless VideoPreviewPlayer timing benchmark (BEFORE staging_ring vs AFTER WGL zero-copy)"
+    );
+
+    let mut wgl_ctx = match HeadlessWglContext::new() {
+        Ok(ctx) => Some(ctx),
+        Err(err) => {
+            warn!(error = %err, "Headless WGL context unavailable; benchmarking staging_ring fallback only");
+            None
+        }
+    };
+    let mut presenter = WglDxInteropPresenter::new();
+
+    // 1. Pixel / Color / Gamma / Y-Axis Orientation Parity Verification (Frame 0: CPU vs Zero-Copy)
+    if let Some(ref wgl) = wgl_ctx {
+        let ref_rgba = {
+            let p_ref = VideoPreviewPlayer::open_with_options(
+                path.to_path_buf(),
+                0.0,
+                true,
+                false,
+                Arc::new(|| {}),
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut got = None;
+            while Instant::now() < deadline {
+                let s = p_ref.snapshot();
+                if let Some(f) = p_ref.drain_latest_frame(s.position_secs, false) {
+                    if let PreviewFramePayload::CpuRgba(rgba) = f.payload {
+                        got = Some((f.width, f.height, rgba));
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            got
+        };
+
+        if let Some((rw, rh, ref_bytes)) = ref_rgba {
+            let p_zc = VideoPreviewPlayer::open_with_options(
+                path.to_path_buf(),
+                0.0,
+                true,
+                true,
+                Arc::new(|| {}),
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let s = p_zc.snapshot();
+                if let Some(f) = p_zc.drain_latest_frame(s.position_secs, false) {
+                    match f.payload {
+                        PreviewFramePayload::SharedVram(lease) => {
+                            match presenter.present_lease_headless(&wgl.gl, &lease) {
+                                Ok(_) => match presenter.read_display_rgba_for_test(&wgl.gl) {
+                                    Ok((zw, zh, zc_bytes))
+                                        if zw == rw && zh == rh && zc_bytes.len() == ref_bytes.len() =>
+                                    {
+                                        let row_stride = (rw as usize) * 4;
+                                        let h = rh as usize;
+                                        let mut direct_diff_sum = 0u64;
+                                        let mut flipped_diff_sum = 0u64;
+                                        let mut rb_swap_diff_sum = 0u64;
+                                        let mut count = 0u64;
+                                        for y in (0..h).step_by(4) {
+                                            let fy = h - 1 - y;
+                                            for x in (0..(rw as usize)).step_by(4) {
+                                                let i = y * row_stride + x * 4;
+                                                let fi = fy * row_stride + x * 4;
+                                                for c in 0..3 {
+                                                    direct_diff_sum += (zc_bytes[i + c] as i64
+                                                        - ref_bytes[i + c] as i64)
+                                                        .unsigned_abs();
+                                                    flipped_diff_sum += (zc_bytes[fi + c] as i64
+                                                        - ref_bytes[i + c] as i64)
+                                                        .unsigned_abs();
+                                                }
+                                                rb_swap_diff_sum +=
+                                                    (zc_bytes[i + 2] as i64 - ref_bytes[i] as i64)
+                                                        .unsigned_abs()
+                                                        + (zc_bytes[i + 1] as i64
+                                                            - ref_bytes[i + 1] as i64)
+                                                            .unsigned_abs()
+                                                        + (zc_bytes[i] as i64
+                                                            - ref_bytes[i + 2] as i64)
+                                                            .unsigned_abs();
+                                                count += 3;
+                                            }
+                                        }
+                                        let direct_mae = direct_diff_sum as f64 / count.max(1) as f64;
+                                        let flipped_mae =
+                                            flipped_diff_sum as f64 / count.max(1) as f64;
+                                        let rb_swap_mae =
+                                            rb_swap_diff_sum as f64 / count.max(1) as f64;
+                                        info!(
+                                            res = format_args!("{rw}x{rh}"),
+                                            direct_y_mae = format_args!("{direct_mae:.2}"),
+                                            flipped_y_mae = format_args!("{flipped_mae:.2}"),
+                                            rb_swapped_mae = format_args!("{rb_swap_mae:.2}"),
+                                            "Zero-copy WGL vs CPU ColorImage pixel/gamma/Y-orientation parity check"
+                                        );
+                                    }
+                                    Ok((zw, zh, _)) => {
+                                        warn!(
+                                            ref_res = format_args!("{rw}x{rh}"),
+                                            zc_res = format_args!("{zw}x{zh}"),
+                                            "Parity check skipped: resolution mismatch"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %format!("{err:#}"), "Parity check glReadPixels failed");
+                                    }
+                                },
+                                Err(err) => {
+                                    presenter.log_fallback_once(&err);
+                                }
+                            }
+                            drop(lease);
+                        }
+                        PreviewFramePayload::CpuRgba(_) => {
+                            warn!("Parity check received CpuRgba instead of SharedVram (zero-copy fell back before frame 0)");
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            presenter.mark_slots_stale();
+            presenter.release_clip_slots_if_stale(&wgl.gl);
+        }
+    }
+
+    // 2. Benchmark BEFORE (`allow_zero_copy = false` @ 1.0x) vs AFTER (`allow_zero_copy = true` @ 1.0x, 0.5x, 2.0x)
+    let cases = [
+        (false, 1.0f32),
+        (true, 1.0f32),
+        (true, 0.5f32),
+        (true, 2.0f32),
+    ];
+
+    for (allow_zc, speed) in cases {
         // Keep WASAPI audio active (at volume 0.0 so test is silent) to measure real A/V sync drift!
-        let player = VideoPreviewPlayer::open(
+        let player = VideoPreviewPlayer::open_with_options(
             path.to_path_buf(),
             0.0,
             false,
+            allow_zc,
             Arc::new(|| {}),
         );
         if (speed - 1.0).abs() >= 0.01 {
@@ -842,6 +984,7 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
         let mut last_drift_log = Instant::now();
         let mut drained_frames = 0u64;
         let mut color_img_ms: Vec<f32> = Vec::with_capacity(512);
+        let mut gl_blit_ms: Vec<f32> = Vec::with_capacity(512);
         let mut tick_intervals_ms: Vec<f32> = Vec::with_capacity(512);
         let mut last_tick = Instant::now();
         let max_wait = Duration::from_secs(6);
@@ -855,19 +998,47 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
             let snap = player.snapshot();
             last_snap = snap.clone();
             if let Some(frame) = player.drain_latest_frame(snap.position_secs, snap.playing) {
-                let t_ci = Instant::now();
-                let _img = eframe::egui::ColorImage::from_rgba_unmultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &frame.rgba,
-                );
-                color_img_ms.push(t_ci.elapsed().as_secs_f32() * 1000.0);
-                drained_frames += 1;
-                player.recycle_buffer(frame.rgba);
+                match frame.payload {
+                    PreviewFramePayload::SharedVram(lease) => {
+                        let t_blit = Instant::now();
+                        let ok = if let Some(ref wgl) = wgl_ctx {
+                            match presenter.present_lease_headless(&wgl.gl, &lease) {
+                                Ok(_) => true,
+                                Err(err) => {
+                                    presenter.log_fallback_once(&err);
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        drop(lease);
+                        if ok {
+                            color_img_ms.push(0.0);
+                            gl_blit_ms.push(t_blit.elapsed().as_secs_f32() * 1000.0);
+                            drained_frames += 1;
+                        } else {
+                            player.disable_zero_copy_fallback();
+                        }
+                    }
+                    PreviewFramePayload::CpuRgba(rgba) => {
+                        let t_ci = Instant::now();
+                        let _img = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width as usize, frame.height as usize],
+                            &rgba,
+                        );
+                        color_img_ms.push(t_ci.elapsed().as_secs_f32() * 1000.0);
+                        gl_blit_ms.push(0.0);
+                        drained_frames += 1;
+                        player.recycle_buffer(rgba);
+                    }
+                }
             }
             if (speed - 1.0).abs() < 0.01 && last_drift_log.elapsed() >= Duration::from_secs(2) {
                 last_drift_log = Instant::now();
                 if let Some(drift_ms) = player.current_av_drift_ms() {
                     info!(
+                        zero_copy_req = allow_zc,
                         pos_secs = format_args!("{:.2}", snap.position_secs),
                         av_drift_ms = format_args!("{:+.1}", drift_ms),
                         "Live preview A/V drift sample"
@@ -887,9 +1058,12 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
             let wall = start.elapsed().as_secs_f64();
             let perf = player.perf_report();
             let (ci_avg, ci_p95, ci_max) = summarize_f32_ms(&color_img_ms);
+            let (bl_avg, bl_p95, bl_max) = summarize_f32_ms(&gl_blit_ms);
             let (ti_avg, ti_p95, ti_max) = summarize_f32_ms(&tick_intervals_ms);
             info!(
+                mode = if allow_zc { "AFTER_ZERO_COPY" } else { "BEFORE_STAGING_RING" },
                 speed = format_args!("{speed:.2}x"),
+                zero_copy = perf.zero_copy_active,
                 hw_decode = perf.hw_decode_active,
                 gpu_convert = perf.gpu_convert_active,
                 src_res = format_args!("{}x{}", perf.src_width, perf.src_height),
@@ -911,6 +1085,7 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
                     perf.convert_rgba.avg_ms, perf.convert_rgba.p95_ms, perf.convert_rgba.max_ms
                 ),
                 color_image_ms = format_args!("avg={ci_avg:.2} p95={ci_p95:.2} max={ci_max:.2}"),
+                gl_blit_ms = format_args!("avg={bl_avg:.2} p95={bl_p95:.2} max={bl_max:.2}"),
                 tick_interval_ms = format_args!("avg={ti_avg:.2} p95={ti_p95:.2} max={ti_max:.2}"),
                 av_drift_ms = format_args!(
                     "avg={:+.1} max_abs={:.1} (n={})",
@@ -920,7 +1095,18 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
             );
         }
         drop(player);
+        if let Some(ref wgl) = wgl_ctx {
+            presenter.mark_slots_stale();
+            presenter.release_clip_slots_if_stale(&wgl.gl);
+        }
     }
+
+    if let Some(ref mut wgl) = wgl_ctx {
+        presenter.destroy(Some(&wgl.gl));
+    } else {
+        presenter.destroy(None);
+    }
+    drop(wgl_ctx);
     Ok(())
 }
 

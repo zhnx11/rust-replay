@@ -167,6 +167,24 @@ impl RingBuffer {
             duration_secs,
         }
     }
+
+    /// Evicts only video packets older than `min_pts_100ns` (preserving audio tracks and any
+    /// keyframes at or after `min_pts_100ns`). Used only if an in-place MFT re-initialization
+    /// produces changed sequence-header extradata bytes.
+    pub fn trim_video_before_pts(&self, min_pts_100ns: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_bytes = 0usize;
+        while inner
+            .video
+            .front()
+            .is_some_and(|p| p.pts_100ns < min_pts_100ns || !p.is_keyframe)
+        {
+            if let Some(old) = inner.video.pop_front() {
+                removed_bytes += old.data.len();
+            }
+        }
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed_bytes);
+    }
 }
 
 fn slice_audio_range(
@@ -182,4 +200,47 @@ fn slice_audio_range(
         })
         .map(Arc::clone)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_video_before_pts_preserves_new_idr_and_audio() {
+        let rb = RingBuffer::new(Duration::from_secs(60));
+        rb.push_video(Arc::new(EncodedPacket {
+            data: vec![1; 100],
+            pts_100ns: 0,
+            duration_100ns: 166_666,
+            is_keyframe: true,
+        }));
+        rb.push_video(Arc::new(EncodedPacket {
+            data: vec![2; 80],
+            pts_100ns: 166_666,
+            duration_100ns: 166_666,
+            is_keyframe: false,
+        }));
+        rb.push_video(Arc::new(EncodedPacket {
+            data: vec![3; 120],
+            pts_100ns: 10_000_000,
+            duration_100ns: 166_666,
+            is_keyframe: true,
+        }));
+        rb.push_audio(
+            AudioTrack::GameSystem,
+            Arc::new(EncodedAudioPacket {
+                data: vec![9; 40],
+                pts_100ns: 10_000_000,
+                duration_100ns: 213_333,
+            }),
+        );
+
+        rb.trim_video_before_pts(10_000_000);
+        let snap = rb.snapshot().expect("snapshot after trim");
+        assert_eq!(snap.video.len(), 1);
+        assert!(snap.video[0].is_keyframe);
+        assert_eq!(snap.video[0].pts_100ns, 10_000_000);
+        assert_eq!(snap.system_audio.len(), 1);
+    }
 }
