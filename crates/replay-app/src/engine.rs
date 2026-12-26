@@ -2219,6 +2219,7 @@ fn run_session_inner(
             elapsed >= 1.5 && elapsed < (1.5 + gap_secs)
         });
 
+        let prev_backend_name = capturer.backend_name();
         let t_cap = Instant::now();
         let acquire_res = if simulated_reinit_active {
             Ok(CaptureOutcome::Reinitializing)
@@ -2294,6 +2295,14 @@ fn run_session_inner(
                 None
             }
         };
+
+        if capturer.backend_name() != prev_backend_name {
+            converter.invalidate_input_cache();
+            let new_backend = capturer.backend_name().to_string();
+            status_shared.modify(|st| {
+                st.capture_backend = new_backend;
+            });
+        }
 
         if let Some(nv12_tex) = nv12_opt {
             // Anchor frame 0 to the shared `session_start` clock (same epoch as WASAPI audio),

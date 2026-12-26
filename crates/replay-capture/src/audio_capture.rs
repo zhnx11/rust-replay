@@ -2581,13 +2581,15 @@ fn run_audio_thread(
         _ => None,
     };
     const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
-    const STREAM_STALL_WATCHDOG: Duration = Duration::from_secs(5);
+    const MAX_VIRTUAL_STALL_RECONNECTS: u32 = 3;
     let is_system_loopback = matches!(source, WorkerSource::SystemLoopback(_));
     let is_standalone_mic = matches!(source, WorkerSource::Microphone(_));
     let mut last_reconnect_attempt = Instant::now();
     let mut last_default_dev_check = Instant::now();
     let mut last_wasapi_packet_at = Instant::now();
     let mut last_watchdog_check = Instant::now();
+    let mut consecutive_stall_reconnects: u32 = 0;
+    let mut virtual_idle_logged = false;
     let mut last_aac_err_log: Option<Instant> = None;
     let mut resampler = StereoCubicResampler::new(src_fmt.sample_rate);
     let mut mic_denoiser = mic_controls.as_ref().map(|_| MicDenoiser::new());
@@ -2639,6 +2641,8 @@ fn run_audio_thread(
                         resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                         active_stream = Some((new_client, new_cap));
                         last_wasapi_packet_at = Instant::now();
+                        consecutive_stall_reconnects = 0;
+                        virtual_idle_logged = false;
                         info!(
                             track = label,
                             device = %dev_name,
@@ -2685,6 +2689,8 @@ fn run_audio_thread(
                         resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                         active_stream = Some((new_client, new_cap));
                         last_wasapi_packet_at = Instant::now();
+                        consecutive_stall_reconnects = 0;
+                        virtual_idle_logged = false;
                         info!(
                             track = label,
                             device = %dev_name,
@@ -2881,39 +2887,81 @@ fn run_audio_thread(
 
         if received_any_wasapi {
             last_wasapi_packet_at = Instant::now();
-        } else if !device_lost
-            && active_stream.is_some()
-            && !is_idle_mixer
-            && last_wasapi_packet_at.elapsed() >= STREAM_STALL_WATCHDOG
-            && last_watchdog_check.elapsed() >= STREAM_STALL_WATCHDOG
-        {
-            last_watchdog_check = Instant::now();
-            if is_standalone_mic {
-                // WASAPI eCapture must deliver packets continuously; 0 packets for 5 s means the
-                // capture client hung silently after boot -> force clean reconnect.
-                warn!(
-                    track = label,
-                    device = %dev_name,
-                    stall_secs = 5,
-                    "WASAPI standalone microphone stalled (0 packets for 5s); reconnecting automatically"
-                );
-                device_lost = true;
-            } else if is_system_loopback {
-                // For SystemLoopback, silence on an idle desktop legitimately yields 0 packets.
-                // Trigger a dead-stream reconnect only if the endpoint left DEVICE_STATE_ACTIVE OR
-                // an active playback session exists on that endpoint while loopback received 0 packets!
-                let ep_inactive = active_endpoint_id
-                    .as_deref()
-                    .is_some_and(|id| !is_preferred_endpoint_active(eRender, id));
-                if ep_inactive || has_active_render_session_on(active_endpoint_id.as_deref()) {
-                    warn!(
-                        track = label,
-                        device = %dev_name,
-                        ep_inactive,
-                        stall_secs = 5,
-                        "WASAPI System Loopback stalled while playback is active (0 packets for 5s); reconnecting automatically"
-                    );
-                    device_lost = true;
+            if consecutive_stall_reconnects > 0 || virtual_idle_logged {
+                consecutive_stall_reconnects = 0;
+                virtual_idle_logged = false;
+            }
+        } else if !device_lost && active_stream.is_some() && !is_idle_mixer {
+            let stall_window = wasapi_stall_backoff(consecutive_stall_reconnects);
+            let check_interval = if is_system_loopback {
+                Duration::from_secs(5)
+            } else {
+                stall_window
+            };
+            if last_watchdog_check.elapsed() >= check_interval {
+                last_watchdog_check = Instant::now();
+                if is_standalone_mic {
+                    if last_wasapi_packet_at.elapsed() >= stall_window {
+                        let next_backoff =
+                            wasapi_stall_backoff(consecutive_stall_reconnects.saturating_add(1));
+                        warn!(
+                            track = label,
+                            device = %dev_name,
+                            stall_secs = stall_window.as_secs(),
+                            attempt = consecutive_stall_reconnects + 1,
+                            next_backoff_secs = next_backoff.as_secs(),
+                            "WASAPI standalone microphone stalled (0 packets); reconnecting with exponential backoff"
+                        );
+                        consecutive_stall_reconnects =
+                            consecutive_stall_reconnects.saturating_add(1);
+                        device_lost = true;
+                    }
+                } else if is_system_loopback {
+                    // Always reconnect promptly if the render endpoint actually left DEVICE_STATE_ACTIVE.
+                    let ep_inactive = active_endpoint_id
+                        .as_deref()
+                        .is_some_and(|id| !is_preferred_endpoint_active(eRender, id));
+                    if ep_inactive {
+                        warn!(
+                            track = label,
+                            device = %dev_name,
+                            ep_inactive = true,
+                            "WASAPI System Loopback endpoint left DEVICE_STATE_ACTIVE; reconnecting automatically"
+                        );
+                        consecutive_stall_reconnects = 0;
+                        virtual_idle_logged = false;
+                        device_lost = true;
+                    } else if consecutive_stall_reconnects >= MAX_VIRTUAL_STALL_RECONNECTS {
+                        // Virtual audio enhancers (FxSound Speakers, Voicemeeter, etc.) commonly
+                        // keep an active render session while delivering 0 loopback packets in
+                        // silence — pause aggressive reconnects until packets resume or the
+                        // endpoint changes/becomes inactive.
+                        if !virtual_idle_logged {
+                            virtual_idle_logged = true;
+                            info!(
+                                track = label,
+                                device = %dev_name,
+                                reconnect_attempts = consecutive_stall_reconnects,
+                                "Virtual/silent render device remained ACTIVE with 0 loopback packets after repeated reconnects; suppressing stall-reconnect loop until audio resumes or endpoint changes"
+                            );
+                        }
+                    } else if last_wasapi_packet_at.elapsed() >= stall_window
+                        && has_active_render_session_on(active_endpoint_id.as_deref())
+                    {
+                        let next_attempt = consecutive_stall_reconnects.saturating_add(1);
+                        let next_backoff = wasapi_stall_backoff(next_attempt);
+                        warn!(
+                            track = label,
+                            device = %dev_name,
+                            ep_inactive = false,
+                            stall_secs = stall_window.as_secs(),
+                            attempt = next_attempt,
+                            next_backoff_secs = next_backoff.as_secs(),
+                            "WASAPI System Loopback stalled while playback is active (0 packets); reconnecting with backoff"
+                        );
+                        consecutive_stall_reconnects = next_attempt;
+                        device_lost = true;
+                    }
                 }
             }
         }
@@ -3579,5 +3627,30 @@ fn decode_to_stereo_i16(raw: &[u8], num_frames: usize, fmt: SourceFormat, out: &
             out.push(sample_at(0));
             out.push(sample_at(1));
         }
+    }
+}
+
+/// Exponential backoff schedule (`5s -> 15s -> 30s -> 60s`) for WASAPI stall watchdog reconnects
+/// so virtual audio devices (e.g. `FxSound Speakers`, `Voicemeeter`) never loop every 5 seconds.
+fn wasapi_stall_backoff(consecutive_stalls: u32) -> Duration {
+    match consecutive_stalls {
+        0 => Duration::from_secs(5),
+        1 => Duration::from_secs(15),
+        2 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasapi_stall_backoff_escalates_exponentially() {
+        assert_eq!(wasapi_stall_backoff(0), Duration::from_secs(5));
+        assert_eq!(wasapi_stall_backoff(1), Duration::from_secs(15));
+        assert_eq!(wasapi_stall_backoff(2), Duration::from_secs(30));
+        assert_eq!(wasapi_stall_backoff(3), Duration::from_secs(60));
+        assert_eq!(wasapi_stall_backoff(10), Duration::from_secs(60));
     }
 }

@@ -164,6 +164,12 @@ impl GpuConverter {
         self.last_nv12.clone()
     }
 
+    /// Drops the cached `ID3D11VideoProcessorInputView` cleanly (e.g. right after an automatic
+    /// capture backend switch from DXGI to WGC) so no view keeps referencing an old surface.
+    pub fn invalidate_input_cache(&mut self) {
+        self.cached_input = None;
+    }
+
     /// Converts & scales an input GPU texture of ANY resolution into our fixed-resolution `NV12`
     /// VRAM texture. Automatically rebuilds the video processor & views when the game/desktop changes
     /// resolution (e.g. 2560x1440 <-> 1280x960 4:3) while leaving the output NV12 size untouched.

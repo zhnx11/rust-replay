@@ -709,6 +709,10 @@ impl WglDxInteropPresenter {
                         None,
                         0,
                     );
+                    // Flush the OpenGL blit command buffer BEFORE unlocking the shared D3D11 object
+                    // so NVIDIA's OpenGL driver releases the WDDM cross-device lock promptly instead
+                    // of holding it until SwapBuffers.
+                    self.gl.flush();
                     let mut obj = self.interop_obj;
                     let _ = (self.unlock_fn)(self.dx_dev_handle, 1, &mut obj);
 

@@ -31,7 +31,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput,
     IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
 };
@@ -52,13 +54,19 @@ use windows::core::{BOOL, IInspectable, Interface, PWSTR};
 /// Standard backoff interval between DXGI Desktop Duplication reinitialization retries during
 /// isolated fullscreen / resolution mode switches.
 const REINIT_BACKOFF: Duration = Duration::from_millis(65);
-/// Sliding window duration used to detect `DXGI_ERROR_ACCESS_LOST` storms (>=3 events in 3s).
-const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(3);
-/// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` that triggers
-/// automatic fallback from DXGI Desktop Duplication to Windows.Graphics.Capture (WGC).
-const ACCESS_LOST_STORM_THRESHOLD: usize = 3;
+/// Sliding window duration used to detect sustained `DXGI_ERROR_ACCESS_LOST` storms.
+const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(5);
+/// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` required to enter
+/// storm state. Set to 8 so normal exclusive fullscreen mode switches / Alt-Tabs (which routinely
+/// produce 3-5 rapid `ACCESS_LOST` events) stay safely on DXGI without jumping into WGC.
+const ACCESS_LOST_STORM_THRESHOLD: usize = 8;
+/// Minimum sustained storm duration without a valid frame before considering automatic WGC fallback.
+const STORM_WGC_MIN_DURATION: Duration = Duration::from_secs(4);
+/// Quiet settle period after the latest `ACCESS_LOST` event before attempting `WgcCapturer::new`,
+/// preventing WinRT `CreateForMonitor` from colliding with an in-progress fullscreen mode switch.
+const STORM_WGC_SETTLE_DELAY: Duration = Duration::from_millis(1000);
 /// Cooldown before retrying an automatic DXGI -> WGC fallback if WGC creation failed once.
-const WGC_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+const WGC_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(20);
 /// Reconnect polling interval for WGC Window Capture when the target window is minimized or closed.
 const WINDOW_RECONNECT_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -555,34 +563,49 @@ impl DesktopCapturer {
                 let prev_w = dxgi.width;
                 let prev_h = dxgi.height;
                 let prev_fmt = dxgi.format.0;
-                // Release DXGI duplication and flush GPU pipeline state before creating WGC session.
+                warn!(
+                    events_in_5s = events,
+                    prev_res = format_args!("{prev_w}x{prev_h}"),
+                    prev_format = prev_fmt,
+                    "WGC fallback step 0: releasing stale DXGI duplication and flushing D3D11 context (no ClearState on shared NVENC device)"
+                );
+                // Release DXGI duplication and flush pending GPU work WITHOUT calling ClearState()
+                // on the shared D3D11 context (concurrent hardware encoder & VideoProcessor share it).
                 dxgi.duplication = None;
                 unsafe {
-                    dxgi.context.ClearState();
                     dxgi.context.Flush();
                 }
                 if let Err(removed_err) = unsafe { device.GetDeviceRemovedReason() } {
                     warn!(
                         error = %removed_err,
-                        "Skipping DXGI -> WGC fallback because D3D11 device reported DEVICE_REMOVED/RESET"
+                        "WGC fallback aborted: D3D11 device reported DEVICE_REMOVED/RESET"
                     );
                 } else {
-                    match WgcCapturer::new(device, context) {
-                        Ok(wgc) => {
+                    let wgc_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        WgcCapturer::new(device, context)
+                    }));
+                    match wgc_res {
+                        Ok(Ok(wgc)) => {
                             warn!(
-                                events_in_3s = events,
+                                events_in_5s = events,
                                 prev_res = format_args!("{prev_w}x{prev_h}"),
                                 prev_format = prev_fmt,
                                 wgc_res = format_args!("{}x{}", wgc.width, wgc.height),
-                                "DXGI_ERROR_ACCESS_LOST storm detected (>= 3 events in 3s); automatically switching capture backend from DXGI to WGC (preserving encoder & RingBuffer)"
+                                "WGC fallback succeeded: switched capture backend from DXGI to WGC (preserving encoder & RingBuffer)"
                             );
                             self.backend = CaptureBackend::Wgc(wgc);
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             warn!(
-                                events_in_3s = events,
-                                error = %err,
-                                "Automatic DXGI -> WGC fallback failed; staying on DXGI with storm backoff"
+                                events_in_5s = events,
+                                error = %format!("{err:#}"),
+                                "WGC fallback failed cleanly; staying on DXGI with storm backoff"
+                            );
+                        }
+                        Err(_) => {
+                            warn!(
+                                events_in_5s = events,
+                                "WGC fallback panicked inside WinRT initialization; caught safely, staying on DXGI"
                             );
                         }
                     }
@@ -1161,11 +1184,30 @@ impl WgcCapturer {
         Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
         i64,
     )> {
+        info!("WGC step 3: resolving primary HMONITOR via MonitorFromPoint + GetMonitorInfoW");
         let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
         if hmonitor.is_invalid() {
             bail!("MonitorFromPoint(MONITOR_DEFAULTTOPRIMARY) returned invalid HMONITOR");
         }
+        let mut mon_info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mon_ok = unsafe { GetMonitorInfoW(hmonitor, &mut mon_info).as_bool() };
+        if !mon_ok {
+            bail!("GetMonitorInfoW failed for primary HMONITOR (display mode transition in progress)");
+        }
+        let mon_w = mon_info.rcMonitor.right - mon_info.rcMonitor.left;
+        let mon_h = mon_info.rcMonitor.bottom - mon_info.rcMonitor.top;
+        if mon_w < 2 || mon_h < 2 {
+            bail!("Primary HMONITOR reported invalid bounds {mon_w}x{mon_h}");
+        }
 
+        info!(
+            mon_w,
+            mon_h,
+            "WGC step 4: acquiring IGraphicsCaptureItemInterop and calling CreateForMonitor"
+        );
         let interop: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .context("Failed to obtain IGraphicsCaptureItemInterop activation factory")?;
@@ -1176,7 +1218,7 @@ impl WgcCapturer {
         };
 
         let initial_size = item.Size().context("GraphicsCaptureItem::Size failed")?;
-        if initial_size.Width <= 0 || initial_size.Height <= 0 {
+        if initial_size.Width < 2 || initial_size.Height < 2 {
             bail!(
                 "GraphicsCaptureItem returned invalid initial size {}x{}",
                 initial_size.Width,
@@ -1184,6 +1226,11 @@ impl WgcCapturer {
             );
         }
 
+        info!(
+            width = initial_size.Width,
+            height = initial_size.Height,
+            "WGC step 5: creating FreeThreaded Direct3D11CaptureFramePool"
+        );
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -1207,6 +1254,7 @@ impl WgcCapturer {
         // Request unthrottled frame arrival on Windows 11 22H2+ so 60/120 Hz pacing always has fresh frames.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
+        info!("WGC step 6: calling GraphicsCaptureSession::StartCapture");
         session
             .StartCapture()
             .context("GraphicsCaptureSession::StartCapture failed")?;
@@ -1224,12 +1272,14 @@ impl WgcCapturer {
     }
 
     fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+        info!("WGC step 1: checking GraphicsCaptureSession::IsSupported");
         let supported = GraphicsCaptureSession::IsSupported()
             .context("GraphicsCaptureSession::IsSupported failed")?;
         if !supported {
             bail!("Windows.Graphics.Capture is not supported on this Windows build");
         }
 
+        info!("WGC step 2: creating WinRT IDirect3DDevice via CreateDirect3D11DeviceFromDXGIDevice");
         let dxgi_device: IDXGIDevice = device
             .cast()
             .context("Failed to query IDXGIDevice from ID3D11Device")?;
@@ -1607,6 +1657,7 @@ struct DxgiCapturer {
     last_access_lost: Option<Instant>,
     recent_access_lost: VecDeque<Instant>,
     in_access_lost_storm: bool,
+    storm_started_at: Option<Instant>,
     storm_suppressed_events: u64,
     storm_backoff: Duration,
     reinit_attempts: u32,
@@ -1638,8 +1689,9 @@ impl DxgiCapturer {
             format,
             last_reinit_attempt: None,
             last_access_lost: None,
-            recent_access_lost: VecDeque::with_capacity(8),
+            recent_access_lost: VecDeque::with_capacity(12),
             in_access_lost_storm: false,
+            storm_started_at: None,
             storm_suppressed_events: 0,
             storm_backoff: Duration::from_millis(250),
             reinit_attempts: 0,
@@ -1663,8 +1715,9 @@ impl DxgiCapturer {
             format,
             last_reinit_attempt: None,
             last_access_lost: None,
-            recent_access_lost: VecDeque::with_capacity(8),
+            recent_access_lost: VecDeque::with_capacity(12),
             in_access_lost_storm: false,
+            storm_started_at: None,
             storm_suppressed_events: 0,
             storm_backoff: Duration::from_millis(250),
             reinit_attempts: 0,
@@ -1680,8 +1733,12 @@ impl DxgiCapturer {
     }
 
     fn should_fallback_to_wgc(&self) -> bool {
-        self.in_access_lost_storm
-            || self.recent_access_lost.len() >= ACCESS_LOST_STORM_THRESHOLD
+        is_storm_ready_for_wgc_fallback(
+            self.in_access_lost_storm,
+            self.recent_access_lost.len(),
+            self.storm_started_at.map(|t| t.elapsed()),
+            self.last_access_lost.map(|t| t.elapsed()),
+        )
     }
 
     fn maybe_exit_storm(&mut self) {
@@ -1697,6 +1754,7 @@ impl DxgiCapturer {
                         "Exited DXGI_ERROR_ACCESS_LOST storm — stable capture restored"
                     );
                     self.in_access_lost_storm = false;
+                    self.storm_started_at = None;
                     self.storm_suppressed_events = 0;
                     self.storm_backoff = Duration::from_millis(250);
                     self.recent_access_lost.clear();
@@ -1923,16 +1981,17 @@ impl DxgiCapturer {
         if self.recent_access_lost.len() >= ACCESS_LOST_STORM_THRESHOLD {
             if !self.in_access_lost_storm {
                 self.in_access_lost_storm = true;
+                self.storm_started_at = Some(now);
                 self.storm_suppressed_events = 0;
                 self.storm_backoff = Duration::from_millis(250);
                 warn!(
                     code = format_args!("0x{:08x}", code.0 as u32),
-                    events_in_3s = self.recent_access_lost.len(),
+                    events_in_5s = self.recent_access_lost.len(),
                     backoff_ms = self.storm_backoff.as_millis(),
                     prev_width = self.width,
                     prev_height = self.height,
                     prev_format = self.format.0,
-                    "Entering DXGI_ERROR_ACCESS_LOST storm (>= 3 events in 3s); triggering automatic WGC fallback"
+                    "Entering DXGI_ERROR_ACCESS_LOST storm (>= 8 events in 5s); applying safe DXGI backoff before considering WGC fallback"
                 );
             } else {
                 self.storm_suppressed_events = self.storm_suppressed_events.saturating_add(1);
@@ -2207,6 +2266,20 @@ fn create_frame_texture(
     texture.context("CreateTexture2D returned null frame texture")
 }
 
+fn is_storm_ready_for_wgc_fallback(
+    in_storm: bool,
+    recent_events: usize,
+    storm_elapsed: Option<Duration>,
+    since_last_event: Option<Duration>,
+) -> bool {
+    if !in_storm || recent_events < ACCESS_LOST_STORM_THRESHOLD {
+        return false;
+    }
+    let sustained = storm_elapsed.is_some_and(|d| d >= STORM_WGC_MIN_DURATION);
+    let settled = since_last_event.is_some_and(|d| d >= STORM_WGC_SETTLE_DELAY);
+    sustained && settled
+}
+
 fn is_access_lost_error(code: windows::core::HRESULT) -> bool {
     code == DXGI_ERROR_ACCESS_LOST
         || code == DXGI_ERROR_DEVICE_REMOVED
@@ -2217,4 +2290,41 @@ fn is_access_lost_error(code: windows::core::HRESULT) -> bool {
         || code == DXGI_ERROR_UNSUPPORTED
         || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
         || code == DXGI_ERROR_SESSION_DISCONNECTED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dxgi_storm_does_not_trigger_wgc_on_normal_fullscreen_mode_switch() {
+        // Normal CS2 1920x1080 <-> 1280x960 launch produces 3-5 ACCESS_LOST events in 2-3s:
+        // must NOT aggressively jump into WGC!
+        assert!(!is_storm_ready_for_wgc_fallback(
+            true,
+            3,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_millis(200)),
+        ));
+        assert!(!is_storm_ready_for_wgc_fallback(
+            true,
+            7,
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_secs(2)),
+        ));
+        // Even with >= 8 events, do not jump while mode switch is still actively firing (< 1s settle).
+        assert!(!is_storm_ready_for_wgc_fallback(
+            true,
+            8,
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_millis(300)),
+        ));
+        // Sustained >= 8 events over >= 4s with >= 1s settle DOES permit safe WGC fallback.
+        assert!(is_storm_ready_for_wgc_fallback(
+            true,
+            8,
+            Some(Duration::from_secs(4)),
+            Some(Duration::from_millis(1000)),
+        ));
+    }
 }

@@ -38,8 +38,8 @@ use replay_capture::{
 };
 use replay_core::{
     AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
-    EncoderLatencyMode, OutputResolution, OverlayCorner, RateControlMode, SaveSoundPreset,
-    SavedReplayInfo, ScaleMode,
+    EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode, RateControlMode,
+    SaveSoundPreset, SavedReplayInfo, ScaleMode,
 };
 use replay_media::{
     AudioMixSettings, ClipOpResult, CompressBackend, CompressMode, CompressRequest, Mp4ClipMeta,
@@ -179,12 +179,107 @@ impl UiPreviewTelemetry {
     }
 }
 
+/// Rolling health monitor for `WGL_NV_DX_interop2` zero-copy preview.
+/// Tracks active-playback cadence and `glBlitFramebuffer` / `wglDXLockObjectsNV` latency ONLY
+/// while playing steadily (`playing && !finished && speed >= 0.5 && !seeking/dragging`), so
+/// pauses or manual seeks never trigger a false fallback to CPU `staging_ring`.
+struct InteropHealthWindow {
+    window_start: Option<Instant>,
+    last_transport_change: Instant,
+    was_playing: bool,
+    uploaded: u64,
+    tex_set_ms_sum: f64,
+    tex_set_samples: u64,
+    max_paint_ms: f32,
+    slow_blit_windows: u32,
+}
+
+impl InteropHealthWindow {
+    fn new() -> Self {
+        Self {
+            window_start: None,
+            last_transport_change: Instant::now(),
+            was_playing: false,
+            uploaded: 0,
+            tex_set_ms_sum: 0.0,
+            tex_set_samples: 0,
+            max_paint_ms: 0.0,
+            slow_blit_windows: 0,
+        }
+    }
+
+    fn note_transport_change(&mut self) {
+        self.last_transport_change = Instant::now();
+        self.reset_window();
+    }
+
+    fn reset_window(&mut self) {
+        self.window_start = None;
+        self.uploaded = 0;
+        self.tex_set_ms_sum = 0.0;
+        self.tex_set_samples = 0;
+        self.max_paint_ms = 0.0;
+        self.slow_blit_windows = 0;
+    }
+
+    /// Returns `Some(reason)` when sustained slow/stalled WGL interop is detected during steady
+    /// active playback, signaling an automatic seamless fallback to 3-slot CPU `staging_ring`.
+    fn evaluate_and_maybe_reset(&mut self) -> Option<String> {
+        let ws = self.window_start?;
+        let elapsed = ws.elapsed();
+        if elapsed < Duration::from_millis(1500) {
+            return None;
+        }
+        let secs = elapsed.as_secs_f64();
+        let fps = self.uploaded as f64 / secs.max(0.01);
+        let avg_tex_ms = if self.tex_set_samples > 0 {
+            self.tex_set_ms_sum / self.tex_set_samples as f64
+        } else {
+            0.0
+        };
+        let max_paint = self.max_paint_ms;
+        let uploaded = self.uploaded;
+        let tex_samples = self.tex_set_samples;
+
+        // Reset counters for the next window while keeping `slow_blit_windows` hysteresis.
+        self.window_start = Some(Instant::now());
+        self.uploaded = 0;
+        self.tex_set_ms_sum = 0.0;
+        self.tex_set_samples = 0;
+        self.max_paint_ms = 0.0;
+
+        if uploaded < 15 && fps < 10.0 {
+            return Some(format!(
+                "stalled WGL cadence ({uploaded} frames in {secs:.2}s = {fps:.1} FPS, max_paint_ms={max_paint:.1}, avg_tex_ms={avg_tex_ms:.2})"
+            ));
+        }
+        if max_paint >= 250.0 && fps < 25.0 {
+            return Some(format!(
+                "UI freeze under WGL interop (max_paint_ms={max_paint:.1}, fps={fps:.1}, avg_tex_ms={avg_tex_ms:.2})"
+            ));
+        }
+        if tex_samples >= 8 && avg_tex_ms >= 3.0 {
+            self.slow_blit_windows += 1;
+            if self.slow_blit_windows >= 2 || max_paint >= 180.0 {
+                return Some(format!(
+                    "sustained slow WGL blit (avg_tex_ms={avg_tex_ms:.2} over {tex_samples} frames, max_paint_ms={max_paint:.1}, fps={fps:.1})"
+                ));
+            }
+        } else {
+            self.slow_blit_windows = 0;
+        }
+        None
+    }
+}
+
 struct ActivePreview {
     clip: LibraryClip,
     header_meta_line: String,
     player: VideoPreviewPlayer,
     texture: Option<egui::TextureHandle>,
     display_tex_info: Option<(egui::TextureId, Vec2)>,
+    using_zero_copy: bool,
+    interop_health: InteropHealthWindow,
     waveform: Arc<Mutex<Option<Vec<f32>>>>,
     waveform_cancel: Arc<AtomicBool>,
     saving_frame: bool,
@@ -194,6 +289,23 @@ struct ActivePreview {
     confirm_replace_original: bool,
     active_trim_drag: Option<TrimHandle>,
     telemetry: UiPreviewTelemetry,
+}
+
+impl ActivePreview {
+    fn seek(&mut self, secs: f64) {
+        self.interop_health.note_transport_change();
+        self.player.seek(secs);
+    }
+
+    fn toggle_play(&mut self) {
+        self.interop_health.note_transport_change();
+        self.player.toggle_play();
+    }
+
+    fn set_speed(&mut self, speed: f32) {
+        self.interop_health.note_transport_change();
+        self.player.set_speed(speed);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,6 +680,7 @@ struct ReplayApp {
     thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
     active_preview: Option<ActivePreview>,
     zero_copy_presenter: WglDxInteropPresenter,
+    zero_copy_auto_disabled: bool,
     preview_volume: f32,
     preview_muted: bool,
     clip_job: Option<ClipJobState>,
@@ -751,6 +864,7 @@ impl ReplayApp {
             thumb_textures: HashMap::new(),
             active_preview: None,
             zero_copy_presenter: WglDxInteropPresenter::new(),
+            zero_copy_auto_disabled: false,
             preview_volume: 0.8,
             preview_muted: false,
             clip_job: None,
@@ -874,7 +988,14 @@ impl ReplayApp {
     fn open_preview(&mut self, clip: LibraryClip) {
         self.close_preview();
         let repaint_ctx = self.ctx.clone();
-        let allow_zero_copy = !self.zero_copy_presenter.is_permanently_unsupported();
+        let allow_zero_copy = match self.active_config.preview_zero_copy {
+            PreviewZeroCopyMode::Disabled => false,
+            PreviewZeroCopyMode::Enabled => !self.zero_copy_presenter.is_permanently_unsupported(),
+            PreviewZeroCopyMode::Auto => {
+                !self.zero_copy_presenter.is_permanently_unsupported()
+                    && !self.zero_copy_auto_disabled
+            }
+        };
         let player = VideoPreviewPlayer::open_with_options(
             clip.path.clone(),
             self.preview_volume,
@@ -922,6 +1043,8 @@ impl ReplayApp {
             player,
             texture: None,
             display_tex_info: None,
+            using_zero_copy: allow_zero_copy,
+            interop_health: InteropHealthWindow::new(),
             waveform,
             waveform_cancel,
             saving_frame: false,
@@ -1366,6 +1489,7 @@ impl ReplayApp {
             output_resolution,
             scale_mode,
             capture_backend,
+            preview_zero_copy,
             resolution_preset,
             rate_control,
             quality_qp,
@@ -1413,6 +1537,7 @@ impl ReplayApp {
             || *output_resolution != act.output_resolution
             || *scale_mode != act.scale_mode
             || *capture_backend != act.capture_backend
+            || *preview_zero_copy != act.preview_zero_copy
             || *resolution_preset != act.resolution_preset
             || *rate_control != act.rate_control
             || *quality_qp != act.quality_qp
@@ -1933,6 +2058,9 @@ impl ReplayApp {
             || new_cfg.sort_by_game_folder != self.active_config.sort_by_game_folder
             || new_cfg.max_folder_gb != self.active_config.max_folder_gb;
 
+        if new_cfg.preview_zero_copy != self.active_config.preview_zero_copy {
+            self.zero_copy_auto_disabled = false;
+        }
         self.engine.set_mic_gain(new_cfg.mic_gain);
         self.engine.set_mic_noise_gate(new_cfg.mic_noise_gate);
         self.engine
@@ -3121,8 +3249,8 @@ impl ReplayApp {
             }
         }
         if !wants_kb && self.compress_modal.is_none() && ui.input(|i| i.key_pressed(Key::Space)) {
-            if let Some(ref active) = self.active_preview {
-                active.player.toggle_play();
+            if let Some(ref mut active) = self.active_preview {
+                active.toggle_play();
             }
         }
 
@@ -3133,13 +3261,35 @@ impl ReplayApp {
                 return;
             };
             let snap = active.player.snapshot();
+            let steady_playing = snap.playing
+                && !snap.finished
+                && snap.playback_speed >= 0.5
+                && active.active_trim_drag.is_none();
+            if steady_playing && !active.interop_health.was_playing {
+                active.interop_health.note_transport_change();
+            }
+            active.interop_health.was_playing = steady_playing;
+
+            let monitor_interop = steady_playing
+                && self.active_config.preview_zero_copy == PreviewZeroCopyMode::Auto
+                && !self.zero_copy_auto_disabled
+                && active.using_zero_copy
+                && active.interop_health.last_transport_change.elapsed()
+                    >= Duration::from_millis(800);
+            if !monitor_interop {
+                active.interop_health.reset_window();
+            } else if active.interop_health.window_start.is_none() {
+                active.interop_health.window_start = Some(Instant::now());
+            }
+
             if snap.playing {
                 if let Some(prev) = active.telemetry.last_paint {
+                    let paint_ms = prev.elapsed().as_secs_f32() * 1000.0;
                     if active.telemetry.paint_intervals_ms.len() < 1024 {
-                        active
-                            .telemetry
-                            .paint_intervals_ms
-                            .push(prev.elapsed().as_secs_f32() * 1000.0);
+                        active.telemetry.paint_intervals_ms.push(paint_ms);
+                    }
+                    if monitor_interop && paint_ms > active.interop_health.max_paint_ms {
+                        active.interop_health.max_paint_ms = paint_ms;
                     }
                 }
                 active.telemetry.last_paint = Some(Instant::now());
@@ -3167,22 +3317,30 @@ impl ReplayApp {
                         match zc_res {
                             Ok(Some((tex_id, size_vec))) => {
                                 active.display_tex_info = Some((tex_id, size_vec));
+                                active.using_zero_copy = true;
                                 if active.telemetry.color_image_ms.len() < 1024 {
                                     active.telemetry.color_image_ms.push(0.0);
                                     active.telemetry.tex_set_ms.push(tex_ms);
                                 }
                                 active.telemetry.uploaded_frames += 1;
+                                if monitor_interop {
+                                    active.interop_health.uploaded += 1;
+                                    active.interop_health.tex_set_ms_sum += tex_ms as f64;
+                                    active.interop_health.tex_set_samples += 1;
+                                }
                             }
                             Ok(None) => {
                                 // Stale generation lease after clip switch or resize — ignore safely.
                             }
                             Err(err) => {
                                 self.zero_copy_presenter.log_fallback_once(&err);
+                                active.using_zero_copy = false;
                                 active.player.disable_zero_copy_fallback();
                             }
                         }
                     }
                     PreviewFramePayload::CpuRgba(rgba) => {
+                        active.using_zero_copy = false;
                         let t_ci = Instant::now();
                         let img = egui::ColorImage::from_rgba_unmultiplied(
                             [pframe.width as usize, pframe.height as usize],
@@ -3213,6 +3371,20 @@ impl ReplayApp {
                         }
                         active.telemetry.uploaded_frames += 1;
                     }
+                }
+            }
+
+            if monitor_interop {
+                if let Some(reason) = active.interop_health.evaluate_and_maybe_reset() {
+                    warn!(
+                        reason = %reason,
+                        "Auto-detected slow/stalled WGL_NV_DX_interop2 preview; seamlessly falling back to 3-slot CPU staging_ring for this session"
+                    );
+                    active.using_zero_copy = false;
+                    active.player.disable_zero_copy_fallback();
+                    self.zero_copy_auto_disabled = true;
+                    self.zero_copy_presenter.mark_slots_stale();
+                    active.interop_health.reset_window();
                 }
             }
             if snap.playing && active.telemetry.last_log.elapsed() >= Duration::from_secs(3) {
@@ -3268,7 +3440,8 @@ impl ReplayApp {
                 && active.trim_out < total_dur - 0.05
                 && snap.position_secs >= active.trim_out
             {
-                active.player.seek(active.trim_in);
+                let target = active.trim_in;
+                active.seek(target);
             }
             (active.clip.duration_secs, snap, active.trim_enabled)
         };
@@ -3496,8 +3669,8 @@ impl ReplayApp {
         }
 
         if stage_resp.clicked() {
-            if let Some(ref active) = self.active_preview {
-                active.player.toggle_play();
+            if let Some(ref mut active) = self.active_preview {
+                active.toggle_play();
             }
         }
 
@@ -3542,7 +3715,7 @@ impl ReplayApp {
                                 } else {
                                     active.active_trim_drag = None;
                                     let t = x_to_time(pointer.x);
-                                    active.player.seek(t);
+                                    active.seek(t);
                                 }
                             }
                         }
@@ -3554,23 +3727,23 @@ impl ReplayApp {
                                     Some(TrimHandle::In) => {
                                         let clamped = t.clamp(0.0, (active.trim_out - 0.5).max(0.0));
                                         active.trim_in = clamped;
-                                        active.player.seek(clamped);
+                                        active.seek(clamped);
                                     }
                                     Some(TrimHandle::Out) => {
                                         let clamped =
                                             t.clamp((active.trim_in + 0.5).min(total_dur), total_dur);
                                         active.trim_out = clamped;
-                                        active.player.seek(clamped);
+                                        active.seek(clamped);
                                     }
                                     None => {
-                                        active.player.seek(t);
+                                        active.seek(t);
                                     }
                                 }
                             }
                         } else if track_resp.clicked() {
                             if let Some(pointer) = track_resp.interact_pointer_pos() {
                                 let t = x_to_time(pointer.x);
-                                active.player.seek(t);
+                                active.seek(t);
                             }
                         }
 
@@ -3808,8 +3981,8 @@ impl ReplayApp {
                         (MiniIcon::Play, "Воспроизвести (Space)")
                     };
                     if mini_icon_button(ui, icon, tip).clicked() {
-                        if let Some(ref active) = self.active_preview {
-                            active.player.toggle_play();
+                        if let Some(ref mut active) = self.active_preview {
+                            active.toggle_play();
                         }
                     }
 
@@ -3828,8 +4001,8 @@ impl ReplayApp {
                                     / scrub_rect.width().max(1.0))
                                 .clamp(0.0, 1.0) as f64;
                                 pos = frac * total_dur;
-                                if let Some(ref active) = self.active_preview {
-                                    active.player.seek(pos);
+                                if let Some(ref mut active) = self.active_preview {
+                                    active.seek(pos);
                                 }
                             }
                         }
@@ -3905,8 +4078,8 @@ impl ReplayApp {
                                 .trailing_fill(true),
                         );
                         if seek_resp.changed() {
-                            if let Some(ref active) = self.active_preview {
-                                active.player.seek(pos);
+                            if let Some(ref mut active) = self.active_preview {
+                                active.seek(pos);
                             }
                         }
                     }
@@ -3935,8 +4108,8 @@ impl ReplayApp {
                                     let selected = (cur_speed - preset).abs() < 0.01;
                                     let lbl = format_playback_speed(preset);
                                     if ui.selectable_label(selected, lbl).clicked() {
-                                        if let Some(ref active) = self.active_preview {
-                                            active.player.set_speed(preset);
+                                        if let Some(ref mut active) = self.active_preview {
+                                            active.set_speed(preset);
                                         }
                                     }
                                 }
@@ -5157,6 +5330,31 @@ impl ReplayApp {
                             .clicked()
                             {
                                 self.draft.capture_backend = CaptureBackendChoice::Wgc;
+                            }
+                        });
+                    },
+                );
+                setting_divider(ui);
+                setting_row(
+                    ui,
+                    "Zero-copy превью (WGL)",
+                    Some("Автоматически переходит на CPU-буфер при тормозах драйвера"),
+                    |ui| {
+                        segmented_container(ui, |ui| {
+                            for mode in [
+                                PreviewZeroCopyMode::Auto,
+                                PreviewZeroCopyMode::Enabled,
+                                PreviewZeroCopyMode::Disabled,
+                            ] {
+                                if segment_pill(
+                                    ui,
+                                    self.draft.preview_zero_copy == mode,
+                                    mode.label(),
+                                )
+                                .clicked()
+                                {
+                                    self.draft.preview_zero_copy = mode;
+                                }
                             }
                         });
                     },

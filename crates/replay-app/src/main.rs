@@ -27,7 +27,7 @@ use windows::Win32::System::Console::{
     SetConsoleCtrlHandler,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+    AddVectoredExceptionHandler, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
@@ -363,7 +363,9 @@ impl<'a> MakeWriter<'a> for DualLogMakeWriter {
 impl io::Write for DualLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let is_urgent = buf.windows(5).any(|w| w == b"ERROR")
-            || buf.windows(4).any(|w| w == b"WARN");
+            || buf.windows(4).any(|w| w == b"WARN")
+            || buf.windows(8).any(|w| w == b"WGC step")
+            || buf.windows(12).any(|w| w == b"WGC fallback");
         for f in &self.files {
             // Recover from a poisoned mutex so logging never stops even after another thread panics.
             let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
@@ -412,6 +414,61 @@ fn append_crash_report_to_logs(report: &str) {
     }
     let _ = io::stderr().write_all(report.as_bytes());
     let _ = io::stderr().flush();
+}
+
+static FATAL_VEH_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` strictly for non-recoverable fatal Windows exception codes so normal C++/COM
+/// or debugger/thread-naming (`0x406D1388`) exceptions are NEVER logged to `rust-replay.log`.
+#[inline]
+fn is_fatal_veh_exception_code(code: u32) -> bool {
+    matches!(
+        code,
+        0xC000_0005 // EXCEPTION_ACCESS_VIOLATION
+        | 0xC000_00FD // EXCEPTION_STACK_OVERFLOW
+        | 0x4000_0015 // STATUS_FATAL_APP_EXIT
+        | 0xC000_027B // STATUS_STOWED_EXCEPTION (WinRT RoFailFastWithErrorContext)
+        | 0xC000_0409 // STATUS_STACK_BUFFER_OVERRUN (__fastfail)
+        | 0xC000_001D // EXCEPTION_ILLEGAL_INSTRUCTION
+        | 0xC000_0374 // STATUS_HEAP_CORRUPTION
+    )
+}
+
+unsafe extern "system" fn fatal_veh_handler(exception_info: *mut EXCEPTION_POINTERS) -> i32 {
+    if exception_info.is_null() {
+        return 0; // EXCEPTION_CONTINUE_SEARCH
+    }
+    let rec = unsafe { (*exception_info).ExceptionRecord };
+    if rec.is_null() {
+        return 0;
+    }
+    let (code, flags, addr) = unsafe {
+        (
+            (*rec).ExceptionCode.0 as u32,
+            (*rec).ExceptionFlags,
+            (*rec).ExceptionAddress as usize,
+        )
+    };
+    if !is_fatal_veh_exception_code(code) {
+        return 0;
+    }
+    if FATAL_VEH_LOGGED.swap(true, Ordering::SeqCst) {
+        return 0;
+    }
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    let tid = unsafe { GetCurrentThreadId() };
+    let bt = Backtrace::force_capture();
+    let report = format!(
+        "\n========================================================================\n\
+         [{ts}] FATAL NATIVE VEH EXCEPTION (v{})\n\
+         Thread ID: {tid}\n\
+         ExceptionCode: 0x{code:08X}  Flags: 0x{flags:08X}  Address: 0x{addr:016X}\n\
+         Backtrace:\n{bt}\n\
+         ========================================================================\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    append_crash_report_to_logs(&report);
+    0 // EXCEPTION_CONTINUE_SEARCH
 }
 
 unsafe extern "system" fn unhandled_seh_filter(exception_info: *const EXCEPTION_POINTERS) -> i32 {
@@ -478,6 +535,7 @@ fn install_crash_hooks() {
     }));
 
     unsafe {
+        let _ = AddVectoredExceptionHandler(1, Some(fatal_veh_handler));
         let _ = SetUnhandledExceptionFilter(Some(unhandled_seh_filter));
     }
 }

@@ -190,6 +190,69 @@ pub enum CaptureSource {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewZeroCopyMode {
+    /// Use zero-copy WGL interop when fast, and automatically fall back to the 3-slot CPU
+    /// `staging_ring` if the driver stalls (e.g. slow WDDM sync on some NVIDIA configurations).
+    #[default]
+    Auto,
+    /// Force zero-copy WGL_NV_DX_interop2 (still falls back if extension is unavailable).
+    Enabled,
+    /// Always use the 3-slot CPU `staging_ring` for built-in clip preview.
+    Disabled,
+}
+
+impl PreviewZeroCopyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PreviewZeroCopyMode::Auto => "Авто",
+            PreviewZeroCopyMode::Enabled => "Вкл",
+            PreviewZeroCopyMode::Disabled => "Выкл",
+        }
+    }
+}
+
+impl Serialize for PreviewZeroCopyMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            PreviewZeroCopyMode::Auto => serializer.serialize_str("auto"),
+            PreviewZeroCopyMode::Enabled => serializer.serialize_str("true"),
+            PreviewZeroCopyMode::Disabled => serializer.serialize_str("false"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PreviewZeroCopyMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = PreviewZeroCopyMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("one of \"auto\", \"true\", \"false\", true, or false")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(if v {
+                    PreviewZeroCopyMode::Enabled
+                } else {
+                    PreviewZeroCopyMode::Disabled
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Ok(PreviewZeroCopyMode::Auto),
+                    "true" | "enabled" | "on" | "1" => Ok(PreviewZeroCopyMode::Enabled),
+                    "false" | "disabled" | "off" | "0" => Ok(PreviewZeroCopyMode::Disabled),
+                    _ => Ok(PreviewZeroCopyMode::Auto),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CaptureBackendChoice {
     #[default]
@@ -256,6 +319,8 @@ pub struct AppConfig {
     pub scale_mode: ScaleMode,
     /// Pro video settings
     pub capture_backend: CaptureBackendChoice,
+    /// Built-in clip preview zero-copy WGL interop mode (`auto` / `true` / `false`).
+    pub preview_zero_copy: PreviewZeroCopyMode,
     /// Legacy field migrated automatically into `output_resolution` on load.
     pub resolution_preset: ResolutionPreset,
     pub rate_control: RateControlMode,
@@ -326,6 +391,7 @@ impl Default for AppConfig {
             output_resolution: OutputResolution::Native,
             scale_mode: ScaleMode::Stretch,
             capture_backend: CaptureBackendChoice::Dxgi,
+            preview_zero_copy: PreviewZeroCopyMode::Auto,
             resolution_preset: ResolutionPreset::Native,
             rate_control: RateControlMode::Quality,
             quality_qp: 23,
@@ -656,5 +722,40 @@ mod tests {
         assert!(!is_protected_system_dir(Path::new(
             r"D:\Игры и программы\rust-replay"
         )));
+    }
+
+    #[test]
+    fn preview_zero_copy_toml_roundtrip_and_bool_compat() {
+        let cfg_default: AppConfig = toml::from_str("").expect("empty config should use defaults");
+        assert_eq!(cfg_default.preview_zero_copy, PreviewZeroCopyMode::Auto);
+
+        let cfg_auto: AppConfig =
+            toml::from_str(r#"preview_zero_copy = "auto""#).expect("auto string");
+        assert_eq!(cfg_auto.preview_zero_copy, PreviewZeroCopyMode::Auto);
+
+        let cfg_str_true: AppConfig =
+            toml::from_str(r#"preview_zero_copy = "true""#).expect("true string");
+        assert_eq!(cfg_str_true.preview_zero_copy, PreviewZeroCopyMode::Enabled);
+
+        let cfg_str_false: AppConfig =
+            toml::from_str(r#"preview_zero_copy = "false""#).expect("false string");
+        assert_eq!(
+            cfg_str_false.preview_zero_copy,
+            PreviewZeroCopyMode::Disabled
+        );
+
+        let cfg_bool_true: AppConfig =
+            toml::from_str("preview_zero_copy = true").expect("bool true");
+        assert_eq!(
+            cfg_bool_true.preview_zero_copy,
+            PreviewZeroCopyMode::Enabled
+        );
+
+        let cfg_bool_false: AppConfig =
+            toml::from_str("preview_zero_copy = false").expect("bool false");
+        assert_eq!(
+            cfg_bool_false.preview_zero_copy,
+            PreviewZeroCopyMode::Disabled
+        );
     }
 }
