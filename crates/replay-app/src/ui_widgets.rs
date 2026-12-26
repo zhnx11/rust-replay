@@ -755,6 +755,7 @@ pub enum MiniIcon {
     Scissors { active: bool },
     Compress,
     Camera,
+    Edit,
 }
 
 pub fn mini_icon_button(ui: &mut egui::Ui, icon: MiniIcon, tooltip: &str) -> egui::Response {
@@ -963,6 +964,29 @@ pub fn draw_mini_icon(p: &egui::Painter, c: Pos2, icon: MiniIcon, color: Color32
             p.line_segment([Pos2::new(c.x + 1.6, c.y - 4.8), Pos2::new(c.x + 2.6, c.y - 2.6)], st);
             // Lens circle
             p.circle_stroke(Pos2::new(c.x, c.y + 1.1), 2.3, st);
+        }
+        MiniIcon::Edit => {
+            // Crisp diagonal pencil glyph for Rename & Note
+            p.line_segment(
+                [Pos2::new(c.x - 4.4, c.y + 4.4), Pos2::new(c.x + 3.2, c.y - 3.2)],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 2.0, c.y + 4.8), Pos2::new(c.x + 5.0, c.y - 2.2)],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 3.2, c.y - 3.2), Pos2::new(c.x + 5.0, c.y - 2.2)],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 4.4, c.y + 4.4), Pos2::new(c.x - 5.2, c.y + 5.2)],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 5.2, c.y + 5.2), Pos2::new(c.x - 2.0, c.y + 4.8)],
+                st,
+            );
         }
     }
 }

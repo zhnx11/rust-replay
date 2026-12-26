@@ -2406,6 +2406,11 @@ pub struct ReadyThumbnail {
     pub rgba: Vec<u8>,
 }
 
+enum ThumbOutcome {
+    Ready(ReadyThumbnail),
+    Failed(PathBuf),
+}
+
 struct ThumbJob {
     path: PathBuf,
     file_size: u64,
@@ -2416,7 +2421,7 @@ struct ThumbJob {
 /// `%TEMP%\rust-replay-thumbs` keyed by `(path, modified_time, file_size)`.
 pub struct ThumbnailService {
     tx: Option<mpsc::Sender<ThumbJob>>,
-    rx: mpsc::Receiver<ReadyThumbnail>,
+    rx: mpsc::Receiver<ThumbOutcome>,
     in_flight: HashSet<PathBuf>,
     failed: HashSet<PathBuf>,
     worker: Option<JoinHandle<()>>,
@@ -2425,7 +2430,7 @@ pub struct ThumbnailService {
 impl ThumbnailService {
     pub fn new(on_ready: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<ThumbJob>();
-        let (ready_tx, ready_rx) = mpsc::channel::<ReadyThumbnail>();
+        let (ready_tx, ready_rx) = mpsc::channel::<ThumbOutcome>();
 
         let cache_dir = std::env::temp_dir().join("rust-replay-thumbs");
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -2444,12 +2449,12 @@ impl ThumbnailService {
                 while let Ok(job) = job_rx.recv() {
                     match load_or_generate_thumbnail(&cache_dir, &job) {
                         Ok((w, h, rgba)) => {
-                            let _ = ready_tx.send(ReadyThumbnail {
+                            let _ = ready_tx.send(ThumbOutcome::Ready(ReadyThumbnail {
                                 path: job.path,
                                 width: w,
                                 height: h,
                                 rgba,
-                            });
+                            }));
                             on_ready();
                         }
                         Err(err) => {
@@ -2458,6 +2463,8 @@ impl ThumbnailService {
                                 error = %err,
                                 "Failed to generate clip thumbnail"
                             );
+                            let _ = ready_tx.send(ThumbOutcome::Failed(job.path));
+                            on_ready();
                         }
                     }
                 }
@@ -2495,11 +2502,24 @@ impl ThumbnailService {
         }
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     pub fn poll_ready(&mut self) -> Vec<ReadyThumbnail> {
         let mut out = Vec::new();
-        while let Ok(item) = self.rx.try_recv() {
-            self.in_flight.remove(&item.path);
-            out.push(item);
+        while let Ok(outcome) = self.rx.try_recv() {
+            match outcome {
+                ThumbOutcome::Ready(item) => {
+                    self.in_flight.remove(&item.path);
+                    self.failed.remove(&item.path);
+                    out.push(item);
+                }
+                ThumbOutcome::Failed(path) => {
+                    self.in_flight.remove(&path);
+                    self.failed.insert(path);
+                }
+            }
         }
         out
     }

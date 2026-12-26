@@ -37,9 +37,9 @@ use replay_capture::{
     enumerate_windows,
 };
 use replay_core::{
-    AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
-    EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode, RateControlMode,
-    SaveSoundPreset, SavedReplayInfo, ScaleMode,
+    AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, ClipNotesStore, CodecChoice,
+    ColorRangeMode, EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode,
+    RateControlMode, SaveSoundPreset, SavedReplayInfo, ScaleMode, validate_clip_rename,
 };
 use replay_media::{
     AudioMixSettings, ClipOpResult, CompressBackend, CompressMode, CompressRequest, Mp4ClipMeta,
@@ -347,8 +347,19 @@ struct CompressModalState {
     use_trim_range: bool,
     trim_in: f64,
     trim_out: f64,
+    replace_original: bool,
+    confirm_replace_original: bool,
     finished_output: Option<ClipOpResult>,
     error: Option<String>,
+}
+
+struct ClipEditModalState {
+    clip: LibraryClip,
+    reopen_preview: bool,
+    name_input: String,
+    note_input: String,
+    error: Option<String>,
+    focus_requested: bool,
 }
 
 enum UiCommand {
@@ -676,6 +687,7 @@ struct ReplayApp {
     selected_game_filter: Option<String>,
     search_query: String,
     clip_meta_cache: ClipMetaCache,
+    clip_notes: ClipNotesStore,
     thumb_service: ThumbnailService,
     thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
     active_preview: Option<ActivePreview>,
@@ -685,6 +697,7 @@ struct ReplayApp {
     preview_muted: bool,
     clip_job: Option<ClipJobState>,
     compress_modal: Option<CompressModalState>,
+    clip_edit_modal: Option<ClipEditModalState>,
 
     // Cached engine status (refreshed only when atomic revision counter increments)
     cached_status: replay_core::EngineStatus,
@@ -709,6 +722,7 @@ struct ReplayApp {
     // Window & transient feedback state
     window_visible: bool,
     tray_idle_active: bool,
+    last_shown_at: Option<Instant>,
     is_restarting: bool,
     exiting: bool,
     ui_feedback: Option<(String, bool, Instant)>,
@@ -860,6 +874,7 @@ impl ReplayApp {
             selected_game_filter: None,
             search_query: String::new(),
             clip_meta_cache: ClipMetaCache::new(),
+            clip_notes: ClipNotesStore::load_default(),
             thumb_service,
             thumb_textures: HashMap::new(),
             active_preview: None,
@@ -869,6 +884,7 @@ impl ReplayApp {
             preview_muted: false,
             clip_job: None,
             compress_modal: None,
+            clip_edit_modal: None,
             cached_status,
             cached_status_ver,
             smooth_sys_vu: 0.0,
@@ -885,6 +901,7 @@ impl ReplayApp {
             toggle_menu_item,
             window_visible: false,
             tray_idle_active: false,
+            last_shown_at: None,
             is_restarting: false,
             exiting: false,
             ui_feedback: None,
@@ -1139,6 +1156,7 @@ impl ReplayApp {
         self.tray_idle_active = true;
         self.close_preview();
         self.compress_modal = None;
+        self.clip_edit_modal = None;
         let cleared_thumbs = self.thumb_textures.len();
         self.thumb_textures.clear();
         self.thumb_service.clear_tracking();
@@ -1214,6 +1232,8 @@ impl ReplayApp {
             use_trim_range: trim_available,
             trim_in,
             trim_out,
+            replace_original: false,
+            confirm_replace_original: false,
             finished_output: None,
             error: None,
         });
@@ -1295,11 +1315,26 @@ impl ReplayApp {
             self.set_feedback("Дождитесь завершения текущей обработки клипа", true);
             return;
         }
+        let (replace_original, src_path_check) = match self.compress_modal {
+            Some(ref modal) => (modal.replace_original, modal.clip.path.clone()),
+            None => return,
+        };
+        // Release active IMFSourceReader file handle BEFORE replacing the original on Windows!
+        if replace_original
+            && self
+                .active_preview
+                .as_ref()
+                .is_some_and(|p| p.clip.path == src_path_check)
+        {
+            self.close_preview();
+        }
+
         let Some(ref mut modal) = self.compress_modal else {
             return;
         };
         modal.finished_output = None;
         modal.error = None;
+        modal.confirm_replace_original = false;
 
         let mode = if modal.use_target_size {
             CompressMode::TargetSizeMb(modal.target_mb.max(2))
@@ -1311,7 +1346,11 @@ impl ReplayApp {
         } else {
             "_compressed"
         };
-        let dst_path = unique_sibling_path(&modal.clip.path, suffix);
+        let dst_path = if replace_original {
+            modal.clip.path.clone()
+        } else {
+            unique_sibling_path(&modal.clip.path, suffix)
+        };
         let (in_secs, out_secs) = if modal.trim_available && modal.use_trim_range {
             (Some(modal.trim_in), Some(modal.trim_out))
         } else {
@@ -1324,7 +1363,11 @@ impl ReplayApp {
         let cancel = Arc::new(AtomicBool::new(false));
         self.clip_job = Some(ClipJobState {
             kind: ClipJobKind::Compress,
-            label: format!("Сжатие {clip_name}..."),
+            label: if replace_original {
+                format!("Сжатие и замена {clip_name}...")
+            } else {
+                format!("Сжатие {clip_name}...")
+            },
             progress_permille: Arc::clone(&progress),
             cancel: Arc::clone(&cancel),
         });
@@ -1378,7 +1421,7 @@ impl ReplayApp {
                 .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(UiCommand::ClipOpFinished {
                     kind: ClipJobKind::Compress,
-                    replace_original: false,
+                    replace_original,
                     src_path,
                     result,
                 });
@@ -1576,7 +1619,18 @@ impl ReplayApp {
             || *overlay_hotkey != act.overlay_hotkey
     }
 
+    fn prefetch_library_thumbnails(&mut self) {
+        const PREFETCH_LIMIT: usize = 24;
+        for clip in self.library_clips.iter().take(PREFETCH_LIMIT) {
+            if !self.thumb_textures.contains_key(&clip.path) {
+                self.thumb_service
+                    .request(clip.path.clone(), clip.size_bytes, clip.modified);
+            }
+        }
+    }
+
     fn poll_background_thumbnails(&mut self, ctx: &egui::Context) {
+        let mut loaded_any = false;
         for ready in self.thumb_service.poll_ready() {
             let img = egui::ColorImage::from_rgba_unmultiplied(
                 [ready.width as usize, ready.height as usize],
@@ -1588,6 +1642,10 @@ impl ReplayApp {
                 egui::TextureOptions::LINEAR,
             );
             self.thumb_textures.insert(ready.path, tex);
+            loaded_any = true;
+        }
+        if loaded_any {
+            ctx.request_repaint();
         }
     }
 
@@ -1604,10 +1662,17 @@ impl ReplayApp {
                     self.refresh_library();
                     self.window_visible = true;
                     self.tray_idle_active = false;
+                    self.last_shown_at = Some(Instant::now());
+                    // Reset any stale tracking and immediately prefetch visible clip thumbnails
+                    // so cards render with real frames on first open without needing extra clicks.
+                    self.thumb_service.clear_tracking();
+                    let _ = self.thumb_service.poll_ready();
+                    self.prefetch_library_thumbnails();
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                     ctx.request_repaint();
+                    ctx.request_repaint_after(Duration::from_millis(60));
                 }
                 UiCommand::SaveReplay => {
                     self.engine.save_replay();
@@ -1827,6 +1892,14 @@ impl ReplayApp {
                             if replace_original {
                                 self.thumb_textures.remove(&src_path);
                                 self.clip_meta_cache.retain(|(p, _, _), _| p != &src_path);
+                                self.thumb_service.clear_tracking();
+                                if self
+                                    .active_preview
+                                    .as_ref()
+                                    .is_some_and(|p| p.clip.path == src_path)
+                                {
+                                    self.close_preview();
+                                }
                             }
                             self.refresh_library();
 
@@ -1852,13 +1925,25 @@ impl ReplayApp {
                                 }
                                 ClipJobKind::Compress => {
                                     if let Some(ref mut modal) = self.compress_modal {
+                                        if replace_original {
+                                            modal.clip.size_bytes = res.size_bytes;
+                                            modal.clip.duration_secs = res.duration_secs;
+                                        }
+                                        modal.confirm_replace_original = false;
                                         modal.finished_output = Some(res.clone());
                                         modal.error = None;
                                     }
-                                    self.set_feedback(
-                                        format!("Сжатый клип сохранён ({size_label})"),
-                                        false,
-                                    );
+                                    if replace_original {
+                                        self.set_feedback(
+                                            format!("Оригинал сжат и заменён ({size_label})"),
+                                            false,
+                                        );
+                                    } else {
+                                        self.set_feedback(
+                                            format!("Сжатый клип сохранён ({size_label})"),
+                                            false,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2183,6 +2268,7 @@ impl ReplayApp {
         match delete_file_to_recycle_bin(path) {
             Ok(()) => {
                 self.thumb_textures.remove(path);
+                self.clip_notes.remove(path);
                 self.refresh_library();
                 self.set_feedback("Клип перемещён в корзину", false);
             }
@@ -2230,7 +2316,10 @@ impl eframe::App for ReplayApp {
 
         // Zero background CPU/GPU when hidden in tray or minimized.
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if self.window_visible && !is_minimized && !self.exiting {
+        let recently_shown = self
+            .last_shown_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+        if self.window_visible && (!is_minimized || recently_shown) && !self.exiting {
             let preview_playing = self
                 .active_preview
                 .as_ref()
@@ -2241,8 +2330,11 @@ impl eframe::App for ReplayApp {
                 // Keep a light 33 ms safety fallback so the scrubber remains smooth on low-FPS clips.
                 ctx.request_repaint_after(Duration::from_millis(33));
             } else {
-                let interval = if self.active_tab == NavTab::Audio || self.clip_job.is_some() {
-                    Duration::from_millis(50)
+                let interval = if self.active_tab == NavTab::Audio
+                    || self.clip_job.is_some()
+                    || self.thumb_service.has_pending()
+                {
+                    Duration::from_millis(60)
                 } else {
                     Duration::from_millis(250)
                 };
@@ -2507,8 +2599,9 @@ impl eframe::App for ReplayApp {
                 });
         }
 
-        // ── 5. Floating Compress Clip Modal ──────────────────────────────────
+        // ── 5. Floating Clip Modals (Compress + Rename / Note) ───────────────
         self.render_compress_modal(&ctx);
+        self.render_clip_edit_modal(&ctx);
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -2985,7 +3078,7 @@ impl ReplayApp {
                     return;
                 }
 
-                let query_lower = self.search_query.trim().to_ascii_lowercase();
+                let query_lower = self.search_query.trim().to_lowercase();
                 let filtered_indices: Vec<usize> = self
                     .library_clips
                     .iter()
@@ -2997,11 +3090,14 @@ impl ReplayApp {
                             }
                         }
                         if !query_lower.is_empty() {
-                            let in_name = c.filename.to_ascii_lowercase().contains(&query_lower);
-                            let in_game = c.game_name.to_ascii_lowercase().contains(&query_lower);
-                            let in_date =
-                                c.timestamp_label.to_ascii_lowercase().contains(&query_lower);
-                            if !in_name && !in_game && !in_date {
+                            let in_name = c.filename.to_lowercase().contains(&query_lower);
+                            let in_game = c.game_name.to_lowercase().contains(&query_lower);
+                            let in_date = c.timestamp_label.to_lowercase().contains(&query_lower);
+                            let in_note = self
+                                .clip_notes
+                                .get(&c.path)
+                                .is_some_and(|n| n.to_lowercase().contains(&query_lower));
+                            if !in_name && !in_game && !in_date && !in_note {
                                 return None;
                             }
                         }
@@ -3072,6 +3168,7 @@ impl ReplayApp {
 
                 // Responsive 16:9 Thumbnail Grid (strictly uniform card width across 2-3 columns)
                 let mut open_clip_idx: Option<usize> = None;
+                let mut edit_clip_idx: Option<usize> = None;
                 let mut compress_clip_idx: Option<usize> = None;
                 let mut copy_path_req: Option<PathBuf> = None;
                 let mut reveal_path_req: Option<PathBuf> = None;
@@ -3093,12 +3190,16 @@ impl ReplayApp {
                         let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
 
                         for row in filtered_indices.chunks(cols) {
+                            let row_has_note = row.iter().any(|&idx| {
+                                self.clip_notes.get(&self.library_clips[idx].path).is_some()
+                            });
+                            let footer_h = if row_has_note { 70.0 } else { 54.0 };
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for &clip_idx in row {
                                     let clip = &self.library_clips[clip_idx];
-                                    // Request thumbnail lazily in background if not yet in texture cache.
-                                    if !self.thumb_textures.contains_key(&clip.path) {
+                                    // Request thumbnail lazily in background only while window is visible.
+                                    if self.window_visible && !self.thumb_textures.contains_key(&clip.path) {
                                         self.thumb_service.request(
                                             clip.path.clone(),
                                             clip.size_bytes,
@@ -3107,6 +3208,7 @@ impl ReplayApp {
                                     }
 
                                     let thumb_tex = self.thumb_textures.get(&clip.path);
+                                    let clip_note = self.clip_notes.get(&clip.path);
                                     let is_copied = self
                                         .copied_clip_feedback
                                         .as_ref()
@@ -3116,13 +3218,13 @@ impl ReplayApp {
 
                                     let card_action = ui
                                         .allocate_ui_with_layout(
-                                            Vec2::new(card_w, (card_w * 9.0 / 16.0).round() + 54.0),
+                                            Vec2::new(card_w, (card_w * 9.0 / 16.0).round() + footer_h),
                                             Layout::top_down(Align::LEFT),
                                             |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
                                                 render_clip_card(
-                                                    ui, clip, card_w, thumb_tex, is_copied,
+                                                    ui, clip, clip_note, card_w, thumb_tex, is_copied,
                                                 )
                                             },
                                         )
@@ -3131,6 +3233,9 @@ impl ReplayApp {
                                         ClipCardAction::None => {}
                                         ClipCardAction::OpenPreview => {
                                             open_clip_idx = Some(clip_idx);
+                                        }
+                                        ClipCardAction::Edit => {
+                                            edit_clip_idx = Some(clip_idx);
                                         }
                                         ClipCardAction::Compress => {
                                             compress_clip_idx = Some(clip_idx);
@@ -3154,6 +3259,9 @@ impl ReplayApp {
                 if let Some(idx) = open_clip_idx {
                     let clip = self.library_clips[idx].clone();
                     self.open_preview(clip);
+                } else if let Some(idx) = edit_clip_idx {
+                    let clip = self.library_clips[idx].clone();
+                    self.open_clip_edit_modal(clip, false);
                 } else if let Some(idx) = compress_clip_idx {
                     let clip = self.library_clips[idx].clone();
                     self.open_compress_modal(clip, 0, 0, true, None);
@@ -3236,7 +3344,8 @@ impl ReplayApp {
     fn render_preview_player(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Keyboard shortcuts for preview: Esc = Close modal / Exit trim / Back, Space = Play/Pause
         let wants_kb = ui.ctx().egui_wants_keyboard_input();
-        if !wants_kb && self.compress_modal.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        let no_modal_open = self.compress_modal.is_none() && self.clip_edit_modal.is_none();
+        if !wants_kb && no_modal_open && ui.input(|i| i.key_pressed(Key::Escape)) {
             if let Some(ref mut active) = self.active_preview {
                 if active.trim_enabled {
                     active.trim_enabled = false;
@@ -3248,7 +3357,7 @@ impl ReplayApp {
                 }
             }
         }
-        if !wants_kb && self.compress_modal.is_none() && ui.input(|i| i.key_pressed(Key::Space)) {
+        if !wants_kb && no_modal_open && ui.input(|i| i.key_pressed(Key::Space)) {
             if let Some(ref mut active) = self.active_preview {
                 active.toggle_play();
             }
@@ -3449,6 +3558,7 @@ impl ReplayApp {
         let mut close_now = false;
         let mut delete_now = false;
         let mut copy_now = false;
+        let mut edit_now = false;
         let mut open_compress_now = false;
         let mut save_frame_now = false;
         let mut reveal_now = false;
@@ -3488,6 +3598,7 @@ impl ReplayApp {
 
             if let Some(ref active) = self.active_preview {
                 draw_game_pill(ui, &active.clip.game_name);
+                let note_opt = self.clip_notes.get(&active.clip.path);
 
                 ui.vertical(|ui| {
                     ui.label(
@@ -3501,6 +3612,14 @@ impl ReplayApp {
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
+                    if let Some(note_text) = note_opt {
+                        ui.label(
+                            RichText::new(truncate_chars(note_text, 64))
+                                .size(11.0)
+                                .color(Color32::from_rgb(208, 213, 224)),
+                        )
+                        .on_hover_text(note_text);
+                    }
                 });
             }
 
@@ -3515,6 +3634,9 @@ impl ReplayApp {
                 }
                 if mini_icon_button(ui, MiniIcon::External, "Открыть в плеере Windows").clicked() {
                     external_now = true;
+                }
+                if mini_icon_button(ui, MiniIcon::Edit, "Переименовать клип / заметка").clicked() {
+                    edit_now = true;
                 }
 
                 let copy_lbl = if is_copied { "Скопировано!" } else { "Копировать" };
@@ -4214,6 +4336,10 @@ impl ReplayApp {
             if let Some(clip) = self.active_preview.as_ref().map(|a| a.clip.clone()) {
                 self.start_trim_job(clip, tin, tout, replace_original);
             }
+        } else if edit_now {
+            if let Some(clip) = self.active_preview.as_ref().map(|a| a.clip.clone()) {
+                self.open_clip_edit_modal(clip, true);
+            }
         } else if open_compress_now {
             if let Some((clip, trim_range)) = self.active_preview.as_ref().map(|a| {
                 let tr = if a.trim_enabled {
@@ -4656,6 +4782,40 @@ impl ReplayApp {
                         );
                     });
 
+                // Output mode: Save as New vs Replace Original (same safe UX as Trim)
+                if active_compress_progress.is_none() && modal.finished_output.is_none() {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Сохранение")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            segmented_container(ui, |ui| {
+                                if segment_pill(ui, modal.replace_original, "Заменить оригинал")
+                                    .on_hover_text(
+                                        "Атомарно заменит исходный файл после успешного сжатия (при ошибке оригинал не пострадает)",
+                                    )
+                                    .clicked()
+                                {
+                                    modal.replace_original = true;
+                                    modal.confirm_replace_original = false;
+                                    modal.finished_output = None;
+                                }
+                                if segment_pill(ui, !modal.replace_original, "Сохранить как новый")
+                                    .on_hover_text("Сохранит рядом файл *_compressed.mp4")
+                                    .clicked()
+                                {
+                                    modal.replace_original = false;
+                                    modal.confirm_replace_original = false;
+                                    modal.finished_output = None;
+                                }
+                            });
+                        });
+                    });
+                }
+
                 // Error banner (if any)
                 if let Some(ref err) = modal.error {
                     ui.add_space(8.0);
@@ -4773,28 +4933,69 @@ impl ReplayApp {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let go_btn = egui::Button::new(
-                                RichText::new("Сжать")
-                                    .family(semibold_family())
-                                    .size(12.5)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(ACCENT_BRAND)
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(108.0, 30.0));
-                            if ui.add_enabled(!any_job_busy, go_btn).clicked() {
-                                start_compress = true;
-                            }
+                            if modal.replace_original && modal.confirm_replace_original {
+                                let no_btn = egui::Button::new(
+                                    RichText::new("Нет").size(12.0).color(TEXT_SECONDARY),
+                                )
+                                .fill(BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(62.0, 30.0));
+                                if ui.add(no_btn).clicked() {
+                                    modal.confirm_replace_original = false;
+                                }
 
-                            let close_btn = egui::Button::new(
-                                RichText::new("Закрыть").size(12.0).color(TEXT_SECONDARY),
-                            )
-                            .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(82.0, 30.0));
-                            if ui.add(close_btn).clicked() {
-                                close_modal = true;
+                                let yes_btn = egui::Button::new(
+                                    RichText::new("Да, заменить")
+                                        .family(semibold_family())
+                                        .size(12.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_RED)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(112.0, 30.0));
+                                if ui.add_enabled(!any_job_busy, yes_btn).clicked() {
+                                    start_compress = true;
+                                }
+
+                                ui.label(
+                                    RichText::new("Заменить исходный файл?")
+                                        .size(11.5)
+                                        .color(ACCENT_AMBER),
+                                );
+                            } else {
+                                let go_label = if modal.replace_original {
+                                    "Сжать и заменить"
+                                } else {
+                                    "Сжать"
+                                };
+                                let go_btn = egui::Button::new(
+                                    RichText::new(go_label)
+                                        .family(semibold_family())
+                                        .size(12.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_BRAND)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(if modal.replace_original { 142.0 } else { 108.0 }, 30.0));
+                                if ui.add_enabled(!any_job_busy, go_btn).clicked() {
+                                    if modal.replace_original {
+                                        modal.confirm_replace_original = true;
+                                    } else {
+                                        start_compress = true;
+                                    }
+                                }
+
+                                let close_btn = egui::Button::new(
+                                    RichText::new("Закрыть").size(12.0).color(TEXT_SECONDARY),
+                                )
+                                .fill(BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(82.0, 30.0));
+                                if ui.add(close_btn).clicked() {
+                                    close_modal = true;
+                                }
                             }
                         });
                     });
@@ -4817,6 +5018,266 @@ impl ReplayApp {
         }
         if close_modal {
             self.compress_modal = None;
+        }
+    }
+
+    fn open_clip_edit_modal(&mut self, clip: LibraryClip, reopen_preview: bool) {
+        let stem = clip
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                clip.filename
+                    .strip_suffix(".mp4")
+                    .unwrap_or(&clip.filename)
+                    .to_string()
+            });
+        let note_input = self
+            .clip_notes
+            .get(&clip.path)
+            .unwrap_or_default()
+            .to_string();
+        self.clip_edit_modal = Some(ClipEditModalState {
+            clip,
+            reopen_preview,
+            name_input: stem,
+            note_input,
+            error: None,
+            focus_requested: true,
+        });
+    }
+
+    fn commit_clip_edit(&mut self) {
+        let Some(ref modal) = self.clip_edit_modal else {
+            return;
+        };
+        let old_path = modal.clip.path.clone();
+        let reopen_preview = modal.reopen_preview;
+        let name_input = modal.name_input.clone();
+        let note_input = modal.note_input.clone();
+
+        let new_filename = match validate_clip_rename(&name_input) {
+            Ok(name) => name,
+            Err(err) => {
+                if let Some(ref mut m) = self.clip_edit_modal {
+                    m.error = Some(err);
+                }
+                return;
+            }
+        };
+
+        let parent = old_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.active_config.resolved_output_dir());
+        let new_path = parent.join(&new_filename);
+        let renamed = new_path != old_path;
+
+        if renamed {
+            let same_case_insensitive = new_path
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&old_path.to_string_lossy());
+            if !same_case_insensitive && new_path.exists() {
+                if let Some(ref mut m) = self.clip_edit_modal {
+                    m.error = Some("Файл с таким именем уже существует в этой папке".to_string());
+                }
+                return;
+            }
+
+            // Close active preview first so IMFSourceReader releases the Windows file lock!
+            let was_open = self
+                .active_preview
+                .as_ref()
+                .is_some_and(|p| p.clip.path == old_path);
+            if was_open {
+                self.close_preview();
+            }
+
+            if let Err(err) = std::fs::rename(&old_path, &new_path) {
+                warn!(
+                    old = %old_path.display(),
+                    new = %new_path.display(),
+                    error = %err,
+                    "Failed to rename clip file"
+                );
+                if let Some(ref mut m) = self.clip_edit_modal {
+                    m.error = Some(format!("Не удалось переименовать файл: {err}"));
+                }
+                return;
+            }
+
+            if let Some(tex) = self.thumb_textures.remove(&old_path) {
+                self.thumb_textures.insert(new_path.clone(), tex);
+            }
+            self.clip_meta_cache
+                .retain(|(p, _, _), _| p != &old_path && p != &new_path);
+            self.clip_notes.rename_key(&old_path, &new_path);
+        }
+
+        let final_path = if renamed { new_path } else { old_path };
+        self.clip_notes.set(&final_path, &note_input);
+        self.clip_edit_modal = None;
+        self.refresh_library();
+
+        if renamed && reopen_preview {
+            if let Some(updated) = self
+                .library_clips
+                .iter()
+                .find(|c| c.path == final_path)
+                .cloned()
+            {
+                self.open_preview(updated);
+            }
+        }
+
+        if renamed {
+            self.set_feedback(format!("Клип переименован в {new_filename}"), false);
+        } else if !note_input.trim().is_empty() {
+            self.set_feedback("Заметка к клипу сохранена", false);
+        } else {
+            self.set_feedback("Заметка удалена", false);
+        }
+    }
+
+    fn render_clip_edit_modal(&mut self, ctx: &egui::Context) {
+        if self.clip_edit_modal.is_none() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.clip_edit_modal = None;
+            return;
+        }
+
+        let mut close_modal = false;
+        let mut commit_now = false;
+
+        egui::Window::new("Переименовать / заметка")
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(420.0)
+            .max_width(420.0)
+            .frame(
+                Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_HOVER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                let Some(ref mut modal) = self.clip_edit_modal else {
+                    return;
+                };
+
+                ui.label(
+                    RichText::new("Имя файла (расширение .mp4 сохранится автоматически)")
+                        .family(semibold_family())
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let name_resp = ui.add(
+                        egui::TextEdit::singleline(&mut modal.name_input)
+                            .desired_width(ui.available_width() - 42.0)
+                            .hint_text("Например: 1v4 клатч на Mirage"),
+                    );
+                    if modal.focus_requested {
+                        name_resp.request_focus();
+                        modal.focus_requested = false;
+                    }
+                    if name_resp.changed() {
+                        modal.error = None;
+                    }
+                    if name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        commit_now = true;
+                    }
+                    ui.label(
+                        RichText::new(".mp4")
+                            .monospace()
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(10.0);
+
+                ui.label(
+                    RichText::new("Короткая заметка (участвует в поиске)")
+                        .family(semibold_family())
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(4.0);
+                let note_resp = ui.add(
+                    egui::TextEdit::singleline(&mut modal.note_input)
+                        .desired_width(ui.available_width())
+                        .char_limit(240)
+                        .hint_text("Например: эйс с AWP, момент с тиммейтом..."),
+                );
+                if note_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    commit_now = true;
+                }
+
+                if let Some(ref err) = modal.error {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(err)
+                            .size(11.5)
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    );
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if !modal.note_input.trim().is_empty() {
+                        let clear_btn = egui::Button::new(
+                            RichText::new("Очистить заметку")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .fill(BG_SUBBAR)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(0.0, 28.0));
+                        if ui.add(clear_btn).clicked() {
+                            modal.note_input.clear();
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let save_btn = egui::Button::new(
+                            RichText::new("Сохранить")
+                                .family(semibold_family())
+                                .size(12.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_BRAND)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(104.0, 30.0));
+                        if ui.add(save_btn).clicked() {
+                            commit_now = true;
+                        }
+
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Отмена").size(12.0).color(TEXT_SECONDARY),
+                        )
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(78.0, 30.0));
+                        if ui.add(cancel_btn).clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+            });
+
+        if commit_now {
+            self.commit_clip_edit();
+        } else if close_modal {
+            self.clip_edit_modal = None;
         }
     }
 }
@@ -6501,6 +6962,7 @@ fn sidebar_filter_row(
 enum ClipCardAction {
     None,
     OpenPreview,
+    Edit,
     Compress,
     Copy,
     Reveal,
@@ -6556,6 +7018,7 @@ fn preview_toolbar_button(
 fn render_clip_card(
     ui: &mut egui::Ui,
     clip: &LibraryClip,
+    note: Option<&str>,
     card_w: f32,
     thumb_tex: Option<&egui::TextureHandle>,
     is_copied: bool,
@@ -6675,7 +7138,7 @@ fn render_clip_card(
                 action = ClipCardAction::OpenPreview;
             }
 
-            // Card footer (strictly 1-line title + 1-line date/resolution; actions shown on hover)
+            // Card footer (1-line title + 1-line date/resolution + optional 1-line note; actions on hover)
             Frame::new()
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -6684,7 +7147,7 @@ fn render_clip_card(
                     ui.set_max_width(inner_w);
                     let show_actions = hovered || is_copied;
                     let text_budget = if show_actions {
-                        (inner_w - 114.0).max(40.0)
+                        (inner_w - 142.0).max(40.0)
                     } else {
                         inner_w
                     };
@@ -6753,9 +7216,35 @@ fn render_clip_card(
                                 {
                                     action = ClipCardAction::Copy;
                                 }
+                                if mini_icon_button(
+                                    ui,
+                                    MiniIcon::Edit,
+                                    "Переименовать / заметка",
+                                )
+                                .clicked()
+                                {
+                                    action = ClipCardAction::Edit;
+                                }
                             });
                         }
                     });
+
+                    if let Some(note_text) = note {
+                        ui.add_space(2.0);
+                        let note_chars = (inner_w / 6.2).max(12.0) as usize;
+                        let note_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate_chars(note_text, note_chars))
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(208, 213, 224)),
+                            )
+                            .truncate()
+                            .sense(Sense::click()),
+                        );
+                        if note_resp.on_hover_text(note_text).clicked() {
+                            action = ClipCardAction::Edit;
+                        }
+                    }
                 });
         })
         .response;

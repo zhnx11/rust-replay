@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod clip_notes;
 pub mod config;
 pub mod packet;
 pub mod ring_buffer;
 pub mod telemetry;
 
+pub use clip_notes::{ClipNotesStore, validate_clip_rename};
 pub use config::{
     AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
     EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode, RateControlMode,

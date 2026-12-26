@@ -64,6 +64,7 @@ struct CliArgs {
     test_save_after: Option<Duration>,
     test_preview_path: Option<PathBuf>,
     test_compress_path: Option<PathBuf>,
+    test_svtav1_path: Option<PathBuf>,
     test_double_save: bool,
     test_simulate_reinit_secs: Option<f64>,
     buffer_secs_override: Option<u32>,
@@ -90,6 +91,7 @@ impl CliArgs {
         let mut test_save_after: Option<Duration> = None;
         let mut test_preview_path: Option<PathBuf> = None;
         let mut test_compress_path: Option<PathBuf> = None;
+        let mut test_svtav1_path: Option<PathBuf> = None;
         let mut test_double_save = false;
         let mut test_simulate_reinit_secs: Option<f64> = None;
         let mut buffer_secs_override: Option<u32> = None;
@@ -138,6 +140,12 @@ impl CliArgs {
                         .next()
                         .context("--test-compress requires a path to an .mp4 clip")?;
                     test_compress_path = Some(PathBuf::from(val));
+                }
+                "--test-svtav1" => {
+                    let val = args
+                        .next()
+                        .context("--test-svtav1 requires a path to an .mp4 clip")?;
+                    test_svtav1_path = Some(PathBuf::from(val));
                 }
                 "--buffer-secs" => {
                     let val = args
@@ -316,6 +324,7 @@ impl CliArgs {
             test_save_after,
             test_preview_path,
             test_compress_path,
+            test_svtav1_path,
             test_double_save,
             test_simulate_reinit_secs,
             buffer_secs_override,
@@ -660,7 +669,8 @@ fn main() -> Result<()> {
     let cli = CliArgs::parse()?;
     let headless_test = cli.test_save_after.is_some()
         || cli.test_preview_path.is_some()
-        || cli.test_compress_path.is_some();
+        || cli.test_compress_path.is_some()
+        || cli.test_svtav1_path.is_some();
 
     // Prevent duplicate background GUI instances from conflicting over DXGI/GPU and global hotkeys.
     // When relaunched right after self-update (`--relaunch`), wait up to 5 seconds for the previous
@@ -706,6 +716,10 @@ fn main() -> Result<()> {
 
     if let Some(compress_path) = cli.test_compress_path {
         return run_headless_compress_benchmark(&compress_path);
+    }
+
+    if let Some(svtav1_path) = cli.test_svtav1_path {
+        return run_headless_svtav1_and_sync_test(&svtav1_path);
     }
 
     let (mut config, config_path) = AppConfig::load_or_default();
@@ -1309,6 +1323,129 @@ fn run_headless_compress_benchmark(path: &std::path::Path) -> Result<()> {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     info!("Headless offline compression benchmark completed cleanly.");
+    Ok(())
+}
+
+fn run_headless_svtav1_and_sync_test(path: &std::path::Path) -> Result<()> {
+    use std::sync::atomic::AtomicU32;
+    use replay_media::{
+        AudioMixSettings, CompressBackend, CompressMode, CompressRequest, PreviewFramePayload,
+        VideoPreviewPlayer, compress_clip, compute_compress_plan, peek_mp4_metadata,
+    };
+
+    if !path.exists() {
+        bail!("Clip not found for --test-svtav1: {}", path.display());
+    }
+    let meta = peek_mp4_metadata(path)
+        .with_context(|| format!("Cannot parse MP4 metadata for {}", path.display()))?;
+    let has_audio = meta.audio_track_count > 0;
+    let clip_dur = meta.duration_secs.max(1.0);
+    let in_secs: Option<f64> = if clip_dur > 8.0 { Some(1.5) } else { None };
+    let out_secs: Option<f64> = if clip_dur > 8.0 { Some(7.5) } else { None };
+    let eff_dur = match (in_secs, out_secs) {
+        (Some(i), Some(o)) => (o - i).max(1.0),
+        _ => clip_dur,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("rust-replay-v048-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    let measure_av_drift = |clip: &std::path::Path, label: &str| -> Result<()> {
+        let player = VideoPreviewPlayer::open_with_options(
+            clip.to_path_buf(),
+            0.0,
+            false,
+            false,
+            Arc::new(|| {}),
+        );
+        let start = Instant::now();
+        let max_wait = Duration::from_secs(5);
+        while start.elapsed() < max_wait {
+            let snap = player.snapshot();
+            if let Some(frame) = player.drain_latest_frame(snap.position_secs, snap.playing) {
+                if let PreviewFramePayload::CpuRgba(buf) = frame.payload {
+                    player.recycle_buffer(buf);
+                }
+            }
+            if snap.finished || snap.error.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let perf = player.perf_report();
+        info!(
+            backend = label,
+            av_drift_avg_ms = format_args!("{:+.1}", perf.av_drift_avg_ms),
+            av_drift_max_abs_ms = format_args!("{:.1}", perf.av_drift_max_abs_ms),
+            av_drift_samples = perf.av_drift_samples,
+            "Compressed clip A/V sync measurement"
+        );
+        Ok(())
+    };
+
+    // 1. GPU zero-copy compressed clip (with Trim In/Out if clip > 8s)
+    let gpu_dst = tmp_dir.join("v048_gpu.mp4");
+    let plan_gpu = compute_compress_plan(eff_dur, meta.width, meta.height, has_audio, CompressMode::Quality(85));
+    let t0 = Instant::now();
+    let res_gpu = compress_clip(
+        &CompressRequest {
+            src_path: path.to_path_buf(),
+            dst_path: gpu_dst.clone(),
+            in_secs,
+            out_secs,
+            plan: plan_gpu,
+            audio_mix: AudioMixSettings::default(),
+            backend: CompressBackend::HardwareGpu,
+        },
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|| {}),
+    )?;
+    let gpu_meta = peek_mp4_metadata(&gpu_dst);
+    info!(
+        elapsed_s = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
+        size_mb = format_args!("{:.2}", res_gpu.size_bytes as f64 / (1024.0 * 1024.0)),
+        out_dur = format_args!("{:.2}s", gpu_meta.as_ref().map(|m| m.duration_secs).unwrap_or(0.0)),
+        audio_tracks = gpu_meta.as_ref().map(|m| m.audio_track_count).unwrap_or(0),
+        "v0.4.8 GPU zero-copy compress check OK"
+    );
+    measure_av_drift(&gpu_dst, "gpu-zero-copy")?;
+    let _ = std::fs::remove_file(&gpu_dst);
+
+    // 2. ffmpeg SVT-AV1 compressed clip (85% quality, exact repro settings)
+    let svt_dst = tmp_dir.join("v048_svtav1.mp4");
+    let plan_svt = compute_compress_plan(eff_dur, 1280, 720, has_audio, CompressMode::Quality(85));
+    let t1 = Instant::now();
+    let res_svt = compress_clip(
+        &CompressRequest {
+            src_path: path.to_path_buf(),
+            dst_path: svt_dst.clone(),
+            in_secs,
+            out_secs,
+            plan: plan_svt,
+            audio_mix: AudioMixSettings::default(),
+            backend: CompressBackend::FfmpegSvtAv1,
+        },
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|| {}),
+    )?;
+    let svt_meta = peek_mp4_metadata(&svt_dst);
+    info!(
+        elapsed_s = format_args!("{:.2}", t1.elapsed().as_secs_f64()),
+        size_mb = format_args!("{:.2}", res_svt.size_bytes as f64 / (1024.0 * 1024.0)),
+        out_res = format_args!(
+            "{}x{}",
+            svt_meta.as_ref().map(|m| m.width).unwrap_or(0),
+            svt_meta.as_ref().map(|m| m.height).unwrap_or(0)
+        ),
+        out_dur = format_args!("{:.2}s", svt_meta.as_ref().map(|m| m.duration_secs).unwrap_or(0.0)),
+        audio_tracks = svt_meta.as_ref().map(|m| m.audio_track_count).unwrap_or(0),
+        "v0.4.8 ffmpeg SVT-AV1 compress check OK"
+    );
+    measure_av_drift(&svt_dst, "ffmpeg-svtav1")?;
+    let _ = std::fs::remove_file(&svt_dst);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
 

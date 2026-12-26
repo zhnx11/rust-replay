@@ -1,9 +1,9 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::mem::ManuallyDrop;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -666,7 +666,15 @@ pub fn compress_clip(
     };
 
     if req.dst_path.exists() {
-        let _ = std::fs::remove_file(&req.dst_path);
+        if let Err(err) = std::fs::remove_file(&req.dst_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "Не удалось заменить исходный файл {} (возможно, он открыт другой программой)",
+                    req.dst_path.display()
+                )
+            });
+        }
     }
     if let Err(err) = std::fs::rename(&tmp_path, &req.dst_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -735,7 +743,10 @@ pub fn compress_clip_legacy_for_benchmark(
     if req.dst_path.exists() {
         let _ = std::fs::remove_file(&req.dst_path);
     }
-    std::fs::rename(&tmp_path, &req.dst_path)?;
+    if let Err(err) = std::fs::rename(&tmp_path, &req.dst_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     let size_bytes = std::fs::metadata(&req.dst_path).map(|m| m.len()).unwrap_or(0);
     Ok(ClipOpResult {
         output_path: req.dst_path.clone(),
@@ -1738,9 +1749,69 @@ fn read_attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
     Some(text)
 }
 
-/// Decodes 1 or 2 audio streams from `src_path` in `[in_hns, out_hns]` into a single mixed
-/// 48 kHz stereo `Vec<i16>` buffer using `AudioMixSettings` (Game + Mic gains & Mic mute).
-/// Returns `Ok(None)` if the clip has no audio or all tracks are muted.
+/// Decoded and mixed 48 kHz stereo PCM-16 audio anchored to its exact source timestamp `start_hns`
+/// (with internal timestamp gaps > 5 ms filled with silence and overlaps trimmed).
+struct MixedAudioTrack {
+    start_hns: i64,
+    pcm: Vec<i16>,
+}
+
+#[inline]
+fn hns_to_audio_frames(hns: i64) -> usize {
+    if hns <= 0 {
+        return 0;
+    }
+    (((hns as f64) / 10_000_000.0) * (OFFLINE_AUDIO_RATE as f64)).round() as usize
+}
+
+#[inline]
+fn audio_frames_to_hns(frames: usize) -> i64 {
+    ((frames as i128 * 10_000_000i128) / (OFFLINE_AUDIO_RATE as i128)) as i64
+}
+
+/// Aligns a decoded `MixedAudioTrack` to the exact `video_origin_hns` (timestamp of the very first
+/// encoded video frame normalized to `pts = 0`) so video and audio start at the identical instant:
+/// - If audio starts later than video (`audio.start_hns > video_origin_hns`), prepends exact silence.
+/// - If audio starts earlier than video (`audio.start_hns < video_origin_hns`), trims leading samples.
+/// - Optionally caps trailing audio to `max_duration_hns` so audio never runs far past video.
+fn align_audio_pcm_to_video_origin(
+    audio: MixedAudioTrack,
+    video_origin_hns: i64,
+    max_duration_hns: Option<i64>,
+) -> Vec<i16> {
+    if audio.pcm.is_empty() {
+        return Vec::new();
+    }
+    let delta_hns = audio.start_hns - video_origin_hns;
+    let mut aligned = if delta_hns > 0 {
+        // Guard against absurd/corrupted metadata gaps (> 30 s).
+        let pad_frames = hns_to_audio_frames(delta_hns.min(300_000_000));
+        let pad_samples = pad_frames * OFFLINE_AUDIO_CHANNELS;
+        let mut out = Vec::with_capacity(pad_samples + audio.pcm.len());
+        out.resize(pad_samples, 0i16);
+        out.extend_from_slice(&audio.pcm);
+        out
+    } else if delta_hns < 0 {
+        let trim_frames = hns_to_audio_frames(-delta_hns);
+        let trim_samples = (trim_frames * OFFLINE_AUDIO_CHANNELS).min(audio.pcm.len());
+        audio.pcm[trim_samples..].to_vec()
+    } else {
+        audio.pcm
+    };
+
+    if let Some(max_dur) = max_duration_hns {
+        let max_samples = hns_to_audio_frames(max_dur.max(0)) * OFFLINE_AUDIO_CHANNELS;
+        if aligned.len() > max_samples {
+            aligned.truncate(max_samples);
+        }
+    }
+    aligned
+}
+
+/// Decodes 1 or 2 audio streams from `src_path` in `[in_hns, out_hns]` into a timestamp-anchored
+/// 48 kHz stereo `MixedAudioTrack` using `AudioMixSettings` (Game + Mic gains & Mic mute).
+/// Preserves exact sample timing across leading offsets and mid-stream gaps so audio never leads
+/// video after re-encoding. Returns `Ok(None)` if the clip has no audio or all tracks are muted.
 fn decode_and_mix_audio_pcm16(
     src_path: &Path,
     in_hns: i64,
@@ -1748,7 +1819,7 @@ fn decode_and_mix_audio_pcm16(
     mix: AudioMixSettings,
     cancel: &AtomicBool,
     extra_cancel: Option<&AtomicBool>,
-) -> Result<Option<Vec<i16>>> {
+) -> Result<Option<MixedAudioTrack>> {
     let is_cancelled = || {
         cancel.load(Ordering::Relaxed)
             || extra_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -1816,11 +1887,15 @@ fn decode_and_mix_audio_pcm16(
         let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) };
     }
 
+    // Tolerance for small AAC frame rounding jitter before inserting silence / trimming overlap.
+    const GAP_TOLERANCE_HNS: i64 = 50_000; // 5 ms
+
     // Fast 1-track streaming path: encode Float32 -> PCM16 directly without allocating an
     // intermediate full-clip `Vec<f32>` (~66% less peak RAM for single-track clips).
     if active_tracks.len() == 1 {
         let (target_id, gain) = active_tracks[0];
         let mut mixed_i16: Vec<i16> = Vec::with_capacity(48_000 * 2 * 10);
+        let mut track_start_hns: Option<i64> = None;
         loop {
             if is_cancelled() {
                 bail!("Сжатие отменено");
@@ -1856,21 +1931,17 @@ fn decode_and_mix_audio_pcm16(
             if !ptr.is_null() && len >= 4 {
                 let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
                 let total_frames = (raw.len() / 4) / OFFLINE_AUDIO_CHANNELS;
-                let sample_end_hns =
-                    ts_hns + ((total_frames as i64) * 10_000_000) / (OFFLINE_AUDIO_RATE as i64);
+                let sample_end_hns = ts_hns + audio_frames_to_hns(total_frames);
                 if sample_end_hns > in_hns {
-                    let skip_frames = if ts_hns < in_hns {
-                        (((in_hns - ts_hns) as f64 / 10_000_000.0) * OFFLINE_AUDIO_RATE as f64)
-                            .round() as usize
+                    let mut skip_frames = if ts_hns < in_hns {
+                        hns_to_audio_frames(in_hns - ts_hns)
                     } else {
                         0
                     }
                     .min(total_frames);
                     let max_frames = if let Some(end) = out_hns {
                         if sample_end_hns > end {
-                            (((end - ts_hns).max(0) as f64 / 10_000_000.0)
-                                * OFFLINE_AUDIO_RATE as f64)
-                                .round() as usize
+                            hns_to_audio_frames((end - ts_hns).max(0))
                         } else {
                             total_frames
                         }
@@ -1880,18 +1951,33 @@ fn decode_and_mix_audio_pcm16(
                     .min(total_frames);
 
                     if max_frames > skip_frames {
-                        let start_byte = skip_frames * OFFLINE_AUDIO_CHANNELS * 4;
-                        let end_byte = max_frames * OFFLINE_AUDIO_CHANNELS * 4;
-                        for chunk in raw[start_byte..end_byte].chunks_exact(4) {
-                            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                            let sum = if v.is_finite() { v * gain } else { 0.0 };
-                            let clamped = if sum.abs() > 0.95 {
-                                sum.signum() * (0.95 + 0.05 * ((sum.abs() - 0.95) * 4.0).tanh())
-                            } else {
-                                sum
+                        let chunk_start_hns = ts_hns + audio_frames_to_hns(skip_frames);
+                        let origin = *track_start_hns.get_or_insert(chunk_start_hns);
+                        let cur_frames = mixed_i16.len() / OFFLINE_AUDIO_CHANNELS;
+                        let expected_hns = origin + audio_frames_to_hns(cur_frames);
+                        let drift_hns = chunk_start_hns - expected_hns;
+                        if drift_hns > GAP_TOLERANCE_HNS {
+                            let pad_frames = hns_to_audio_frames(drift_hns.min(100_000_000));
+                            mixed_i16.resize(mixed_i16.len() + pad_frames * OFFLINE_AUDIO_CHANNELS, 0);
+                        } else if drift_hns < -GAP_TOLERANCE_HNS {
+                            let overlap_frames = hns_to_audio_frames(-drift_hns);
+                            skip_frames = skip_frames.saturating_add(overlap_frames).min(max_frames);
+                        }
+
+                        if max_frames > skip_frames {
+                            let start_byte = skip_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                            let end_byte = max_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                            for chunk in raw[start_byte..end_byte].chunks_exact(4) {
+                                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                                let sum = if v.is_finite() { v * gain } else { 0.0 };
+                                let clamped = if sum.abs() > 0.95 {
+                                    sum.signum() * (0.95 + 0.05 * ((sum.abs() - 0.95) * 4.0).tanh())
+                                } else {
+                                    sum
+                                }
+                                .clamp(-1.0, 1.0);
+                                mixed_i16.push((clamped * 32767.0).round() as i16);
                             }
-                            .clamp(-1.0, 1.0);
-                            mixed_i16.push((clamped * 32767.0).round() as i16);
                         }
                     }
                 }
@@ -1904,11 +1990,15 @@ fn decode_and_mix_audio_pcm16(
         return Ok(if mixed_i16.is_empty() {
             None
         } else {
-            Some(mixed_i16)
+            Some(MixedAudioTrack {
+                start_hns: track_start_hns.unwrap_or(in_hns),
+                pcm: mixed_i16,
+            })
         });
     }
 
     let mut tracks_f32: Vec<Vec<f32>> = vec![Vec::with_capacity(48_000 * 2 * 10); active_tracks.len()];
+    let mut track_starts_hns: Vec<Option<i64>> = vec![None; active_tracks.len()];
     let mut tracks_done: Vec<bool> = vec![false; active_tracks.len()];
 
     loop {
@@ -1954,20 +2044,17 @@ fn decode_and_mix_audio_pcm16(
         if !ptr.is_null() && len >= 4 {
             let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
             let total_frames = (raw.len() / 4) / OFFLINE_AUDIO_CHANNELS;
-            let sample_end_hns =
-                ts_hns + ((total_frames as i64) * 10_000_000) / (OFFLINE_AUDIO_RATE as i64);
+            let sample_end_hns = ts_hns + audio_frames_to_hns(total_frames);
             if sample_end_hns > in_hns {
-                let skip_frames = if ts_hns < in_hns {
-                    (((in_hns - ts_hns) as f64 / 10_000_000.0) * OFFLINE_AUDIO_RATE as f64).round()
-                        as usize
+                let mut skip_frames = if ts_hns < in_hns {
+                    hns_to_audio_frames(in_hns - ts_hns)
                 } else {
                     0
                 }
                 .min(total_frames);
                 let max_frames = if let Some(end) = out_hns {
                     if sample_end_hns > end {
-                        (((end - ts_hns).max(0) as f64 / 10_000_000.0) * OFFLINE_AUDIO_RATE as f64)
-                            .round() as usize
+                        hns_to_audio_frames((end - ts_hns).max(0))
                     } else {
                         total_frames
                     }
@@ -1977,12 +2064,27 @@ fn decode_and_mix_audio_pcm16(
                 .min(total_frames);
 
                 if max_frames > skip_frames {
-                    let start_byte = skip_frames * OFFLINE_AUDIO_CHANNELS * 4;
-                    let end_byte = max_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                    let chunk_start_hns = ts_hns + audio_frames_to_hns(skip_frames);
+                    let origin = *track_starts_hns[pos].get_or_insert(chunk_start_hns);
                     let dst = &mut tracks_f32[pos];
-                    for chunk in raw[start_byte..end_byte].chunks_exact(4) {
-                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        dst.push(if v.is_finite() { v } else { 0.0 });
+                    let cur_frames = dst.len() / OFFLINE_AUDIO_CHANNELS;
+                    let expected_hns = origin + audio_frames_to_hns(cur_frames);
+                    let drift_hns = chunk_start_hns - expected_hns;
+                    if drift_hns > GAP_TOLERANCE_HNS {
+                        let pad_frames = hns_to_audio_frames(drift_hns.min(100_000_000));
+                        dst.resize(dst.len() + pad_frames * OFFLINE_AUDIO_CHANNELS, 0.0);
+                    } else if drift_hns < -GAP_TOLERANCE_HNS {
+                        let overlap_frames = hns_to_audio_frames(-drift_hns);
+                        skip_frames = skip_frames.saturating_add(overlap_frames).min(max_frames);
+                    }
+
+                    if max_frames > skip_frames {
+                        let start_byte = skip_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                        let end_byte = max_frames * OFFLINE_AUDIO_CHANNELS * 4;
+                        for chunk in raw[start_byte..end_byte].chunks_exact(4) {
+                            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            dst.push(if v.is_finite() { v } else { 0.0 });
+                        }
                     }
                 }
             }
@@ -1994,7 +2096,22 @@ fn decode_and_mix_audio_pcm16(
 
     drop(reader);
 
-    let max_samples = tracks_f32.iter().map(|v| v.len()).max().unwrap_or(0);
+    let Some(common_start_hns) = track_starts_hns.iter().copied().flatten().min() else {
+        return Ok(None);
+    };
+    let track_sample_offsets: Vec<usize> = track_starts_hns
+        .iter()
+        .map(|s| {
+            let delta = s.unwrap_or(common_start_hns).saturating_sub(common_start_hns);
+            hns_to_audio_frames(delta.min(300_000_000)) * OFFLINE_AUDIO_CHANNELS
+        })
+        .collect();
+    let max_samples = tracks_f32
+        .iter()
+        .enumerate()
+        .map(|(idx, v)| track_sample_offsets[idx] + v.len())
+        .max()
+        .unwrap_or(0);
     if max_samples == 0 {
         return Ok(None);
     }
@@ -2003,8 +2120,11 @@ fn decode_and_mix_audio_pcm16(
     for i in 0..max_samples {
         let mut sum = 0.0f32;
         for (t_idx, &(_, gain)) in active_tracks.iter().enumerate() {
-            if let Some(&s) = tracks_f32[t_idx].get(i) {
-                sum += s * gain;
+            let off = track_sample_offsets[t_idx];
+            if i >= off {
+                if let Some(&s) = tracks_f32[t_idx].get(i - off) {
+                    sum += s * gain;
+                }
             }
         }
         // Soft limiter prevents harsh digital clipping when game + mic peak together.
@@ -2017,7 +2137,10 @@ fn decode_and_mix_audio_pcm16(
         mixed_i16.push((clamped * 32767.0).round() as i16);
     }
 
-    Ok(Some(mixed_i16))
+    Ok(Some(MixedAudioTrack {
+        start_hns: common_start_hns,
+        pcm: mixed_i16,
+    }))
 }
 
 fn write_compressed_video_packet(
@@ -2181,10 +2304,10 @@ fn compress_clip_gpu_zero_copy_pass(
 
     struct AudioJoinGuard {
         cancel: Arc<AtomicBool>,
-        handle: Option<thread::JoinHandle<Result<Option<Vec<i16>>>>>,
+        handle: Option<thread::JoinHandle<Result<Option<MixedAudioTrack>>>>,
     }
     impl AudioJoinGuard {
-        fn join_into(&mut self) -> Option<Vec<i16>> {
+        fn join_into(&mut self) -> Option<MixedAudioTrack> {
             self.handle
                 .take()
                 .and_then(|h| h.join().ok())
@@ -2213,8 +2336,10 @@ fn compress_clip_gpu_zero_copy_pass(
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
     let in_flight = Arc::new(AtomicU64::new(0));
     let enc_done = Arc::new(AtomicBool::new(false));
+    let video_origin_hns = Arc::new(AtomicI64::new(i64::MIN));
     let enc_in_flight = Arc::clone(&in_flight);
     let enc_done_flag = Arc::clone(&enc_done);
+    let enc_video_origin = Arc::clone(&video_origin_hns);
     let enc_audio_cancel = Arc::clone(&audio_cancel);
     let enc_dxgi = SendDxgiMgr(scaler.dxgi_manager.clone());
     let enc_tmp_path = tmp_path.to_path_buf();
@@ -2259,6 +2384,8 @@ fn compress_clip_gpu_zero_copy_pass(
             let mut pre_writer_pkts: Vec<OfflineEncodedPacket> = Vec::new();
             let mut batch_pkts: Vec<OfflineEncodedPacket> = Vec::with_capacity(8);
             let mut total_pkts_out: u64 = 0;
+            let mut first_out_vid_pts: Option<i64> = None;
+            let mut last_out_vid_end_hns: i64 = 0;
             let mut enc_time = Duration::ZERO;
             let mut mux_time = Duration::ZERO;
             let mut audio_join_time = Duration::ZERO;
@@ -2331,11 +2458,18 @@ fn compress_clip_gpu_zero_copy_pass(
 
                     open_writer_if_ready(mft, writer_opt, want_audio)?;
                     if let Some((ref writer, vid_idx, _)) = *writer_opt {
+                        let mut write_rebased = |mut p: OfflineEncodedPacket| -> Result<()> {
+                            let origin = *first_out_vid_pts.get_or_insert(p.pts_hns);
+                            p.pts_hns = (p.pts_hns - origin).max(0);
+                            last_out_vid_end_hns =
+                                last_out_vid_end_hns.max(p.pts_hns + p.dur_hns.max(1));
+                            write_compressed_video_packet(writer, vid_idx, &p)
+                        };
                         for p in pre_buf.drain(..) {
-                            write_compressed_video_packet(writer, vid_idx, &p)?;
+                            write_rebased(p)?;
                         }
                         for p in pkts.drain(..) {
-                            write_compressed_video_packet(writer, vid_idx, &p)?;
+                            write_rebased(p)?;
                         }
                     } else {
                         pre_buf.append(pkts);
@@ -2344,17 +2478,17 @@ fn compress_clip_gpu_zero_copy_pass(
                 };
 
             // Determine whether we will write audio (join audio thread only when muxing audio).
-            let mut audio_pcm_opt: Option<Vec<i16>> = None;
+            let mut audio_track_opt: Option<MixedAudioTrack> = None;
             let mut audio_joined = false;
 
             let ensure_audio_joined = |audio_guard: &mut AudioJoinGuard,
-                                       audio_pcm_opt: &mut Option<Vec<i16>>,
+                                       audio_track_opt: &mut Option<MixedAudioTrack>,
                                        audio_joined: &mut bool| {
                 if *audio_joined {
                     return;
                 }
                 *audio_joined = true;
-                *audio_pcm_opt = audio_guard.join_into();
+                *audio_track_opt = audio_guard.join_into();
             };
 
             while let Ok(job) = job_rx.recv() {
@@ -2367,10 +2501,10 @@ fn compress_clip_gpu_zero_copy_pass(
                 enc_time += t_e.elapsed();
                 if !batch_pkts.is_empty() && !audio_joined {
                     let t_aj = Instant::now();
-                    ensure_audio_joined(&mut audio_guard, &mut audio_pcm_opt, &mut audio_joined);
+                    ensure_audio_joined(&mut audio_guard, &mut audio_track_opt, &mut audio_joined);
                     audio_join_time += t_aj.elapsed();
                 }
-                let want_audio = audio_pcm_opt.is_some();
+                let want_audio = audio_track_opt.as_ref().is_some_and(|a| !a.pcm.is_empty());
                 let t_m = Instant::now();
                 flush_pkts(
                     &mft,
@@ -2387,9 +2521,9 @@ fn compress_clip_gpu_zero_copy_pass(
             }
 
             let t_aj = Instant::now();
-            ensure_audio_joined(&mut audio_guard, &mut audio_pcm_opt, &mut audio_joined);
+            ensure_audio_joined(&mut audio_guard, &mut audio_track_opt, &mut audio_joined);
             audio_join_time += t_aj.elapsed();
-            let want_audio = audio_pcm_opt.is_some();
+            let want_audio = audio_track_opt.as_ref().is_some_and(|a| !a.pcm.is_empty());
             batch_pkts.clear();
             let t_e = Instant::now();
             mft.drain(&mut batch_pkts)?;
@@ -2405,10 +2539,33 @@ fn compress_clip_gpu_zero_copy_pass(
             mux_time += t_m.elapsed();
 
             if let Some((writer, _, aud_idx_opt)) = writer_opt.take() {
-                if let (Some(aud_idx), Some(ref pcm)) = (aud_idx_opt, audio_pcm_opt) {
-                    let t_aw = Instant::now();
-                    write_mixed_audio_pcm16_to_writer(&writer, aud_idx, pcm)?;
-                    audio_write_time += t_aw.elapsed();
+                if let (Some(aud_idx), Some(audio_track)) = (aud_idx_opt, audio_track_opt.take()) {
+                    let raw_v_origin = enc_video_origin.load(Ordering::Acquire);
+                    let v_origin = if raw_v_origin == i64::MIN {
+                        in_hns
+                    } else {
+                        raw_v_origin
+                    };
+                    let delta_ms = (audio_track.start_hns - v_origin) as f64 / 10_000.0;
+                    let max_aud_hns = (last_out_vid_end_hns > 0)
+                        .then_some(last_out_vid_end_hns + 500_000);
+                    let aligned_pcm =
+                        align_audio_pcm_to_video_origin(audio_track, v_origin, max_aud_hns);
+                    debug!(
+                        video_origin_ms = format_args!("{:.1}", v_origin as f64 / 10_000.0),
+                        audio_delta_ms = format_args!("{:+.1}", delta_ms),
+                        aligned_audio_secs = format_args!(
+                            "{:.2}",
+                            (aligned_pcm.len() / OFFLINE_AUDIO_CHANNELS) as f64
+                                / OFFLINE_AUDIO_RATE as f64
+                        ),
+                        "Aligned offline GPU compressed audio to exact video origin"
+                    );
+                    if !aligned_pcm.is_empty() {
+                        let t_aw = Instant::now();
+                        write_mixed_audio_pcm16_to_writer(&writer, aud_idx, &aligned_pcm)?;
+                        audio_write_time += t_aw.elapsed();
+                    }
                 }
                 let t_fin = Instant::now();
                 unsafe {
@@ -2520,7 +2677,14 @@ fn compress_clip_gpu_zero_copy_pass(
                 thread::sleep(Duration::from_micros(250));
             }
 
-            let base = *base_pts_hns.get_or_insert(ts_hns);
+            let base = match base_pts_hns {
+                Some(b) => b,
+                None => {
+                    base_pts_hns = Some(ts_hns);
+                    video_origin_hns.store(ts_hns, Ordering::Release);
+                    ts_hns
+                }
+            };
             let mut rel_pts = (ts_hns - base).max(0);
             if rel_pts <= last_rel_hns {
                 rel_pts = last_rel_hns + 1;
@@ -2625,40 +2789,47 @@ fn compress_clip_ffmpeg_svtav1(
     let out_w = req.plan.out_width.max(320) & !1;
     let out_h = req.plan.out_height.max(240) & !1;
     let v_kbps = (req.plan.video_bitrate_bps / 1000).max(300);
-    let max_kbps = (v_kbps * 115 / 100).max(v_kbps + 50);
     let buf_kbps = v_kbps * 2;
     let fps = meta.as_ref().map(|m| m.fps).filter(|&f| f > 0).unwrap_or(60);
     let gop = (fps * 2).clamp(30, 180);
 
-    let mut cmd = Command::new(ffmpeg);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"]);
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+    ];
 
     if in_secs > 0.05 {
-        cmd.args(["-ss", &format!("{in_secs:.3}")]);
+        args.push("-ss".into());
+        args.push(format!("{in_secs:.3}"));
     }
-    cmd.arg("-i").arg(&req.src_path);
+    args.push("-i".into());
+    args.push(req.src_path.to_string_lossy().to_string());
     if req.out_secs.is_some() {
-        cmd.args(["-t", &format!("{span_secs:.3}")]);
+        args.push("-t".into());
+        args.push(format!("{span_secs:.3}"));
     }
 
-    cmd.args([
-        "-vf",
-        &format!("scale={out_w}:{out_h}:flags=lanczos"),
-        "-c:v",
-        "libsvtav1",
-        "-preset",
-        "6",
-        "-b:v",
-        &format!("{v_kbps}k"),
-        "-maxrate",
-        &format!("{max_kbps}k"),
-        "-bufsize",
-        &format!("{buf_kbps}k"),
-        "-g",
-        &gop.to_string(),
-        "-pix_fmt",
-        "yuv420p",
+    // Note: SVT-AV1 v4+ explicitly rejects `-maxrate` in VBR (`-b:v`) mode (`EINVAL -22`:
+    // "Max Bitrate only supported with CRF mode"), so pass `-b:v` + `-bufsize` without `-maxrate`.
+    args.extend([
+        "-vf".into(),
+        format!("scale={out_w}:{out_h}:flags=lanczos"),
+        "-c:v".into(),
+        "libsvtav1".into(),
+        "-preset".into(),
+        "6".into(),
+        "-b:v".into(),
+        format!("{v_kbps}k"),
+        "-bufsize".into(),
+        format!("{buf_kbps}k"),
+        "-g".into(),
+        gop.to_string(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
     ]);
 
     let game_gain = req.audio_mix.game_volume.clamp(0.0, 1.5);
@@ -2671,56 +2842,107 @@ fn compress_clip_ffmpeg_svtav1(
 
     if want_audio && audio_tracks >= 2 && game_gain > 0.001 && mic_gain > 0.001 {
         let fc = format!(
-            "[0:a:0]volume={game_gain:.3}[a0];[0:a:1]volume={mic_gain:.3}[a1];[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]"
+            "[0:a:0]aresample=async=1:first_pts=0,volume={game_gain:.3}[a0];\
+             [0:a:1]aresample=async=1:first_pts=0,volume={mic_gain:.3}[a1];\
+             [a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]"
         );
-        cmd.args([
-            "-filter_complex",
-            &fc,
-            "-map",
-            "0:v:0",
-            "-map",
-            "[aout]",
-            "-c:a",
-            "aac",
-            "-b:a",
-            &format!("{}k", req.plan.audio_bitrate_kbps),
+        args.extend([
+            "-filter_complex".into(),
+            fc,
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "[aout]".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", req.plan.audio_bitrate_kbps),
         ]);
     } else if want_audio && audio_tracks >= 2 && mic_gain > 0.001 && game_gain <= 0.001 {
-        cmd.args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:1",
-            "-af",
-            &format!("volume={mic_gain:.3}"),
-            "-c:a",
-            "aac",
-            "-b:a",
-            &format!("{}k", req.plan.audio_bitrate_kbps),
+        args.extend([
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "0:a:1".into(),
+            "-af".into(),
+            format!("aresample=async=1:first_pts=0,volume={mic_gain:.3}"),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", req.plan.audio_bitrate_kbps),
         ]);
     } else if want_audio && game_gain > 0.001 {
-        cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
-        if (game_gain - 1.0).abs() > 0.01 {
-            cmd.args(["-af", &format!("volume={game_gain:.3}")]);
-        }
-        cmd.args([
-            "-c:a",
-            "aac",
-            "-b:a",
-            &format!("{}k", req.plan.audio_bitrate_kbps),
+        let af = if (game_gain - 1.0).abs() > 0.01 {
+            format!("aresample=async=1:first_pts=0,volume={game_gain:.3}")
+        } else {
+            "aresample=async=1:first_pts=0".to_string()
+        };
+        args.extend([
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "0:a:0".into(),
+            "-af".into(),
+            af,
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", req.plan.audio_bitrate_kbps),
         ]);
     } else {
-        cmd.args(["-map", "0:v:0", "-an"]);
+        args.extend(["-map".into(), "0:v:0".into(), "-an".into()]);
     }
 
-    cmd.args(["-movflags", "+faststart", "-f", "mp4"])
-        .arg(tmp_path)
+    args.extend([
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        "-f".into(),
+        "mp4".into(),
+        tmp_path.to_string_lossy().to_string(),
+    ]);
+
+    let cmd_preview = format!("{} {}", ffmpeg.display(), args.join(" "));
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(&args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .context("Не удалось запустить ffmpeg для SVT-AV1 сжатия")?;
+
+    // Drain stderr continuously on a tiny helper thread (capped at ~4 KB tail) so ffmpeg can
+    // never deadlock on a full stderr pipe and any error message is preserved for logs + UI.
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        thread::Builder::new()
+            .name("ffmpeg-stderr".to_string())
+            .spawn(move || {
+                const MAX_TAIL_BYTES: usize = 4096;
+                let mut tail: Vec<u8> = Vec::with_capacity(MAX_TAIL_BYTES + 1024);
+                let mut buf = [0u8; 1024];
+                loop {
+                    match err_pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            tail.extend_from_slice(&buf[..n]);
+                            if tail.len() > MAX_TAIL_BYTES * 2 {
+                                let keep_from = tail.len() - MAX_TAIL_BYTES;
+                                tail.drain(0..keep_from);
+                            }
+                        }
+                    }
+                }
+                if tail.len() > MAX_TAIL_BYTES {
+                    let keep_from = tail.len() - MAX_TAIL_BYTES;
+                    tail.drain(0..keep_from);
+                }
+                String::from_utf8_lossy(&tail).into_owned()
+            })
+            .ok()
+    });
 
     let stdout = child.stdout.take();
     let mut last_notify = Instant::now();
@@ -2730,6 +2952,9 @@ fn compress_clip_ffmpeg_svtav1(
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(Some(h)) = stderr_handle {
+                    let _ = h.join();
+                }
                 bail!("Сжатие отменено");
             }
             if let Some(us_str) = line.strip_prefix("out_time_us=") {
@@ -2747,13 +2972,57 @@ fn compress_clip_ffmpeg_svtav1(
     }
 
     let status = child.wait()?;
+    let stderr_tail = stderr_handle
+        .flatten()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
     if cancel.load(Ordering::Relaxed) {
         bail!("Сжатие отменено");
     }
     if !status.success() {
-        bail!("ffmpeg SVT-AV1 завершился с кодом {:?}", status.code());
+        warn!(
+            code = ?status.code(),
+            cmd = %cmd_preview,
+            stderr_tail = %stderr_tail.trim(),
+            "ffmpeg SVT-AV1 compression failed"
+        );
+        let ui_reason = extract_ffmpeg_error_summary(&stderr_tail);
+        if ui_reason.is_empty() {
+            bail!("ffmpeg SVT-AV1 завершился с кодом {:?}", status.code());
+        } else {
+            bail!(
+                "ffmpeg SVT-AV1 ошибка ({:?}): {ui_reason}",
+                status.code()
+            );
+        }
     }
     Ok(span_secs)
+}
+
+fn extract_ffmpeg_error_summary(stderr_tail: &str) -> String {
+    let lines: Vec<&str> = stderr_tail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if let Some(svt_err) = lines
+        .iter()
+        .find(|l| l.contains("Svt[error]") || l.contains("Error setting encoder"))
+    {
+        return svt_err.chars().take(180).collect();
+    }
+    if let Some(err_line) = lines
+        .iter()
+        .rev()
+        .find(|l| l.contains("Error") || l.contains("Invalid") || l.contains("Failed"))
+    {
+        return err_line.chars().take(180).collect();
+    }
+    lines
+        .last()
+        .map(|l| l.chars().take(180).collect())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -3037,8 +3306,13 @@ fn compress_clip_legacy_cpu_pass(
         bail!("Не удалось перекодировать ни одного видеокадра");
     }
 
-    if let (Some(aud_idx), Some(ref pcm)) = (aud_dst_idx, mixed_audio_pcm) {
-        write_mixed_audio_pcm16_to_writer(&writer, aud_idx, pcm)?;
+    if let (Some(aud_idx), Some(audio_track)) = (aud_dst_idx, mixed_audio_pcm) {
+        let v_origin = base_pts_hns.unwrap_or(in_hns);
+        let max_aud_hns = Some(last_vid_rel_hns.max(0) + frame_dur_hns + 500_000);
+        let aligned_pcm = align_audio_pcm_to_video_origin(audio_track, v_origin, max_aud_hns);
+        if !aligned_pcm.is_empty() {
+            write_mixed_audio_pcm16_to_writer(&writer, aud_idx, &aligned_pcm)?;
+        }
     }
 
     unsafe {
@@ -3488,6 +3762,38 @@ mod tests {
         assert_eq!(plan_short.out_width % 2, 0);
         assert_eq!(plan_short.out_height % 2, 0);
         assert!(plan_short.video_bitrate_bps <= 24_000_000);
+    }
+
+    #[test]
+    fn align_audio_to_video_origin_pads_late_and_trims_early_audio() {
+        // Case 1: Audio starts 40 ms AFTER video frame 0 -> must prepend 1920 stereo frames (3840 i16) of silence!
+        let late_audio = MixedAudioTrack {
+            start_hns: 400_000, // 40 ms
+            pcm: vec![1000i16; 960 * OFFLINE_AUDIO_CHANNELS], // 20 ms
+        };
+        let aligned_late = align_audio_pcm_to_video_origin(late_audio, 0, None);
+        assert_eq!(aligned_late.len(), (1920 + 960) * OFFLINE_AUDIO_CHANNELS);
+        assert!(aligned_late[..1920 * OFFLINE_AUDIO_CHANNELS].iter().all(|&s| s == 0));
+        assert_eq!(aligned_late[1920 * OFFLINE_AUDIO_CHANNELS], 1000);
+
+        // Case 2: Audio starts 30 ms BEFORE video frame 0 (e.g. Trim In keyframe offset) -> must trim 1440 stereo frames!
+        let mut early_pcm = vec![500i16; 1440 * OFFLINE_AUDIO_CHANNELS];
+        early_pcm.extend(vec![2000i16; 960 * OFFLINE_AUDIO_CHANNELS]);
+        let early_audio = MixedAudioTrack {
+            start_hns: 1_000_000, // 100 ms
+            pcm: early_pcm,
+        };
+        let aligned_early = align_audio_pcm_to_video_origin(early_audio, 1_300_000, None);
+        assert_eq!(aligned_early.len(), 960 * OFFLINE_AUDIO_CHANNELS);
+        assert_eq!(aligned_early[0], 2000);
+
+        // Case 3: Duration cap trims excessive trailing audio cleanly.
+        let long_audio = MixedAudioTrack {
+            start_hns: 0,
+            pcm: vec![100i16; 48_000 * OFFLINE_AUDIO_CHANNELS], // 1.0s
+        };
+        let capped = align_audio_pcm_to_video_origin(long_audio, 0, Some(5_000_000)); // 0.5s
+        assert_eq!(capped.len(), 24_000 * OFFLINE_AUDIO_CHANNELS);
     }
 
     #[test]
