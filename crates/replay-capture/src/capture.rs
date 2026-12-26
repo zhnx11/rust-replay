@@ -1647,6 +1647,9 @@ struct DxgiCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
+    /// Preserves the originally selected monitor output (e.g. `\\.\DISPLAY1`) across transient
+    /// `DXGI_ERROR_ACCESS_LOST` / fullscreen resolution switches so capture never jumps to `DISPLAY2`.
+    preferred_output_name: Option<String>,
     /// Persistent GPU-side VRAM texture holding the most recent acquired frame (zero CPU access).
     frame_texture: ID3D11Texture2D,
     has_frame: bool,
@@ -1667,11 +1670,13 @@ struct DxgiCapturer {
 
 impl DxgiCapturer {
     fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
-        let (duplication, width, height, format) = Self::create_duplication(&device, false)?;
+        let (duplication, width, height, format, output_name) =
+            Self::create_duplication(&device, None, true, false)?;
         let frame_texture = create_frame_texture(&device, width, height, format)?;
 
         info!(
             backend = "DXGI",
+            device = %output_name,
             src_width = width,
             src_height = height,
             format = format.0,
@@ -1682,6 +1687,7 @@ impl DxgiCapturer {
             device,
             context,
             duplication: Some(duplication),
+            preferred_output_name: Some(output_name),
             frame_texture,
             has_frame: false,
             width,
@@ -1708,6 +1714,7 @@ impl DxgiCapturer {
             device,
             context,
             duplication: None,
+            preferred_output_name: None,
             frame_texture,
             has_frame: false,
             width,
@@ -2027,8 +2034,20 @@ impl DxgiCapturer {
         self.reinit_attempts = self.reinit_attempts.saturating_add(1);
         self.last_reinit_attempt = Some(Instant::now());
 
-        match Self::create_duplication(&self.device, self.in_access_lost_storm) {
-            Ok((duplication, new_w, new_h, new_fmt)) => {
+        // Strictly stay on the original monitor (`\\.\DISPLAY1`) during fullscreen mode switches
+        // (`reinit_attempts < 15`); only allow switching to another monitor if the original display
+        // stayed absent for many consecutive retries (e.g. physically unplugged).
+        let allow_monitor_fallback = self.reinit_attempts >= 15;
+        match Self::create_duplication(
+            &self.device,
+            self.preferred_output_name.as_deref(),
+            allow_monitor_fallback,
+            self.in_access_lost_storm,
+        ) {
+            Ok((duplication, new_w, new_h, new_fmt, output_name)) => {
+                if self.preferred_output_name.is_none() || allow_monitor_fallback {
+                    self.preferred_output_name = Some(output_name);
+                }
                 if new_w < 2 || new_h < 2 {
                     warn!(new_w, new_h, "DXGI duplication reported invalid 0x0/tiny surface size; deferring reinit");
                     return false;
@@ -2093,8 +2112,10 @@ impl DxgiCapturer {
 
     fn create_duplication(
         device: &ID3D11Device,
+        preferred_output_name: Option<&str>,
+        allow_fallback_to_other: bool,
         quiet_log: bool,
-    ) -> Result<(IDXGIOutputDuplication, u32, u32, DXGI_FORMAT)> {
+    ) -> Result<(IDXGIOutputDuplication, u32, u32, DXGI_FORMAT, String)> {
         Self::attach_to_input_desktop();
 
         let dxgi_device: IDXGIDevice = device
@@ -2106,8 +2127,7 @@ impl DxgiCapturer {
                 .context("IDXGIDevice::GetAdapter failed")?
         };
 
-        let mut primary_output: Option<(IDXGIOutput, u32, u32, String)> = None;
-        let mut fallback_output: Option<(IDXGIOutput, u32, u32, String)> = None;
+        let mut candidates: Vec<(IDXGIOutput, u32, u32, String, bool)> = Vec::new();
 
         for idx in 0.. {
             let output = match unsafe { adapter.EnumOutputs(idx) } {
@@ -2128,18 +2148,31 @@ impl DxgiCapturer {
             let attached = desc.AttachedToDesktop.as_bool();
 
             if attached && width > 0 && height > 0 {
-                if rect.left == 0 && rect.top == 0 && primary_output.is_none() {
-                    primary_output = Some((output, width, height, name));
-                } else if fallback_output.is_none() {
-                    fallback_output = Some((output, width, height, name));
-                }
+                let is_primary = rect.left == 0 && rect.top == 0;
+                candidates.push((output, width, height, name, is_primary));
             }
         }
 
-        let (output, coord_w, coord_h, name) = match primary_output.or(fallback_output) {
-            Some(found) => found,
-            None => bail!("No attached DXGI monitor output found on adapter"),
-        };
+        let summary: Vec<(&str, bool)> = candidates
+            .iter()
+            .map(|(_, _, _, name, is_primary)| (name.as_str(), *is_primary))
+            .collect();
+        let chosen_idx = select_dxgi_output_index(
+            &summary,
+            preferred_output_name,
+            allow_fallback_to_other,
+        )
+        .ok_or_else(|| {
+            if let Some(pref) = preferred_output_name {
+                anyhow::anyhow!(
+                    "Preferred DXGI monitor '{pref}' temporarily unavailable during mode switch; deferring reinit instead of jumping to another display"
+                )
+            } else {
+                anyhow::anyhow!("No attached DXGI monitor output found on adapter")
+            }
+        })?;
+
+        let (output, coord_w, coord_h, name, _) = candidates.swap_remove(chosen_idx);
 
         let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
             let formats = [
@@ -2211,7 +2244,7 @@ impl DxgiCapturer {
             );
         }
 
-        Ok((duplication, width, height, format))
+        Ok((duplication, width, height, format, name))
     }
 
     fn attach_to_input_desktop() {
@@ -2264,6 +2297,28 @@ fn create_frame_texture(
             .context("Failed to create GPU-resident frame texture")?;
     }
     texture.context("CreateTexture2D returned null frame texture")
+}
+
+fn select_dxgi_output_index(
+    outputs: &[(&str, bool)],
+    preferred_name: Option<&str>,
+    allow_fallback_to_other: bool,
+) -> Option<usize> {
+    if let Some(pref) = preferred_name {
+        if let Some(idx) = outputs
+            .iter()
+            .position(|(name, _)| name.eq_ignore_ascii_case(pref))
+        {
+            return Some(idx);
+        }
+        if !allow_fallback_to_other {
+            return None;
+        }
+    }
+    outputs
+        .iter()
+        .position(|(_, is_primary)| *is_primary)
+        .or_else(|| (!outputs.is_empty()).then_some(0))
 }
 
 fn is_storm_ready_for_wgc_fallback(
@@ -2326,5 +2381,38 @@ mod tests {
             Some(Duration::from_secs(4)),
             Some(Duration::from_millis(1000)),
         ));
+    }
+
+    #[test]
+    fn dxgi_monitor_selection_preserves_original_display_across_mode_switch() {
+        let dual = [
+            (r"\\.\DISPLAY2", false),
+            (r"\\.\DISPLAY1", true),
+        ];
+        // Initial selection picks primary DISPLAY1.
+        assert_eq!(select_dxgi_output_index(&dual, None, true), Some(1));
+
+        // Even if DISPLAY1 temporarily loses (0,0) primary flag during 4:3 switch, keep DISPLAY1.
+        let switched = [
+            (r"\\.\DISPLAY2", true),
+            (r"\\.\DISPLAY1", false),
+        ];
+        assert_eq!(
+            select_dxgi_output_index(&switched, Some(r"\\.\DISPLAY1"), false),
+            Some(1)
+        );
+
+        // If DISPLAY1 temporarily disappears mid-switch, defer instead of jumping to DISPLAY2.
+        let only_display2 = [(r"\\.\DISPLAY2", false)];
+        assert_eq!(
+            select_dxgi_output_index(&only_display2, Some(r"\\.\DISPLAY1"), false),
+            None
+        );
+
+        // Only after extended unplug timeout (`allow_fallback_to_other == true`) fall back cleanly.
+        assert_eq!(
+            select_dxgi_output_index(&only_display2, Some(r"\\.\DISPLAY1"), true),
+            Some(0)
+        );
     }
 }

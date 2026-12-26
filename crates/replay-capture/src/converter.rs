@@ -32,9 +32,10 @@ pub struct SendTexture2D(pub ID3D11Texture2D);
 // pool with a bounded(2) channel so textures are read-only while in flight to the encoder.
 unsafe impl Send for SendTexture2D {}
 
-/// Number of NV12 textures in the GPU ring pool so async hardware encoders never read a texture
-/// while the video processor is overwriting it (supports bounded(4) channel + active convert + cache).
-const NV12_POOL_SIZE: usize = 8;
+/// Number of NV12 textures in the GPU ring pool so async hardware encoders (especially NVIDIA
+/// NVENC at 120 FPS) never receive an `ID3D11Texture2D` that is still mapped/in-flight inside the
+/// encoder or queued in the bounded(4) channel, including during static-screen `CopyResource` reuses.
+const NV12_POOL_SIZE: usize = 12;
 
 struct Nv12Slot {
     texture: ID3D11Texture2D,
@@ -158,10 +159,45 @@ impl GpuConverter {
         self.output_height
     }
 
-    /// Returns a cloned COM handle to the most recently converted NV12 VRAM texture so static
-    /// frames (`Timeout` / `CursorOnly`) reuse it without calling `VideoProcessorBlt` again.
+    /// Returns a cloned COM handle to the most recently converted NV12 VRAM texture (read-only).
     pub fn last_nv12(&self) -> Option<ID3D11Texture2D> {
         self.last_nv12.clone()
+    }
+
+    /// Reuses the last converted NV12 frame on static ticks (`Timeout` / `CursorOnly`) by copying
+    /// it in VRAM (`CopyResource`) into the next free ring-pool `ID3D11Texture2D` slot.
+    /// Avoids redundant `VideoProcessorBlt` color conversion while guaranteeing NVIDIA NVENC MFT
+    /// NEVER receives the exact same `ID3D11Texture2D` pointer that is still mapped in flight.
+    pub fn reuse_last_nv12(&mut self) -> Result<Option<ID3D11Texture2D>> {
+        let Some(src_tex) = self.last_nv12.clone() else {
+            return Ok(None);
+        };
+        if let Err(removed_err) = unsafe { self.device.GetDeviceRemovedReason() } {
+            error!(
+                error = %removed_err,
+                "D3D11 device reported DEVICE_REMOVED/RESET before NV12 reuse CopyResource; skipping frame safely"
+            );
+            return Err(removed_err).context("D3D11 device removed before NV12 reuse CopyResource");
+        }
+
+        let pool_len = self.nv12_pool.len();
+        if pool_len < 2 {
+            return Ok(Some(src_tex));
+        }
+
+        // Guarantee destination slot is strictly distinct from `src_tex` (never self-copy).
+        if self.nv12_pool[self.pool_index].texture.as_raw() == src_tex.as_raw() {
+            self.pool_index = (self.pool_index + 1) % pool_len;
+        }
+        let dst_tex = self.nv12_pool[self.pool_index].texture.clone();
+        self.pool_index = (self.pool_index + 1) % pool_len;
+
+        unsafe {
+            self.d3d_context.CopyResource(&dst_tex, &src_tex);
+            self.d3d_context.Flush();
+        }
+        self.last_nv12 = Some(dst_tex.clone());
+        Ok(Some(dst_tex))
     }
 
     /// Drops the cached `ID3D11VideoProcessorInputView` cleanly (e.g. right after an automatic

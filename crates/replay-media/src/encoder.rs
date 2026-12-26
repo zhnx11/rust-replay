@@ -130,7 +130,10 @@ impl GpuVendor {
 }
 
 /// Selects the initial `CODECAPI_AVEncCommonQualityVsSpeed` (`0..=100`) ceiling per GPU vendor:
-/// - `LowLatency` mode: always `50` for minimum latency.
+/// - `LowLatency` mode:
+///   - **NVIDIA (`0x10DE`):** **`25`** (NVENC fast gaming preset with minimal silicon/GPU overhead
+///     and low contention with high-FPS games like CS2).
+///   - **AMD / Intel / Other:** **`50`** for minimum latency.
 /// - `Quality` mode:
 ///   - **AMD (`0x1002`):** strictly **`70`** (never > 70 — `>= 74` enables 16-frame offline
 ///     Pre-Analysis on `AMDav1Encoder` that stalls 1440p60 real-time capture).
@@ -144,10 +147,11 @@ pub fn select_initial_quality_vs_speed(
     mft_name: &str,
     latency_mode: EncoderLatencyMode,
 ) -> u32 {
+    let vendor = GpuVendor::detect(vendor_id, adapter_name, mft_name);
     if latency_mode == EncoderLatencyMode::LowLatency {
-        return 50;
+        return if vendor == GpuVendor::Nvidia { 25 } else { 50 };
     }
-    match GpuVendor::detect(vendor_id, adapter_name, mft_name) {
+    match vendor {
         GpuVendor::Amd => 70,
         GpuVendor::Nvidia => 75,
         GpuVendor::Intel => 70,
@@ -1425,8 +1429,10 @@ impl HardwareEncoder {
             stage,
         );
         // Keep B-frames = 0 so passthrough MP4 muxing preserves monotonic PTS == DTS without
-        // reorder delay.
-        set_codec_u32(
+        // reorder delay. On NVIDIA NVENC MFT (especially LowLatency / post-type), setting
+        // DefaultBPictureCount=0 often returns E_INVALIDARG (0x80070057) because 0 B-frames is
+        // already enforced; log E_INVALIDARG at DEBUG to avoid noisy false warnings.
+        set_codec_u32_quiet_einval(
             &codec_api,
             &CODECAPI_AVEncMPVDefaultBPictureCount,
             0,
@@ -1610,6 +1616,40 @@ fn set_codec_u32(codec_api: &ICodecAPI, key: &GUID, value: u32, label: &str, sta
     }
 }
 
+fn set_codec_u32_quiet_einval(
+    codec_api: &ICodecAPI,
+    key: &GUID,
+    value: u32,
+    label: &str,
+    stage: &str,
+) {
+    const E_INVALIDARG_U32: u32 = 0x8007_0057;
+    let variant = VARIANT::from(value);
+    match unsafe { codec_api.SetValue(key, &variant) } {
+        Ok(()) => debug!(stage, property = label, value, "ICodecAPI property applied"),
+        Err(err) => {
+            let code_u32 = err.code().0 as u32;
+            if stage == "post-type" && code_u32 != E_INVALIDARG_U32 {
+                warn!(
+                    stage,
+                    property = label,
+                    value,
+                    code = format_args!("0x{code_u32:08x}"),
+                    "ICodecAPI property rejected by MFT"
+                );
+            } else {
+                debug!(
+                    stage,
+                    property = label,
+                    value,
+                    code = format_args!("0x{code_u32:08x}"),
+                    "ICodecAPI property skipped/unsupported by MFT"
+                );
+            }
+        }
+    }
+}
+
 fn set_codec_bool(codec_api: &ICodecAPI, key: &GUID, value: bool, label: &str, stage: &str) {
     let variant = VARIANT::from(value);
     match unsafe { codec_api.SetValue(key, &variant) } {
@@ -1744,8 +1784,17 @@ mod tests {
             65
         );
 
-        // LowLatency mode always uses 50 regardless of vendor.
-        for vid in [0x1002, 0x10DE, 0x8086, 0] {
+        // LowLatency mode uses 25 on NVIDIA (low GPU/NVENC contention for CS2) and 50 on AMD/Intel/Other.
+        assert_eq!(
+            select_initial_quality_vs_speed(
+                0x10DE,
+                "NVIDIA GeForce RTX 4060",
+                "NVIDIA AV1 Encoder MFT",
+                EncoderLatencyMode::LowLatency,
+            ),
+            25
+        );
+        for vid in [0x1002, 0x8086, 0] {
             assert_eq!(
                 select_initial_quality_vs_speed(
                     vid,

@@ -28,10 +28,9 @@ use replay_media::{
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, INFINITE,
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_ABOVE_NORMAL,
-    TIMER_ALL_ACCESS, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::core::PWSTR;
 
@@ -727,9 +726,6 @@ fn sanitize_filename_segment(raw: &str) -> String {
     }
 }
 
-/// Spin-wait margin before each target frame tick to eliminate Windows timer wakeup jitter.
-const TIMER_SPIN_MARGIN: Duration = Duration::from_micros(1500);
-
 /// Exact CFR presentation offset in 100-nanosecond ticks (`round(frame_index * 10_000_000 / fps)`),
 /// keeping video strictly constant-frame-rate with zero cumulative drift against WASAPI audio.
 #[inline]
@@ -740,11 +736,11 @@ fn cfr_offset_100ns(frame_index: u64, fps: u32) -> i64 {
 }
 
 struct HighResTimer {
-    handle: HANDLE,
+    handle: Option<HANDLE>,
 }
 
 impl HighResTimer {
-    fn new() -> Result<Self> {
+    fn new() -> Self {
         let handle = unsafe {
             CreateWaitableTimerExW(
                 None,
@@ -752,38 +748,49 @@ impl HighResTimer {
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                 TIMER_ALL_ACCESS.0,
             )
-            .context("CreateWaitableTimerExW failed")?
+            .or_else(|err| {
+                warn!(
+                    ?err,
+                    "CREATE_WAITABLE_TIMER_HIGH_RESOLUTION unsupported on this Windows build; falling back to standard waitable timer"
+                );
+                CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0)
+            })
+            .ok()
         };
-        Ok(Self { handle })
+        if handle.is_none() {
+            warn!("CreateWaitableTimerExW unavailable; falling back to std::thread::sleep pacing");
+        }
+        Self { handle }
     }
 
+    /// Pure waitable-timer sleep (zero CPU busy-spin even at 120 FPS): Windows 10/11
+    /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` wakes within ~0.3-0.5 ms without stealing CPU
+    /// cores from high-FPS games like CS2. Safely falls back to standard timer / `thread::sleep`.
     fn sleep_until(&self, target: Instant) {
         let now = Instant::now();
         if target <= now {
             return;
         }
-        let remaining = target - now;
-        if remaining > TIMER_SPIN_MARGIN {
-            let sleep_dur = remaining - TIMER_SPIN_MARGIN;
+        let sleep_dur = target - now;
+        if let Some(handle) = self.handle {
             let due_time: i64 = -((sleep_dur.as_nanos() / 100).max(1) as i64);
             unsafe {
-                if SetWaitableTimer(self.handle, &due_time, 0, None, None, false).is_ok() {
-                    let _ = WaitForSingleObject(self.handle, INFINITE);
-                } else {
-                    thread::sleep(sleep_dur);
+                if SetWaitableTimer(handle, &due_time, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(handle, INFINITE);
+                    return;
                 }
             }
         }
-        while Instant::now() < target {
-            std::hint::spin_loop();
-        }
+        thread::sleep(sleep_dur);
     }
 }
 
 impl Drop for HighResTimer {
     fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.handle);
+        if let Some(handle) = self.handle.take() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
         }
     }
 }
@@ -1087,9 +1094,6 @@ fn spawn_encoder_thread(
     let handle = thread::Builder::new()
         .name("replay-encoder".to_string())
         .spawn(move || {
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-            }
             let _runtime = match RuntimeGuard::init() {
                 Ok(rt) => rt,
                 Err(err) => {
@@ -1197,7 +1201,7 @@ fn spawn_encoder_thread(
                 }
 
                 let job = if is_async {
-                    match frame_rx.recv_timeout(Duration::from_millis(2)) {
+                    match frame_rx.recv_timeout(Duration::from_millis(4)) {
                         Ok(j) => j,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -1391,14 +1395,6 @@ fn run_engine_thread(
     is_saving: Arc<AtomicBool>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) {
-    unsafe {
-        if let Err(err) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
-            warn!(?err, "Could not elevate replay-engine thread priority to THREAD_PRIORITY_ABOVE_NORMAL");
-        } else {
-            info!("ReplayEngine thread priority elevated to THREAD_PRIORITY_ABOVE_NORMAL");
-        }
-    }
-
     let _runtime = match RuntimeGuard::init() {
         Ok(rt) => rt,
         Err(err) => {
@@ -1516,7 +1512,7 @@ fn run_session_inner(
             Arc::clone(&dropped_encode_frames),
             Arc::clone(&last_encode_error),
         )?;
-        let timer = HighResTimer::new()?;
+        let timer = HighResTimer::new();
         Ok((gfx, capturer, converter, enc_info, encoder_thread, timer))
     })();
 
@@ -2200,12 +2196,12 @@ fn run_session_inner(
             next_tick = now_after + frame_interval;
         }
 
-        // For DXGI Desktop Duplication use a 4 ms AcquireNextFrame timeout so high-FPS fullscreen
-        // games (700+ FPS CS2) don't spuriously miss swapchain flips with WAIT_TIMEOUT; for WGC
-        // take the latest frame non-blocking (0 ms) from the `FrameArrived` slot.
+        // For DXGI Desktop Duplication use a short AcquireNextFrame timeout (2 ms at >= 90 FPS,
+        // 4 ms at <= 60 FPS) so high-FPS fullscreen games (CS2) don't miss swapchain flips while
+        // keeping static ticks snappy; for WGC take the latest frame non-blocking (0 ms).
         let acquire_timeout_ms = if frame_index > 0 {
             if capturer.backend_name() == "DXGI" {
-                4
+                if target_fps >= 90 { 2 } else { 4 }
             } else {
                 0
             }
@@ -2252,16 +2248,25 @@ fn run_session_inner(
             }
             Ok(CaptureOutcome::Timeout { cached }) => {
                 pipeline_telemetry.static_timeout_frames += 1;
-                if let Some(cached_nv12) = converter.last_nv12() {
-                    pipeline_telemetry.cached_nv12_reuses += 1;
-                    Some(cached_nv12)
-                } else if let Some(bgra_tex) = cached {
-                    let t_conv = Instant::now();
-                    let conv_res = converter.convert(bgra_tex);
-                    pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
-                    conv_res.ok()
-                } else {
-                    None
+                match converter.reuse_last_nv12() {
+                    Ok(Some(reused_nv12)) => {
+                        pipeline_telemetry.cached_nv12_reuses += 1;
+                        Some(reused_nv12)
+                    }
+                    Ok(None) => {
+                        if let Some(bgra_tex) = cached {
+                            let t_conv = Instant::now();
+                            let conv_res = converter.convert(bgra_tex);
+                            pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
+                            conv_res.ok()
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "GPU NV12 reuse CopyResource transient error; skipping frame");
+                        None
+                    }
                 }
             }
             Ok(CaptureOutcome::CursorOnly {
@@ -2269,16 +2274,25 @@ fn run_session_inner(
                 cursor_only_skipped,
             }) => {
                 pipeline_telemetry.cursor_only_frames += cursor_only_skipped.max(1) as u64;
-                if let Some(cached_nv12) = converter.last_nv12() {
-                    pipeline_telemetry.cached_nv12_reuses += 1;
-                    Some(cached_nv12)
-                } else if let Some(bgra_tex) = cached {
-                    let t_conv = Instant::now();
-                    let conv_res = converter.convert(bgra_tex);
-                    pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
-                    conv_res.ok()
-                } else {
-                    None
+                match converter.reuse_last_nv12() {
+                    Ok(Some(reused_nv12)) => {
+                        pipeline_telemetry.cached_nv12_reuses += 1;
+                        Some(reused_nv12)
+                    }
+                    Ok(None) => {
+                        if let Some(bgra_tex) = cached {
+                            let t_conv = Instant::now();
+                            let conv_res = converter.convert(bgra_tex);
+                            pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
+                            conv_res.ok()
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "GPU NV12 reuse CopyResource transient error; skipping frame");
+                        None
+                    }
                 }
             }
             Ok(CaptureOutcome::Reinitializing) => {
@@ -2872,5 +2886,14 @@ mod tests {
             wd.evaluate_window(50.0, 4.0, 200, 20.0, 30),
             WatchdogAction::None
         );
+    }
+
+    #[test]
+    fn high_res_timer_initializes_and_sleeps_cleanly() {
+        let timer = HighResTimer::new();
+        let target = Instant::now() + Duration::from_millis(2);
+        timer.sleep_until(target);
+        // Past target returns immediately without panicking or hanging.
+        timer.sleep_until(Instant::now() - Duration::from_millis(1));
     }
 }

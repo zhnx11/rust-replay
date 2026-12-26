@@ -2538,6 +2538,11 @@ impl ThumbnailService {
         self.in_flight.clear();
         self.failed.clear();
     }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.in_flight.remove(path);
+        self.failed.remove(path);
+    }
 }
 
 impl Drop for ThumbnailService {

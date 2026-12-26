@@ -244,14 +244,21 @@ impl MicRuntimeControls {
     }
 }
 
+/// Silence peak threshold (~-55 dBFS, 60 / 32768) below which RNNoise skips neural inference
+/// after `RNNOISE_SILENCE_HOLD_FRAMES` (150 ms) of continuous silence so idle mics burn 0% CPU.
+const RNNOISE_SILENCE_PEAK: f32 = 60.0;
+const RNNOISE_SILENCE_HOLD_FRAMES: u32 = 15; // 15 * 10 ms = 150 ms tail for smooth GRU settle
+
 /// Lightweight neural RNNoise microphone denoiser (`nnnoiseless`) operating on 48 kHz mono blocks
 /// of 480 samples (10 ms) with Wet/Dry mixing to suppress keyboard clicks & hum while preserving
-/// natural voice timbre. Completely bypassed (0% CPU) when disabled, muted, or `strength <= 0.01`.
+/// natural voice timbre. Completely bypassed (0% CPU) when disabled, muted, `strength <= 0.01`,
+/// or during sustained near-digital silence (< -55 dBFS).
 struct MicDenoiser {
     state: Box<DenoiseState<'static>>,
     mono_fifo: VecDeque<f32>,
     in_buf: [f32; DenoiseState::FRAME_SIZE],
     out_buf: [f32; DenoiseState::FRAME_SIZE],
+    silent_frames_streak: u32,
 }
 
 impl MicDenoiser {
@@ -261,6 +268,7 @@ impl MicDenoiser {
             mono_fifo: VecDeque::with_capacity(DenoiseState::FRAME_SIZE * 4),
             in_buf: [0.0; DenoiseState::FRAME_SIZE],
             out_buf: [0.0; DenoiseState::FRAME_SIZE],
+            silent_frames_streak: 0,
         }
     }
 
@@ -281,6 +289,7 @@ impl MicDenoiser {
         if !enabled || muted || strength <= 0.01 {
             // Complete zero-CPU bypass when disabled, muted, or Wet/Dry <= 1%.
             self.mono_fifo.clear();
+            self.silent_frames_streak = 0;
             stereo_out.extend_from_slice(stereo_in);
             return;
         }
@@ -293,9 +302,32 @@ impl MicDenoiser {
 
         let dry_weight = 1.0 - strength;
         while self.mono_fifo.len() >= DenoiseState::FRAME_SIZE {
+            let mut frame_peak = 0.0f32;
             for dst in &mut self.in_buf {
-                *dst = self.mono_fifo.pop_front().unwrap_or(0.0);
+                let s = self.mono_fifo.pop_front().unwrap_or(0.0);
+                let a = s.abs();
+                if a > frame_peak {
+                    frame_peak = a;
+                }
+                *dst = s;
             }
+
+            if frame_peak < RNNOISE_SILENCE_PEAK {
+                self.silent_frames_streak = self.silent_frames_streak.saturating_add(1);
+                if self.silent_frames_streak > RNNOISE_SILENCE_HOLD_FRAMES {
+                    // Sustained silence (< -55 dBFS for > 150 ms): skip neural network completely.
+                    stereo_out.reserve(DenoiseState::FRAME_SIZE * 2);
+                    for &s in &self.in_buf {
+                        let s16 = s.clamp(-32768.0, 32767.0).round() as i16;
+                        stereo_out.push(s16);
+                        stereo_out.push(s16);
+                    }
+                    continue;
+                }
+            } else {
+                self.silent_frames_streak = 0;
+            }
+
             self.state.process_frame(&mut self.out_buf, &self.in_buf);
 
             stereo_out.reserve(DenoiseState::FRAME_SIZE * 2);
@@ -3652,5 +3684,30 @@ mod tests {
         assert_eq!(wasapi_stall_backoff(2), Duration::from_secs(30));
         assert_eq!(wasapi_stall_backoff(3), Duration::from_secs(60));
         assert_eq!(wasapi_stall_backoff(10), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn mic_denoiser_bypasses_when_muted_or_sustained_silence() {
+        let mut denoiser = MicDenoiser::new();
+        let mut out = Vec::new();
+        let frame_stereo = vec![20i16; DenoiseState::FRAME_SIZE * 2];
+
+        // Muted -> immediate pass-through (zero RNNoise work, streak reset).
+        denoiser.process_stereo_48k(&frame_stereo, true, 0.7, true, &mut out);
+        assert_eq!(out.len(), frame_stereo.len());
+        assert_eq!(denoiser.silent_frames_streak, 0);
+
+        // Sustained silence (< RNNOISE_SILENCE_PEAK) enters silence-skip after holdover frames.
+        for _ in 0..=RNNOISE_SILENCE_HOLD_FRAMES + 2 {
+            denoiser.process_stereo_48k(&frame_stereo, true, 0.7, false, &mut out);
+        }
+        assert!(denoiser.silent_frames_streak > RNNOISE_SILENCE_HOLD_FRAMES);
+        assert_eq!(out, frame_stereo);
+
+        // Active voice frame immediately resets silence streak and engages RNNoise.
+        let loud = vec![4000i16; DenoiseState::FRAME_SIZE * 2];
+        denoiser.process_stereo_48k(&loud, true, 0.7, false, &mut out);
+        assert_eq!(denoiser.silent_frames_streak, 0);
+        assert_eq!(out.len(), loud.len());
     }
 }

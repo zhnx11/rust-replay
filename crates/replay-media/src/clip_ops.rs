@@ -319,9 +319,46 @@ pub fn unique_sibling_path(src: &Path, suffix: &str) -> PathBuf {
     parent.join(format!("{stem}{suffix}_out.mp4"))
 }
 
-/// Performs a **100% lossless MP4 remux trim** via `IMFSourceReader` + `IMFSinkWriter`
-/// (zero video/audio re-encoding), aligning the start cleanly to the nearest IDR keyframe
-/// (`MFSampleExtension_CleanPoint`) and rebasing all timestamps from `0`.
+/// Helper reading the next compressed sample from a single explicit stream index on `IMFSourceReader`.
+fn read_next_stream_sample(
+    reader: &IMFSourceReader,
+    stream_idx: u32,
+) -> Result<Option<(IMFSample, i64, i64)>> {
+    for _ in 0..8 {
+        let mut flags = 0u32;
+        let mut ts_hns = 0i64;
+        let mut sample_opt = None;
+        unsafe {
+            reader
+                .ReadSample(
+                    stream_idx,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts_hns),
+                    Some(&mut sample_opt),
+                )
+                .context("IMFSourceReader::ReadSample failed during trim")?;
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            return Ok(None);
+        }
+        if let Some(sample) = sample_opt {
+            let dur_hns = unsafe { sample.GetSampleDuration().unwrap_or(0) }.max(0);
+            return Ok(Some((sample, ts_hns, dur_hns)));
+        }
+    }
+    Ok(None)
+}
+
+/// Performs a **100% lossless MP4 remux trim** via dedicated video + audio `IMFSourceReader`s
+/// and passthrough `IMFSinkWriter` (zero video/audio re-encoding).
+///
+/// Crucially, video is sought to `in_hns` FIRST to discover the exact preceding IDR keyframe
+/// timestamp `base_pts_hns` (`<= in_hns`), and each audio stream is then sought independently
+/// to `base_pts_hns` (not `in_hns`!). This prevents the 1–4 second silent intro caused by
+/// seeking a shared `IMFSourceReader` where video snaps back to the GOP keyframe while audio
+/// lands at `in_hns`.
 pub fn trim_clip_lossless(
     req: &TrimRequest,
     progress_permille: Arc<AtomicU32>,
@@ -342,9 +379,9 @@ pub fn trim_clip_lossless(
     let tmp_path = req.dst_path.with_extension("trim.tmp.mp4");
     let _ = std::fs::remove_file(&tmp_path);
 
-    let run_res = (|| -> Result<f64> {
+    let run_res = (|| -> Result<(f64, Option<f64>)> {
         let src_url = HSTRING::from(req.src_path.as_os_str());
-        let reader: IMFSourceReader = unsafe {
+        let video_reader: IMFSourceReader = unsafe {
             MFCreateSourceReaderFromURL(&src_url, None)
                 .with_context(|| format!("Не удалось открыть клип {}", req.src_path.display()))?
         };
@@ -353,10 +390,10 @@ pub fn trim_clip_lossless(
         let mut video_in_idx: Option<(u32, IMFMediaType)> = None;
         let mut audio_in_streams: Vec<(u32, IMFMediaType)> = Vec::new();
         unsafe {
-            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            let _ = video_reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
         }
         for idx in 0..16u32 {
-            let mt = match unsafe { reader.GetNativeMediaType(idx, 0) } {
+            let mt = match unsafe { video_reader.GetNativeMediaType(idx, 0) } {
                 Ok(t) => t,
                 Err(_) => break,
             };
@@ -366,13 +403,10 @@ pub fn trim_clip_lossless(
             };
             if major == MFMediaType_Video && video_in_idx.is_none() {
                 unsafe {
-                    let _ = reader.SetStreamSelection(idx, true);
+                    let _ = video_reader.SetStreamSelection(idx, true);
                 }
                 video_in_idx = Some((idx, mt));
             } else if major == MFMediaType_Audio && audio_in_streams.len() < 2 {
-                unsafe {
-                    let _ = reader.SetStreamSelection(idx, true);
-                }
                 audio_in_streams.push((idx, mt));
             }
         }
@@ -390,7 +424,16 @@ pub fn trim_clip_lossless(
             out_idx
         };
 
-        let mut audio_map: Vec<(u32, u32)> = Vec::new();
+        // Open an independent `IMFSourceReader` per audio stream so we can seek audio directly to
+        // video's exact landed keyframe `base_pts_hns` without any `ANY_STREAM` interleaving drops.
+        struct TrimAudioStream {
+            reader: IMFSourceReader,
+            src_idx: u32,
+            dst_idx: u32,
+            next: Option<(IMFSample, i64, i64)>,
+            eof: bool,
+        }
+        let mut audio_streams: Vec<TrimAudioStream> = Vec::new();
         for (src_idx, aud_mt) in audio_in_streams {
             let added = unsafe {
                 writer.AddStream(&aud_mt).and_then(|out_idx| {
@@ -399,12 +442,27 @@ pub fn trim_clip_lossless(
                 })
             };
             match added {
-                Ok(out_idx) => audio_map.push((src_idx, out_idx)),
+                Ok(dst_idx) => match unsafe { MFCreateSourceReaderFromURL(&src_url, None) } {
+                    Ok(aud_reader) => {
+                        unsafe {
+                            let _ = aud_reader
+                                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+                            let _ = aud_reader.SetStreamSelection(src_idx, true);
+                        }
+                        audio_streams.push(TrimAudioStream {
+                            reader: aud_reader,
+                            src_idx,
+                            dst_idx,
+                            next: None,
+                            eof: false,
+                        });
+                    }
+                    Err(err) => {
+                        warn!(src_idx, error = %err, "Failed to open dedicated audio reader for trim");
+                    }
+                },
                 Err(err) => {
                     warn!(src_idx, error = %err, "Skipping incompatible audio stream during lossless trim");
-                    unsafe {
-                        let _ = reader.SetStreamSelection(src_idx, false);
-                    }
                 }
             }
         }
@@ -415,16 +473,78 @@ pub fn trim_clip_lossless(
                 .context("IMFSinkWriter::BeginWriting failed")?;
         }
 
+        // 1. Seek video reader to `in_hns` and read the exact starting IDR keyframe first.
+        let mut seek_ok = in_hns <= 500_000;
         if in_hns > 500_000 {
             let pv = PROPVARIANT::from(in_hns);
-            if let Err(err) = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) } {
-                warn!(error = %err, "Seek before trim failed; scanning from start");
+            match unsafe { video_reader.SetCurrentPosition(&GUID::zeroed(), &pv) } {
+                Ok(()) => seek_ok = true,
+                Err(err) => {
+                    warn!(error = %err, "Seek before trim failed; scanning from start");
+                }
             }
         }
 
-        let mut base_pts_hns: Option<i64> = None;
+        let mut next_video: Option<(IMFSample, i64, i64)> = None;
+        while let Some((sample, ts_hns, dur_hns)) =
+            read_next_stream_sample(&video_reader, vid_src_idx)?
+        {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Обрезка отменена");
+            }
+            if seek_ok {
+                // After MP4 `SetCurrentPosition` (or at 0.0), the demuxer lands directly on the
+                // preceding IDR sync sample (`stss`), even if `CleanPoint` is omitted on AV1.
+                next_video = Some((sample, ts_hns, dur_hns));
+                break;
+            }
+            let is_key = unsafe {
+                sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0)
+            } != 0;
+            if ts_hns >= in_hns && (is_key || ts_hns >= in_hns + 25_000_000) {
+                next_video = Some((sample, ts_hns, dur_hns));
+                break;
+            }
+        }
+
+        let Some((_, base_pts_hns, _)) = next_video else {
+            bail!("В выбранном диапазоне обрезки не найдено видеокадров");
+        };
+
+        // 2. Seek every audio stream directly to `base_pts_hns` (with a small 50 ms pre-roll)
+        //    and advance to the first audio frame overlapping `base_pts_hns` -> audio starts at 0.0 s!
+        let audio_seek_hns = (base_pts_hns - 500_000).max(0);
+        for aud in &mut audio_streams {
+            if audio_seek_hns > 0 {
+                let pv = PROPVARIANT::from(audio_seek_hns);
+                if let Err(err) = unsafe { aud.reader.SetCurrentPosition(&GUID::zeroed(), &pv) } {
+                    warn!(src_idx = aud.src_idx, error = %err, "Audio seek to video keyframe failed; scanning from start");
+                }
+            }
+            loop {
+                match read_next_stream_sample(&aud.reader, aud.src_idx)? {
+                    Some((sample, ts_hns, dur_hns)) => {
+                        let sample_end = ts_hns.saturating_add(dur_hns.max(1));
+                        if sample_end <= base_pts_hns {
+                            continue;
+                        }
+                        aud.next = Some((sample, ts_hns, dur_hns));
+                        break;
+                    }
+                    None => {
+                        aud.eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Timestamp-ordered merge of video + audio into passthrough `IMFSinkWriter`.
+        let mut video_eof = false;
+        let mut last_video_ts_hns: i64 = base_pts_hns;
         let mut last_video_rel_hns: i64 = 0;
         let mut video_packets_written: u64 = 0;
+        let mut first_audio_rel_hns: Option<i64> = None;
         let mut last_notify = Instant::now();
 
         loop {
@@ -432,52 +552,62 @@ pub fn trim_clip_lossless(
                 bail!("Обрезка отменена");
             }
 
-            let mut stream_idx = 0u32;
-            let mut flags = 0u32;
-            let mut ts_hns = 0i64;
-            let mut sample_opt = None;
-
-            unsafe {
-                reader
-                    .ReadSample(
-                        MF_SOURCE_READER_ANY_STREAM.0 as u32,
-                        0,
-                        Some(&mut stream_idx),
-                        Some(&mut flags),
-                        Some(&mut ts_hns),
-                        Some(&mut sample_opt),
-                    )
-                    .context("IMFSourceReader::ReadSample failed during trim")?;
-            }
-
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-                if stream_idx == vid_src_idx {
-                    break;
+            // Pick the stream with the earliest pending timestamp for clean MP4 interleaving.
+            let vid_ts = next_video.as_ref().map(|(_, ts, _)| *ts);
+            let mut earliest_aud: Option<(usize, i64)> = None;
+            let audio_end_limit = if video_eof {
+                last_video_ts_hns.saturating_add(500_000)
+            } else {
+                out_hns.saturating_add(500_000)
+            };
+            for (idx, aud) in audio_streams.iter().enumerate() {
+                if let Some((_, ats, _)) = aud.next {
+                    if ats <= audio_end_limit
+                        && earliest_aud.is_none_or(|(_, best)| ats < best)
+                    {
+                        earliest_aud = Some((idx, ats));
+                    }
                 }
-                continue;
             }
-            let Some(sample) = sample_opt else {
-                continue;
+
+            let write_audio_idx = match (vid_ts, earliest_aud) {
+                (Some(vts), Some((aidx, ats))) => {
+                    if ats <= vts {
+                        Some(aidx)
+                    } else {
+                        None
+                    }
+                }
+                (None, Some((aidx, _))) => Some(aidx),
+                (Some(_), None) => None,
+                (None, None) => break,
             };
 
-            if stream_idx == vid_src_idx {
-                if base_pts_hns.is_none() {
-                    let is_key = unsafe {
-                        sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0)
-                    } != 0;
-                    // Align trim start cleanly on a keyframe (or accept if past in_hns + 2.5s).
-                    if !is_key && ts_hns < in_hns + 25_000_000 {
-                        continue;
+            if let Some(aidx) = write_audio_idx {
+                let aud = &mut audio_streams[aidx];
+                if let Some((sample, ts_hns, _)) = aud.next.take() {
+                    let rel_pts = (ts_hns - base_pts_hns).max(0);
+                    if first_audio_rel_hns.is_none() {
+                        first_audio_rel_hns = Some(rel_pts);
                     }
-                    base_pts_hns = Some(ts_hns);
+                    unsafe {
+                        let _ = sample.SetSampleTime(rel_pts);
+                        let _ = writer.WriteSample(aud.dst_idx, &sample);
+                    }
+                    if !aud.eof {
+                        match read_next_stream_sample(&aud.reader, aud.src_idx)? {
+                            Some(next_s) => aud.next = Some(next_s),
+                            None => aud.eof = true,
+                        }
+                    }
                 }
-
+            } else if let Some((sample, ts_hns, _)) = next_video.take() {
                 if ts_hns > out_hns && video_packets_written > 0 {
-                    break;
+                    video_eof = true;
+                    continue;
                 }
-
-                let base = base_pts_hns.unwrap_or(ts_hns);
-                let rel_pts = (ts_hns - base).max(0);
+                let rel_pts = (ts_hns - base_pts_hns).max(0);
+                last_video_ts_hns = ts_hns;
                 last_video_rel_hns = rel_pts;
                 unsafe {
                     let _ = sample.SetSampleTime(rel_pts);
@@ -487,28 +617,20 @@ pub fn trim_clip_lossless(
                 }
                 video_packets_written += 1;
 
-                let frac = ((ts_hns - in_hns).max(0) as f64 / span_hns as f64).clamp(0.0, 0.99);
+                let frac = ((ts_hns - base_pts_hns).max(0) as f64
+                    / (out_hns - base_pts_hns).max(span_hns) as f64)
+                    .clamp(0.0, 0.99);
                 progress_permille.store((frac * 1000.0) as u32, Ordering::Relaxed);
                 if last_notify.elapsed() >= Duration::from_millis(60) {
                     last_notify = Instant::now();
                     on_progress();
                 }
-            } else if let Some(&(_, aud_dst_idx)) =
-                audio_map.iter().find(|&&(s, _)| s == stream_idx)
-            {
-                let Some(base) = base_pts_hns else {
-                    continue;
-                };
-                if ts_hns < base {
-                    continue;
-                }
-                if ts_hns > out_hns + 500_000 {
-                    continue;
-                }
-                let rel_pts = (ts_hns - base).max(0);
-                unsafe {
-                    let _ = sample.SetSampleTime(rel_pts);
-                    let _ = writer.WriteSample(aud_dst_idx, &sample);
+
+                if !video_eof {
+                    match read_next_stream_sample(&video_reader, vid_src_idx)? {
+                        Some(next_v) => next_video = Some(next_v),
+                        None => video_eof = true,
+                    }
                 }
             }
         }
@@ -523,13 +645,15 @@ pub fn trim_clip_lossless(
                 .context("IMFSinkWriter::Finalize failed after trim")?;
         }
         drop(writer);
-        drop(reader);
+        drop(audio_streams);
+        drop(video_reader);
 
         let actual_dur = (last_video_rel_hns as f64 / 10_000_000.0).max(0.1);
-        Ok(actual_dur)
+        let first_aud_ms = first_audio_rel_hns.map(|h| h as f64 / 10_000.0);
+        Ok((actual_dur, first_aud_ms))
     })();
 
-    let duration_secs = match run_res {
+    let (duration_secs, first_audio_ms) = match run_res {
         Ok(d) => d,
         Err(err) => {
             let _ = std::fs::remove_file(&tmp_path);
@@ -566,6 +690,7 @@ pub fn trim_clip_lossless(
         in_secs = format_args!("{:.2}", in_secs),
         out_secs = format_args!("{:.2}", out_secs),
         duration_secs = format_args!("{:.2}", duration_secs),
+        first_audio_ms = format_args!("{:.1}", first_audio_ms.unwrap_or(-1.0)),
         size_mb = format_args!("{:.2}", size_bytes as f64 / (1024.0 * 1024.0)),
         "Lossless clip trim completed cleanly"
     );
@@ -3812,6 +3937,53 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&test_dir);
         std::fs::create_dir_all(&test_dir).expect("create test_dir");
+
+        // 0. Lossless Trim mid-GOP: verify audio starts immediately (~0 ms, never 4s silent!)
+        if dur >= 12.0 && meta.audio_track_count > 0 {
+            let trimmed_path = test_dir.join("trimmed_mid_gop.mp4");
+            let trim_in = (dur * 0.35).min(dur - 4.0).max(3.5);
+            let trim_out = (trim_in + 6.0).min(dur - 0.5);
+            let trim_res = trim_clip_lossless(
+                &TrimRequest {
+                    src_path: src.clone(),
+                    dst_path: trimmed_path.clone(),
+                    in_secs: trim_in,
+                    out_secs: trim_out,
+                },
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(|| {}),
+            )
+            .expect("trim_clip_lossless failed");
+            assert!(trim_res.size_bytes > 10_000);
+
+            // Inspect first video & first audio timestamp directly in the trimmed MP4!
+            use windows::Win32::Media::MediaFoundation::MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+            let _mf = OpsMfGuard::init().expect("MF init");
+            let url = HSTRING::from(trimmed_path.as_os_str());
+            let r: IMFSourceReader =
+                unsafe { MFCreateSourceReaderFromURL(&url, None).expect("open trimmed MP4") };
+            let first_vid_ts = read_next_stream_sample(&r, MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+                .expect("read trimmed video")
+                .map(|(_, ts, _)| ts)
+                .expect("trimmed MP4 has video");
+            let first_aud_ts = read_next_stream_sample(&r, MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+                .expect("read trimmed audio")
+                .map(|(_, ts, _)| ts)
+                .expect("trimmed MP4 has audio");
+            drop(r);
+            let aud_offset_ms = (first_aud_ts - first_vid_ts) as f64 / 10_000.0;
+            eprintln!(
+                "Verified lossless trim ({trim_in:.2}s..{trim_out:.2}s): first_vid_ms={:.1}, first_aud_ms={:.1}, delta_ms={:+.1}",
+                first_vid_ts as f64 / 10_000.0,
+                first_aud_ts as f64 / 10_000.0,
+                aud_offset_ms
+            );
+            assert!(
+                aud_offset_ms.abs() < 60.0,
+                "Trimmed MP4 audio started too late/early relative to video: {aud_offset_ms:+.1} ms"
+            );
+        }
 
         // 1. Compress: 10 MB target via zero-copy GPU pipeline
         let comp_10 = test_dir.join("клип под дискорд_10mb.mp4");

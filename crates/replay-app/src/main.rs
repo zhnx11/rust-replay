@@ -30,10 +30,7 @@ use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThreadId,
-    SetPriorityClass,
-};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -703,11 +700,6 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
-        if let Err(err) = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) {
-            warn!(?err, "Could not elevate process priority to ABOVE_NORMAL_PRIORITY_CLASS");
-        } else {
-            info!("Process priority elevated to ABOVE_NORMAL_PRIORITY_CLASS");
-        }
     }
 
     if let Some(preview_path) = cli.test_preview_path {

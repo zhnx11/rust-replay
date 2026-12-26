@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -79,6 +79,7 @@ const RAIL_W: f32 = 48.0;
 const TOPBAR_H: f32 = 42.0;
 const LIBRARY_SUBBAR_W: f32 = 180.0;
 const MAX_LIBRARY_CLIPS: usize = 200;
+const MAX_CACHED_THUMB_TEXTURES: usize = 64;
 
 // ── Embedded Brand Assets & Inter Typography (zero external files needed) ────────────────
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon_256.png");
@@ -731,6 +732,7 @@ struct ReplayApp {
     clip_notes: ClipNotesStore,
     thumb_service: ThumbnailService,
     thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_lru: VecDeque<PathBuf>,
     active_preview: Option<ActivePreview>,
     zero_copy_presenter: WglDxInteropPresenter,
     zero_copy_auto_disabled: bool,
@@ -921,6 +923,7 @@ impl ReplayApp {
             clip_notes: ClipNotesStore::load_default(),
             thumb_service,
             thumb_textures: HashMap::new(),
+            thumb_lru: VecDeque::with_capacity(MAX_CACHED_THUMB_TEXTURES + 4),
             active_preview: None,
             zero_copy_presenter: WglDxInteropPresenter::new(),
             zero_copy_auto_disabled: false,
@@ -1045,6 +1048,7 @@ impl ReplayApp {
         let valid_paths: std::collections::HashSet<&PathBuf> =
             self.library_clips.iter().map(|c| &c.path).collect();
         self.thumb_textures.retain(|p, _| valid_paths.contains(p));
+        self.thumb_lru.retain(|p| self.thumb_textures.contains_key(p));
 
         // Reset selected game filter if that game no longer has any clips.
         if let Some(ref game) = self.selected_game_filter {
@@ -1214,6 +1218,7 @@ impl ReplayApp {
         self.clip_edit_modal = None;
         let cleared_thumbs = self.thumb_textures.len();
         self.thumb_textures.clear();
+        self.thumb_lru.clear();
         self.thumb_service.clear_tracking();
         let _ = self.thumb_service.poll_ready();
         if let Some(gl) = gl {
@@ -1694,6 +1699,40 @@ impl ReplayApp {
         }
     }
 
+    fn insert_thumb_texture(&mut self, path: PathBuf, tex: egui::TextureHandle) {
+        self.thumb_textures.insert(path.clone(), tex);
+        if let Some(pos) = self.thumb_lru.iter().position(|p| p == &path) {
+            self.thumb_lru.remove(pos);
+        }
+        self.thumb_lru.push_back(path);
+        while self.thumb_textures.len() > MAX_CACHED_THUMB_TEXTURES {
+            if let Some(oldest) = self.thumb_lru.pop_front() {
+                self.thumb_textures.remove(&oldest);
+                self.thumb_service.forget(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn touch_thumb_lru(&mut self, path: &Path) {
+        if let Some(pos) = self.thumb_lru.iter().position(|p| p.as_path() == path) {
+            if pos + 1 < self.thumb_lru.len() {
+                if let Some(item) = self.thumb_lru.remove(pos) {
+                    self.thumb_lru.push_back(item);
+                }
+            }
+        }
+    }
+
+    fn remove_thumb_texture(&mut self, path: &Path) -> Option<egui::TextureHandle> {
+        if let Some(pos) = self.thumb_lru.iter().position(|p| p.as_path() == path) {
+            self.thumb_lru.remove(pos);
+        }
+        self.thumb_service.forget(path);
+        self.thumb_textures.remove(path)
+    }
+
     fn poll_background_thumbnails(&mut self, ctx: &egui::Context) {
         let mut loaded_any = false;
         for ready in self.thumb_service.poll_ready() {
@@ -1706,7 +1745,7 @@ impl ReplayApp {
                 img,
                 egui::TextureOptions::LINEAR,
             );
-            self.thumb_textures.insert(ready.path, tex);
+            self.insert_thumb_texture(ready.path, tex);
             loaded_any = true;
         }
         if loaded_any {
@@ -1749,7 +1788,9 @@ impl ReplayApp {
                 UiCommand::ReplaySaved(info) => {
                     info!(path = %info.path.display(), "UI notified of saved clip");
                     self.refresh_library();
-                    ctx.request_repaint();
+                    if self.window_visible {
+                        ctx.request_repaint();
+                    }
                     self.set_feedback(
                         format!(
                             "{} ({:.1} МБ)",
@@ -1952,11 +1993,11 @@ impl ReplayApp {
                     self.clip_job = None;
                     match result {
                         Ok(res) => {
-                            self.thumb_textures.remove(&res.output_path);
+                            self.remove_thumb_texture(&res.output_path);
                             self.clip_meta_cache
                                 .retain(|(p, _, _), _| p != &res.output_path);
                             if replace_original {
-                                self.thumb_textures.remove(&src_path);
+                                self.remove_thumb_texture(&src_path);
                                 self.clip_meta_cache.retain(|(p, _, _), _| p != &src_path);
                                 self.thumb_service.clear_tracking();
                                 if self
@@ -2333,7 +2374,7 @@ impl ReplayApp {
         }
         match delete_file_to_recycle_bin(path) {
             Ok(()) => {
-                self.thumb_textures.remove(path);
+                self.remove_thumb_texture(path);
                 self.clip_notes.remove(path);
                 self.refresh_library();
                 self.set_feedback("Клип перемещён в корзину", false);
@@ -2361,11 +2402,15 @@ impl eframe::App for ReplayApp {
         self.startup_frames = self.startup_frames.saturating_add(1);
         // `eframe` unconditionally calls `window.set_visible(true)` in `post_rendering()` after
         // frame 1 to prevent white-flash. For `--autostart` launches (`pending_initial_hide`),
-        // re-hide cleanly right after frame 1 so it stays in the system tray.
-        if self.pending_initial_hide && self.startup_frames >= 2 {
-            self.pending_initial_hide = false;
-            if !self.window_visible {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // trigger frame 2 immediately and re-hide cleanly so it stays silent in the system tray.
+        if self.pending_initial_hide {
+            if self.startup_frames == 1 {
+                ctx.request_repaint();
+            } else {
+                self.pending_initial_hide = false;
+                if !self.window_visible {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
             }
         }
 
@@ -3283,22 +3328,40 @@ impl ReplayApp {
                         };
                         let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
 
+                        let track_lru_touches =
+                            self.thumb_textures.len() >= MAX_CACHED_THUMB_TEXTURES;
+                        let mut touched_thumbs: Vec<PathBuf> = Vec::new();
                         for row in filtered_indices.chunks(cols) {
                             let row_has_note = row.iter().any(|&idx| {
                                 self.clip_notes.get(&self.library_clips[idx].path).is_some()
                             });
                             let footer_h = if row_has_note { 70.0 } else { 54.0 };
+                            let row_h = (card_w * 9.0 / 16.0).round() + footer_h;
+                            let row_rect = Rect::from_min_size(
+                                ui.cursor().min,
+                                Vec2::new(avail_w, row_h),
+                            );
+                            // Only request/touch thumbnails for rows in or 1-row adjacent to the
+                            // visible scroll viewport so large libraries stay strictly <= 64 textures.
+                            let row_near_viewport =
+                                ui.clip_rect().expand(row_h).intersects(row_rect);
+
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for &clip_idx in row {
                                     let clip = &self.library_clips[clip_idx];
-                                    // Request thumbnail lazily in background only while window is visible.
-                                    if self.window_visible && !self.thumb_textures.contains_key(&clip.path) {
-                                        self.thumb_service.request(
-                                            clip.path.clone(),
-                                            clip.size_bytes,
-                                            clip.modified,
-                                        );
+                                    if self.window_visible && row_near_viewport {
+                                        if self.thumb_textures.contains_key(&clip.path) {
+                                            if track_lru_touches {
+                                                touched_thumbs.push(clip.path.clone());
+                                            }
+                                        } else {
+                                            self.thumb_service.request(
+                                                clip.path.clone(),
+                                                clip.size_bytes,
+                                                clip.modified,
+                                            );
+                                        }
                                     }
 
                                     let thumb_tex = self.thumb_textures.get(&clip.path);
@@ -3312,7 +3375,7 @@ impl ReplayApp {
 
                                     let card_action = ui
                                         .allocate_ui_with_layout(
-                                            Vec2::new(card_w, (card_w * 9.0 / 16.0).round() + footer_h),
+                                            Vec2::new(card_w, row_h),
                                             Layout::top_down(Align::LEFT),
                                             |ui| {
                                                 ui.set_min_width(card_w);
@@ -3347,6 +3410,9 @@ impl ReplayApp {
                                 }
                             });
                             ui.add_space(gap);
+                        }
+                        for p in touched_thumbs {
+                            self.touch_thumb_lru(&p);
                         }
                     });
 
@@ -5274,8 +5340,8 @@ impl ReplayApp {
                 return;
             }
 
-            if let Some(tex) = self.thumb_textures.remove(&old_path) {
-                self.thumb_textures.insert(new_path.clone(), tex);
+            if let Some(tex) = self.remove_thumb_texture(&old_path) {
+                self.insert_thumb_texture(new_path.clone(), tex);
             }
             self.clip_meta_cache
                 .retain(|(p, _, _), _| p != &old_path && p != &new_path);
