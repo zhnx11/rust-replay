@@ -288,13 +288,52 @@ struct ActivePreview {
     trim_out: f64,
     confirm_replace_original: bool,
     active_trim_drag: Option<TrimHandle>,
+    scrubbing_timeline: bool,
+    scrub_pos: f64,
+    last_scrub_seek_at: Option<Instant>,
     telemetry: UiPreviewTelemetry,
 }
 
 impl ActivePreview {
     fn seek(&mut self, secs: f64) {
+        self.scrubbing_timeline = false;
+        self.last_scrub_seek_at = None;
+        self.scrub_pos = secs;
         self.interop_health.note_transport_change();
         self.player.seek(secs);
+    }
+
+    fn begin_scrub(&mut self, secs: f64) {
+        self.scrubbing_timeline = true;
+        self.scrub_pos = secs;
+        self.last_scrub_seek_at = Some(Instant::now());
+        self.interop_health.note_transport_change();
+        self.player.begin_scrub(secs);
+    }
+
+    fn scrub_to_debounced(&mut self, secs: f64) {
+        self.scrub_pos = secs;
+        if !self.scrubbing_timeline {
+            self.begin_scrub(secs);
+            return;
+        }
+        let due = self
+            .last_scrub_seek_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(50));
+        if due {
+            self.last_scrub_seek_at = Some(Instant::now());
+            self.player.scrub_to(secs);
+        } else {
+            self.player.set_scrub_preview_pos(secs);
+        }
+    }
+
+    fn end_scrub(&mut self, secs: f64) {
+        self.scrubbing_timeline = false;
+        self.last_scrub_seek_at = None;
+        self.scrub_pos = secs;
+        self.interop_health.note_transport_change();
+        self.player.end_scrub(secs);
     }
 
     fn toggle_play(&mut self) {
@@ -606,6 +645,7 @@ pub fn run_tray_ui(
     initial_config: AppConfig,
     config_path: PathBuf,
     engine: Arc<ReplayEngine>,
+    start_hidden: bool,
 ) -> Result<()> {
     let (window_icon, tray_rgba, tray_w, tray_h, brand_logo_image) = load_embedded_brand_icons();
 
@@ -626,7 +666,7 @@ pub fn run_tray_ui(
             .with_position(Pos2::new(pos_x, pos_y))
             .with_resizable(true)
             .with_maximized(false)
-            .with_visible(false)
+            .with_visible(!start_hidden)
             .with_icon(window_icon),
         ..Default::default()
     };
@@ -650,6 +690,7 @@ pub fn run_tray_ui(
                 tray_w,
                 tray_h,
                 brand_logo_tex,
+                start_hidden,
             );
             Ok(Box::new(app))
         }),
@@ -722,6 +763,8 @@ struct ReplayApp {
     // Window & transient feedback state
     window_visible: bool,
     tray_idle_active: bool,
+    pending_initial_hide: bool,
+    startup_frames: u8,
     last_shown_at: Option<Instant>,
     is_restarting: bool,
     exiting: bool,
@@ -744,6 +787,7 @@ impl ReplayApp {
         icon_w: u32,
         icon_h: u32,
         brand_logo_tex: egui::TextureHandle,
+        start_hidden: bool,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
         let microphones = enumerate_microphones();
@@ -899,9 +943,11 @@ impl ReplayApp {
             _tray_icon: tray_icon,
             save_menu_item,
             toggle_menu_item,
-            window_visible: false,
+            window_visible: !start_hidden,
             tray_idle_active: false,
-            last_shown_at: None,
+            pending_initial_hide: start_hidden,
+            startup_frames: 0,
+            last_shown_at: (!start_hidden).then(Instant::now),
             is_restarting: false,
             exiting: false,
             ui_feedback: None,
@@ -912,6 +958,12 @@ impl ReplayApp {
             update_status: None,
         };
         app.refresh_library();
+        if !start_hidden {
+            // Queue visible library thumbnails immediately on first launch so cards render
+            // real preview frames right away without waiting for tray hide/reopen or clicks.
+            app.prefetch_library_thumbnails();
+            app.ctx.request_repaint_after(Duration::from_millis(60));
+        }
         if app.active_config.auto_check_updates {
             app.trigger_update_check(true);
         }
@@ -1070,6 +1122,9 @@ impl ReplayApp {
             trim_out: initial_out,
             confirm_replace_original: false,
             active_trim_drag: None,
+            scrubbing_timeline: false,
+            scrub_pos: 0.0,
+            last_scrub_seek_at: None,
             telemetry: UiPreviewTelemetry::new(),
         });
     }
@@ -1621,11 +1676,21 @@ impl ReplayApp {
 
     fn prefetch_library_thumbnails(&mut self) {
         const PREFETCH_LIMIT: usize = 24;
+        let mut queued = 0usize;
         for clip in self.library_clips.iter().take(PREFETCH_LIMIT) {
             if !self.thumb_textures.contains_key(&clip.path) {
                 self.thumb_service
                     .request(clip.path.clone(), clip.size_bytes, clip.modified);
+                queued += 1;
             }
+        }
+        if queued > 0 {
+            info!(
+                queued,
+                total_clips = self.library_clips.len(),
+                cached_textures = self.thumb_textures.len(),
+                "Queued library thumbnails for background load"
+            );
         }
     }
 
@@ -1662,9 +1727,10 @@ impl ReplayApp {
                     self.refresh_library();
                     self.window_visible = true;
                     self.tray_idle_active = false;
+                    self.pending_initial_hide = false;
                     self.last_shown_at = Some(Instant::now());
                     // Reset any stale tracking and immediately prefetch visible clip thumbnails
-                    // so cards render with real frames on first open without needing extra clicks.
+                    // so cards render with real frames on open without needing extra clicks.
                     self.thumb_service.clear_tracking();
                     let _ = self.thumb_service.poll_ready();
                     self.prefetch_library_thumbnails();
@@ -2290,6 +2356,34 @@ impl eframe::App for ReplayApp {
             if !self.is_restarting && ts.elapsed() > Duration::from_secs(ttl) {
                 self.ui_feedback = None;
             }
+        }
+
+        self.startup_frames = self.startup_frames.saturating_add(1);
+        // `eframe` unconditionally calls `window.set_visible(true)` in `post_rendering()` after
+        // frame 1 to prevent white-flash. For `--autostart` launches (`pending_initial_hide`),
+        // re-hide cleanly right after frame 1 so it stays in the system tray.
+        if self.pending_initial_hide && self.startup_frames >= 2 {
+            self.pending_initial_hide = false;
+            if !self.window_visible {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+        }
+
+        // Self-heal if the OS/taskbar/Alt-Tab revealed the window without `UiCommand::ShowWindow`.
+        if !self.window_visible
+            && !self.pending_initial_hide
+            && !self.exiting
+            && ctx.input(|i| i.viewport().focused == Some(true))
+        {
+            info!("Window became focused while marked hidden; syncing visibility & prefetching thumbnails");
+            self.window_visible = true;
+            self.tray_idle_active = false;
+            self.last_shown_at = Some(Instant::now());
+            self.thumb_service.clear_tracking();
+            let _ = self.thumb_service.poll_ready();
+            self.prefetch_library_thumbnails();
+            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(60));
         }
 
         if !self.window_visible && !self.tray_idle_active && !self.exiting {
@@ -3365,13 +3459,21 @@ impl ReplayApp {
 
         // Pull at most one due frame from the bounded 3-frame lookahead queue and recycle its
         // RGBA buffer immediately after uploading into the reused `egui::TextureHandle`.
+        let primary_down = ui.input(|i| i.pointer.primary_down());
         let (clip_dur, snap, trim_enabled) = {
             let Some(ref mut active) = self.active_preview else {
                 return;
             };
+            // Safety guard: if mouse was released outside the window during scrubbing, finish cleanly.
+            if active.scrubbing_timeline && !primary_down {
+                let target = active.scrub_pos;
+                active.active_trim_drag = None;
+                active.end_scrub(target);
+            }
             let snap = active.player.snapshot();
             let steady_playing = snap.playing
                 && !snap.finished
+                && !active.scrubbing_timeline
                 && snap.playback_speed >= 0.5
                 && active.active_trim_drag.is_none();
             if steady_playing && !active.interop_health.was_playing {
@@ -3405,8 +3507,9 @@ impl ReplayApp {
             } else {
                 active.telemetry.last_paint = None;
             }
-            if let Some(pframe) =
-                active.player.drain_latest_frame(snap.position_secs, snap.playing)
+            if let Some(pframe) = active
+                .player
+                .drain_latest_frame(snap.position_secs, snap.playing && !active.scrubbing_timeline)
             {
                 match pframe.payload {
                     PreviewFramePayload::SharedVram(lease) => {
@@ -3807,7 +3910,13 @@ impl ReplayApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let total_dur = snap.duration_secs.max(clip_dur).max(0.5);
-                let mut pos = snap.position_secs.clamp(0.0, total_dur);
+                let mut pos = self
+                    .active_preview
+                    .as_ref()
+                    .filter(|a| a.scrubbing_timeline)
+                    .map(|a| a.scrub_pos)
+                    .unwrap_or(snap.position_secs)
+                    .clamp(0.0, total_dur);
 
                 if trim_enabled {
                     // Interactive Trim In/Out range bar overlaid on timeline with audio waveform
@@ -3832,45 +3941,62 @@ impl ReplayApp {
                                 let d_out = (pointer.x - out_x).abs();
                                 if d_in <= 14.0 && d_in <= d_out {
                                     active.active_trim_drag = Some(TrimHandle::In);
+                                    let clamped =
+                                        x_to_time(pointer.x).clamp(0.0, (active.trim_out - 0.5).max(0.0));
+                                    active.trim_in = clamped;
+                                    pos = clamped;
+                                    active.begin_scrub(clamped);
                                 } else if d_out <= 14.0 {
                                     active.active_trim_drag = Some(TrimHandle::Out);
+                                    let clamped = x_to_time(pointer.x)
+                                        .clamp((active.trim_in + 0.5).min(total_dur), total_dur);
+                                    active.trim_out = clamped;
+                                    pos = clamped;
+                                    active.begin_scrub(clamped);
                                 } else {
                                     active.active_trim_drag = None;
                                     let t = x_to_time(pointer.x);
-                                    active.seek(t);
+                                    pos = t;
+                                    active.begin_scrub(t);
                                 }
                             }
-                        }
-
-                        if track_resp.dragged() {
+                        } else if track_resp.dragged() {
                             if let Some(pointer) = track_resp.interact_pointer_pos() {
                                 let t = x_to_time(pointer.x);
                                 match active.active_trim_drag {
                                     Some(TrimHandle::In) => {
                                         let clamped = t.clamp(0.0, (active.trim_out - 0.5).max(0.0));
                                         active.trim_in = clamped;
-                                        active.seek(clamped);
+                                        pos = clamped;
+                                        active.scrub_to_debounced(clamped);
                                     }
                                     Some(TrimHandle::Out) => {
                                         let clamped =
                                             t.clamp((active.trim_in + 0.5).min(total_dur), total_dur);
                                         active.trim_out = clamped;
-                                        active.seek(clamped);
+                                        pos = clamped;
+                                        active.scrub_to_debounced(clamped);
                                     }
                                     None => {
-                                        active.seek(t);
+                                        pos = t;
+                                        active.scrub_to_debounced(t);
                                     }
                                 }
                             }
                         } else if track_resp.clicked() {
                             if let Some(pointer) = track_resp.interact_pointer_pos() {
                                 let t = x_to_time(pointer.x);
+                                pos = t;
                                 active.seek(t);
                             }
                         }
 
                         if track_resp.drag_stopped() {
                             active.active_trim_drag = None;
+                            if active.scrubbing_timeline {
+                                let final_pos = active.scrub_pos;
+                                active.end_scrub(final_pos);
+                            }
                         }
 
                         // Paint trim track with waveform bars, dimmed edges, active range, handles, and playhead
@@ -4117,14 +4243,40 @@ impl ReplayApp {
                             Vec2::new(slider_w, 26.0),
                             Sense::click_and_drag(),
                         );
-                        if scrub_resp.clicked() || scrub_resp.dragged() {
+                        let pointer_to_secs = |pointer: Pos2| {
+                            let frac = ((pointer.x - scrub_rect.left())
+                                / scrub_rect.width().max(1.0))
+                            .clamp(0.0, 1.0) as f64;
+                            frac * total_dur
+                        };
+                        if scrub_resp.drag_started() {
                             if let Some(pointer) = scrub_resp.interact_pointer_pos() {
-                                let frac = ((pointer.x - scrub_rect.left())
-                                    / scrub_rect.width().max(1.0))
-                                .clamp(0.0, 1.0) as f64;
-                                pos = frac * total_dur;
+                                pos = pointer_to_secs(pointer);
+                                if let Some(ref mut active) = self.active_preview {
+                                    active.begin_scrub(pos);
+                                }
+                            }
+                        } else if scrub_resp.dragged() {
+                            if let Some(pointer) = scrub_resp.interact_pointer_pos() {
+                                pos = pointer_to_secs(pointer);
+                                if let Some(ref mut active) = self.active_preview {
+                                    active.scrub_to_debounced(pos);
+                                }
+                            }
+                        } else if scrub_resp.clicked() {
+                            if let Some(pointer) = scrub_resp.interact_pointer_pos() {
+                                pos = pointer_to_secs(pointer);
                                 if let Some(ref mut active) = self.active_preview {
                                     active.seek(pos);
+                                }
+                            }
+                        }
+                        if scrub_resp.drag_stopped() {
+                            if let Some(ref mut active) = self.active_preview {
+                                if active.scrubbing_timeline {
+                                    let final_pos = active.scrub_pos;
+                                    pos = final_pos;
+                                    active.end_scrub(final_pos);
                                 }
                             }
                         }
@@ -4199,9 +4351,25 @@ impl ReplayApp {
                                 .show_value(false)
                                 .trailing_fill(true),
                         );
-                        if seek_resp.changed() {
+                        if seek_resp.drag_started() {
+                            if let Some(ref mut active) = self.active_preview {
+                                active.begin_scrub(pos);
+                            }
+                        } else if seek_resp.dragged() {
+                            if let Some(ref mut active) = self.active_preview {
+                                active.scrub_to_debounced(pos);
+                            }
+                        } else if seek_resp.changed() {
                             if let Some(ref mut active) = self.active_preview {
                                 active.seek(pos);
+                            }
+                        }
+                        if seek_resp.drag_stopped() {
+                            if let Some(ref mut active) = self.active_preview {
+                                if active.scrubbing_timeline {
+                                    let final_pos = active.scrub_pos;
+                                    active.end_scrub(final_pos);
+                                }
                             }
                         }
                     }

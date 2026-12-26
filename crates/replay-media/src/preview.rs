@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use image::{ImageBuffer, Rgba, RgbaImage, imageops::FilterType};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HMODULE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -2447,8 +2447,17 @@ impl ThumbnailService {
                 };
 
                 while let Ok(job) = job_rx.recv() {
+                    let t0 = Instant::now();
                     match load_or_generate_thumbnail(&cache_dir, &job) {
-                        Ok((w, h, rgba)) => {
+                        Ok((w, h, rgba, from_cache)) => {
+                            info!(
+                                path = %job.path.display(),
+                                from_cache,
+                                width = w,
+                                height = h,
+                                elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+                                "Clip thumbnail ready"
+                            );
                             let _ = ready_tx.send(ThumbOutcome::Ready(ReadyThumbnail {
                                 path: job.path,
                                 width: w,
@@ -2458,9 +2467,10 @@ impl ThumbnailService {
                             on_ready();
                         }
                         Err(err) => {
-                            debug!(
+                            warn!(
                                 path = %job.path.display(),
                                 error = %err,
+                                elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
                                 "Failed to generate clip thumbnail"
                             );
                             let _ = ready_tx.send(ThumbOutcome::Failed(job.path));
@@ -2555,14 +2565,17 @@ fn thumbnail_cache_path(cache_dir: &Path, job: &ThumbJob) -> PathBuf {
     cache_dir.join(format!("thumb_{hash:016x}.png"))
 }
 
-fn load_or_generate_thumbnail(cache_dir: &Path, job: &ThumbJob) -> Result<(u32, u32, Vec<u8>)> {
+fn load_or_generate_thumbnail(
+    cache_dir: &Path,
+    job: &ThumbJob,
+) -> Result<(u32, u32, Vec<u8>, bool)> {
     let cache_file = thumbnail_cache_path(cache_dir, job);
     if cache_file.exists() {
         if let Ok(img) = image::open(&cache_file) {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             if w > 0 && h > 0 {
-                return Ok((w, h, rgba.into_raw()));
+                return Ok((w, h, rgba.into_raw(), true));
             }
         }
     }
@@ -2623,7 +2636,7 @@ fn load_or_generate_thumbnail(cache_dir: &Path, job: &ThumbJob) -> Result<(u32, 
     }
 
     let (w, h) = thumb_img.dimensions();
-    Ok((w, h, thumb_img.into_raw()))
+    Ok((w, h, thumb_img.into_raw(), false))
 }
 
 fn is_frame_nearly_black(rgba: &[u8]) -> bool {
@@ -2730,6 +2743,9 @@ enum PreviewCmd {
     Pause,
     TogglePlay,
     Seek(f64),
+    /// Scrubbing seek while user drags the timeline: decodes & displays the exact target frame
+    /// while keeping audio completely silent and holding auto-advance until `Seek` (`end_scrub`).
+    Scrub(f64),
     SetSpeed(f32),
     Stop,
 }
@@ -2890,9 +2906,11 @@ impl PerfSamples {
 pub struct VideoPreviewPlayer {
     path: PathBuf,
     cmd_tx: mpsc::Sender<PreviewCmd>,
+    audio_tx: mpsc::Sender<PreviewAudioCmd>,
     frame_queue: Arc<Mutex<VecDeque<PreviewFrame>>>,
     recycle_tx: mpsc::Sender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
+    scrubbing: Arc<AtomicBool>,
     zero_copy_enabled: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
     perf: Arc<Mutex<PerfSamples>>,
@@ -2924,6 +2942,7 @@ impl VideoPreviewPlayer {
         let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(PREVIEW_QUEUE_CAP + 1)));
         let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let scrubbing = Arc::new(AtomicBool::new(false));
         let zero_copy_enabled = Arc::new(AtomicBool::new(allow_zero_copy));
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()));
         let muted = Arc::new(AtomicBool::new(initial_muted));
@@ -2948,6 +2967,7 @@ impl VideoPreviewPlayer {
 
         let audio_path = path.clone();
         let audio_stop = Arc::clone(&stop_flag);
+        let audio_scrubbing = Arc::clone(&scrubbing);
         let audio_shared = Arc::clone(&shared);
         let audio_vol = Arc::clone(&volume_bits);
         let audio_muted = Arc::clone(&muted);
@@ -2960,6 +2980,7 @@ impl VideoPreviewPlayer {
                     audio_path,
                     audio_rx,
                     audio_stop,
+                    audio_scrubbing,
                     audio_shared,
                     audio_vol,
                     audio_muted,
@@ -2975,6 +2996,7 @@ impl VideoPreviewPlayer {
         let thread_perf = Arc::clone(&perf);
         let thread_queue = Arc::clone(&frame_queue);
         let thread_recycle_tx = recycle_tx.clone();
+        let thread_audio_tx = audio_tx.clone();
 
         let thread = thread::Builder::new()
             .name("replay-preview".to_string())
@@ -2982,7 +3004,7 @@ impl VideoPreviewPlayer {
                 run_preview_thread(
                     thread_path,
                     cmd_rx,
-                    audio_tx,
+                    thread_audio_tx,
                     thread_queue,
                     recycle_rx,
                     thread_recycle_tx,
@@ -2998,9 +3020,11 @@ impl VideoPreviewPlayer {
         Self {
             path,
             cmd_tx,
+            audio_tx,
             frame_queue,
             recycle_tx,
             stop_flag,
+            scrubbing,
             zero_copy_enabled,
             shared,
             perf,
@@ -3038,7 +3062,73 @@ impl VideoPreviewPlayer {
     }
 
     pub fn seek(&self, secs: f64) {
-        let _ = self.cmd_tx.send(PreviewCmd::Seek(secs.max(0.0)));
+        let target = secs.max(0.0);
+        self.scrubbing.store(false, Ordering::SeqCst);
+        // Instantly silence & flush WASAPI BEFORE video seeks so old audio never plays or crackles.
+        let _ = self.audio_tx.send(PreviewAudioCmd::Pause);
+        // Pin UI position immediately to `target` so the scrubber never snaps back to a keyframe.
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.base_pos = target;
+            g.start_instant = Instant::now();
+            g.audio_clock_active = false;
+            g.finished = false;
+        }
+        let _ = self.cmd_tx.send(PreviewCmd::Seek(target));
+    }
+
+    /// Starts an interactive timeline scrub: immediately stops & flushes WASAPI audio so no
+    /// intermediate or stale audio can play or crackle while dragging, and seeks video to `secs`.
+    pub fn begin_scrub(&self, secs: f64) {
+        let target = secs.max(0.0);
+        self.scrubbing.store(true, Ordering::SeqCst);
+        let _ = self.audio_tx.send(PreviewAudioCmd::Pause);
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.base_pos = target;
+            g.start_instant = Instant::now();
+            g.audio_clock_active = false;
+            g.finished = false;
+        }
+        let _ = self.cmd_tx.send(PreviewCmd::Scrub(target));
+    }
+
+    /// Updates the video preview frame during an active scrub (audio stays completely muted/paused).
+    pub fn scrub_to(&self, secs: f64) {
+        let target = secs.max(0.0);
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.base_pos = target;
+            g.start_instant = Instant::now();
+            g.audio_clock_active = false;
+            g.finished = false;
+        }
+        let _ = self.cmd_tx.send(PreviewCmd::Scrub(target));
+    }
+
+    /// Updates only the displayed scrub position between debounced video seeks.
+    pub fn set_scrub_preview_pos(&self, secs: f64) {
+        let target = secs.max(0.0);
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        g.base_pos = target;
+        g.start_instant = Instant::now();
+        g.audio_clock_active = false;
+    }
+
+    /// Ends an interactive timeline scrub: executes one final frame-accurate seek to `secs`,
+    /// resets audio to the exact landed frame timestamp, and cleanly resumes playback if playing.
+    pub fn end_scrub(&self, secs: f64) {
+        let target = secs.max(0.0);
+        self.scrubbing.store(false, Ordering::SeqCst);
+        let _ = self.audio_tx.send(PreviewAudioCmd::Pause);
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.base_pos = target;
+            g.start_instant = Instant::now();
+            g.audio_clock_active = false;
+            g.finished = false;
+        }
+        let _ = self.cmd_tx.send(PreviewCmd::Seek(target));
     }
 
     pub fn set_speed(&self, speed: f32) {
@@ -3094,7 +3184,8 @@ impl VideoPreviewPlayer {
 
     pub fn snapshot(&self) -> PreviewStateSnapshot {
         let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let pos = if g.playing && !g.finished {
+        let is_scrubbing = self.scrubbing.load(Ordering::Relaxed);
+        let pos = if g.playing && !g.finished && !is_scrubbing {
             let live = g.base_pos
                 + g.start_instant.elapsed().as_secs_f64()
                     * (g.playback_speed as f64)
@@ -3406,6 +3497,87 @@ fn read_next_sync_player_frame(
     }
 }
 
+const SEEK_FRAME_TOLERANCE_SECS: f64 = 0.012;
+const MAX_SEEK_SKIP_FRAMES: usize = 240;
+
+#[inline]
+fn seek_frame_reached_target(sample_pts: f64, target_secs: f64, decoded_count: usize) -> bool {
+    target_secs <= 0.01
+        || sample_pts >= target_secs - SEEK_FRAME_TOLERANCE_SECS
+        || decoded_count >= MAX_SEEK_SKIP_FRAMES
+}
+
+/// Performs frame-accurate seeking after `IMFSourceReader::SetCurrentPosition` (which jumps to the
+/// nearest preceding keyframe): decodes and drops intermediate raw `IMFSample`s WITHOUT running
+/// GPU/CPU pixel conversion until `sample_pts >= target_secs - SEEK_FRAME_TOLERANCE_SECS` (capped
+/// at `MAX_SEEK_SKIP_FRAMES` so corrupted files can never hang), then converts ONLY the landed frame.
+#[allow(clippy::too_many_arguments)]
+fn read_accurate_seek_frame(
+    opened: &mut OpenedReader,
+    target_secs: f64,
+    max_width: u32,
+    zero_copy_enabled: &AtomicBool,
+    frame_queue: &Arc<Mutex<VecDeque<PreviewFrame>>>,
+    recycle_rx: &mpsc::Receiver<Vec<u8>>,
+    recycle_tx: &mpsc::Sender<Vec<u8>>,
+    stop_flag: &AtomicBool,
+) -> Result<SyncPlayerFrameOutcome> {
+    let mut last_sample: Option<(IMFSample, f64)> = None;
+    let mut decoded_count = 0usize;
+    let mut first_pts: Option<f64> = None;
+
+    while decoded_count < MAX_SEEK_SKIP_FRAMES {
+        if decoded_count.is_multiple_of(16) && stop_flag.load(Ordering::Relaxed) {
+            return Ok(SyncPlayerFrameOutcome::EndOfStream);
+        }
+        match read_next_raw_sample(opened)? {
+            RawSampleOutcome::Sample { sample, pts_secs } => {
+                decoded_count += 1;
+                let start_pts = *first_pts.get_or_insert(pts_secs);
+                let reached = seek_frame_reached_target(pts_secs, target_secs, decoded_count)
+                    || (pts_secs - start_pts) >= 4.0;
+                last_sample = Some((sample, pts_secs));
+                if reached {
+                    break;
+                }
+            }
+            RawSampleOutcome::EndOfStream => break,
+        }
+    }
+
+    let Some((sample, pts_secs)) = last_sample else {
+        return Ok(SyncPlayerFrameOutcome::EndOfStream);
+    };
+
+    let mut batch = decode_sample_for_player(
+        opened,
+        &sample,
+        pts_secs,
+        max_width,
+        zero_copy_enabled,
+        frame_queue,
+        recycle_rx,
+        recycle_tx,
+        true,
+    )?;
+    if let Some(payload) = batch.frames.pop() {
+        let (out_w, out_h, frame_pts) = match &payload {
+            DecodedPreviewPayload::Cpu(f) => (f.width, f.height, f.pts_secs),
+            DecodedPreviewPayload::ZeroCopy(sf) => (sf.width, sf.height, sf.pts_secs),
+        };
+        Ok(SyncPlayerFrameOutcome::Frame {
+            payload,
+            pts_secs: frame_pts,
+            out_w,
+            out_h,
+            used_gpu_convert: batch.used_gpu_convert,
+            used_zero_copy: batch.used_zero_copy,
+        })
+    } else {
+        Ok(SyncPlayerFrameOutcome::EndOfStream)
+    }
+}
+
 struct PlaybackClock {
     base_pos: f64,
     start_instant: Instant,
@@ -3586,6 +3758,7 @@ fn run_preview_thread(
 
     let mut playing = true;
     let mut finished = false;
+    let mut is_scrubbing = false;
     let mut clock = PlaybackClock::new();
     let mut last_queued_pts: f64 = -1.0;
     let mut last_notified_seq: u64 = 0;
@@ -3677,7 +3850,7 @@ fn run_preview_thread(
     }
 
     while !stop_flag.load(Ordering::SeqCst) {
-        let mut pending_seek: Option<f64> = None;
+        let mut pending_seek: Option<(f64, bool)> = None;
         let mut stop_now = false;
         let mut speed_changed = false;
         let prev_playing = playing;
@@ -3685,15 +3858,17 @@ fn run_preview_thread(
         let handle_cmd = |cmd: PreviewCmd,
                           playing: &mut bool,
                           finished: &mut bool,
-                          pending_seek: &mut Option<f64>,
+                          is_scrubbing: &mut bool,
+                          pending_seek: &mut Option<(f64, bool)>,
                           stop_now: &mut bool,
                           speed_changed: &mut bool,
                           clock: &mut PlaybackClock| {
             match cmd {
                 PreviewCmd::Stop => *stop_now = true,
                 PreviewCmd::Play => {
+                    *is_scrubbing = false;
                     if *finished {
-                        *pending_seek = Some(0.0);
+                        *pending_seek = Some((0.0, false));
                         *finished = false;
                     }
                     if !*playing {
@@ -3704,19 +3879,20 @@ fn run_preview_thread(
                 }
                 PreviewCmd::Pause => {
                     if *playing {
-                        let pos = clock.current_pos(true);
+                        let pos = clock.current_pos(!*is_scrubbing);
                         clock.reset_at(pos);
                         *playing = false;
                     }
                 }
                 PreviewCmd::TogglePlay => {
                     if *playing {
-                        let pos = clock.current_pos(true);
+                        let pos = clock.current_pos(!*is_scrubbing);
                         clock.reset_at(pos);
                         *playing = false;
                     } else {
+                        *is_scrubbing = false;
                         if *finished {
-                            *pending_seek = Some(0.0);
+                            *pending_seek = Some((0.0, false));
                             *finished = false;
                         }
                         let pos = clock.current_pos(false);
@@ -3725,11 +3901,17 @@ fn run_preview_thread(
                     }
                 }
                 PreviewCmd::Seek(secs) => {
-                    *pending_seek = Some(secs);
+                    *is_scrubbing = false;
+                    *pending_seek = Some((secs, false));
+                    *finished = false;
+                }
+                PreviewCmd::Scrub(secs) => {
+                    *is_scrubbing = true;
+                    *pending_seek = Some((secs, true));
                     *finished = false;
                 }
                 PreviewCmd::SetSpeed(new_speed) => {
-                    clock.set_speed(new_speed, *playing);
+                    clock.set_speed(new_speed, *playing && !*is_scrubbing);
                     *speed_changed = true;
                 }
             }
@@ -3747,18 +3929,19 @@ fn run_preview_thread(
             perf.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .zero_copy_active = false;
-            if !playing {
-                // Re-decode current paused frame synchronously through staging_ring so UI repaints immediately.
-                pending_seek = Some(clock.current_pos(false));
+            if !playing || is_scrubbing {
+                // Re-decode current paused/scrubbed frame synchronously through staging_ring so UI repaints immediately.
+                pending_seek = Some((clock.current_pos(false), is_scrubbing));
             }
         }
 
-        if !playing && pending_seek.is_none() {
+        if (!playing || is_scrubbing) && pending_seek.is_none() {
             match cmd_rx.recv_timeout(Duration::from_millis(35)) {
                 Ok(cmd) => handle_cmd(
                     cmd,
                     &mut playing,
                     &mut finished,
+                    &mut is_scrubbing,
                     &mut pending_seek,
                     &mut stop_now,
                     &mut speed_changed,
@@ -3774,6 +3957,7 @@ fn run_preview_thread(
                 cmd,
                 &mut playing,
                 &mut finished,
+                &mut is_scrubbing,
                 &mut pending_seek,
                 &mut stop_now,
                 &mut speed_changed,
@@ -3785,7 +3969,7 @@ fn run_preview_thread(
             break;
         }
 
-        if let Some(target_secs) = pending_seek {
+        if let Some((target_secs, scrub_only)) = pending_seek {
             clear_frame_queue(&frame_queue, &recycle_tx);
             if let Some(ref mut gpu) = opened.gpu {
                 gpu.reset_all_rings();
@@ -3796,13 +3980,18 @@ fn run_preview_thread(
             } else {
                 target_secs.max(0.0)
             };
-            let audio_play = playing && speed_allows_audio(clock.speed);
+            // Always silence audio immediately before seeking so stale/intermediate audio never leaks.
+            let _ = audio_tx.send(PreviewAudioCmd::Pause);
+            let audio_play = !scrub_only && playing && speed_allows_audio(clock.speed);
+
             if let Err(err) = seek_reader_secs(&opened.reader, clamped) {
                 warn!(error = %err, target_secs = clamped, "Preview seek failed");
-                let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                    secs: clamped,
-                    playing: audio_play,
-                });
+                if audio_play {
+                    let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                        secs: clamped,
+                        playing: true,
+                    });
+                }
             } else if let Ok(SyncPlayerFrameOutcome::Frame {
                 payload,
                 pts_secs,
@@ -3810,13 +3999,15 @@ fn run_preview_thread(
                 out_h,
                 used_gpu_convert,
                 used_zero_copy,
-            }) = read_next_sync_player_frame(
+            }) = read_accurate_seek_frame(
                 &mut opened,
+                clamped,
                 PREVIEW_MAX_WIDTH,
                 &zero_copy_enabled,
                 &frame_queue,
                 &recycle_rx,
                 &recycle_tx,
+                &stop_flag,
             ) {
                 {
                     let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
@@ -3825,14 +4016,16 @@ fn run_preview_thread(
                     pf.out_width = out_w;
                     pf.out_height = out_h;
                 }
-                // Seek audio to the EXACT keyframe `pts_secs` where video actually landed!
                 last_queued_pts = pts_secs;
                 clock.reset_at(pts_secs);
                 clock.sync_to_shared(&shared, playing, false);
-                let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                    secs: pts_secs,
-                    playing: audio_play,
-                });
+                if audio_play {
+                    // Launch audio strictly AFTER video landed on the exact target frame.
+                    let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                        secs: pts_secs,
+                        playing: true,
+                    });
+                }
                 enqueue_preview_payload(
                     &shared,
                     &frame_queue,
@@ -3842,10 +4035,10 @@ fn run_preview_thread(
                     false,
                     Some(&on_state),
                 );
-            } else {
+            } else if audio_play {
                 let _ = audio_tx.send(PreviewAudioCmd::Seek {
                     secs: clamped,
-                    playing: audio_play,
+                    playing: true,
                 });
             }
             continue;
@@ -3860,7 +4053,7 @@ fn run_preview_thread(
                 last_notified_seq = 0;
             }
             clock.sync_to_shared(&shared, playing, finished);
-            if !playing || !speed_allows_audio(clock.speed) {
+            if !playing || is_scrubbing || !speed_allows_audio(clock.speed) {
                 let _ = audio_tx.send(PreviewAudioCmd::Pause);
             } else {
                 // Always seek audio to exact current video clock on Resume or Speed -> 1.0x!
@@ -3872,7 +4065,7 @@ fn run_preview_thread(
             on_state();
         }
 
-        if !playing {
+        if !playing || is_scrubbing {
             continue;
         }
 
@@ -3945,15 +4138,29 @@ fn run_preview_thread(
                         cmd,
                         &mut playing,
                         &mut finished,
+                        &mut is_scrubbing,
                         &mut pending_seek,
                         &mut stop_now,
                         &mut sc,
                         &mut clock,
                     );
+                    // Coalesce any additional commands queued while sleeping so rapid drags only decode once.
+                    while let Ok(next_cmd) = cmd_rx.try_recv() {
+                        handle_cmd(
+                            next_cmd,
+                            &mut playing,
+                            &mut finished,
+                            &mut is_scrubbing,
+                            &mut pending_seek,
+                            &mut stop_now,
+                            &mut sc,
+                            &mut clock,
+                        );
+                    }
                     if stop_now || stop_flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    if let Some(target_secs) = pending_seek {
+                    if let Some((target_secs, scrub_only)) = pending_seek {
                         clear_frame_queue(&frame_queue, &recycle_tx);
                         if let Some(ref mut gpu) = opened.gpu {
                             gpu.reset_all_rings();
@@ -3964,7 +4171,8 @@ fn run_preview_thread(
                         } else {
                             target_secs.max(0.0)
                         };
-                        let audio_play = playing && speed_allows_audio(clock.speed);
+                        let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                        let audio_play = !scrub_only && playing && speed_allows_audio(clock.speed);
                         let _ = seek_reader_secs(&opened.reader, clamped);
                         if let Ok(SyncPlayerFrameOutcome::Frame {
                             payload,
@@ -3973,13 +4181,15 @@ fn run_preview_thread(
                             out_h,
                             used_gpu_convert,
                             used_zero_copy,
-                        }) = read_next_sync_player_frame(
+                        }) = read_accurate_seek_frame(
                             &mut opened,
+                            clamped,
                             PREVIEW_MAX_WIDTH,
                             &zero_copy_enabled,
                             &frame_queue,
                             &recycle_rx,
                             &recycle_tx,
+                            &stop_flag,
                         ) {
                             {
                                 let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
@@ -3991,10 +4201,12 @@ fn run_preview_thread(
                             last_queued_pts = pts_secs;
                             clock.reset_at(pts_secs);
                             clock.sync_to_shared(&shared, playing, false);
-                            let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                                secs: pts_secs,
-                                playing: audio_play,
-                            });
+                            if audio_play {
+                                let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                                    secs: pts_secs,
+                                    playing: true,
+                                });
+                            }
                             enqueue_preview_payload(
                                 &shared,
                                 &frame_queue,
@@ -4004,10 +4216,10 @@ fn run_preview_thread(
                                 false,
                                 Some(&on_state),
                             );
-                        } else {
+                        } else if audio_play {
                             let _ = audio_tx.send(PreviewAudioCmd::Seek {
                                 secs: clamped,
-                                playing: audio_play,
+                                playing: true,
                             });
                         }
                     } else if playing != prev_p || sc {
@@ -4019,7 +4231,7 @@ fn run_preview_thread(
                             last_notified_seq = 0;
                         }
                         clock.sync_to_shared(&shared, playing, finished);
-                        if !playing || !speed_allows_audio(clock.speed) {
+                        if !playing || is_scrubbing || !speed_allows_audio(clock.speed) {
                             let _ = audio_tx.send(PreviewAudioCmd::Pause);
                         } else {
                             let _ = audio_tx.send(PreviewAudioCmd::Seek {
@@ -4201,7 +4413,13 @@ fn run_preview_thread(
                             break;
                         }
                         Ok(PreviewCmd::Seek(secs)) => {
-                            pending_seek = Some(secs);
+                            is_scrubbing = false;
+                            pending_seek = Some((secs, false));
+                            break;
+                        }
+                        Ok(PreviewCmd::Scrub(secs)) => {
+                            is_scrubbing = true;
+                            pending_seek = Some((secs, true));
                             break;
                         }
                         Ok(PreviewCmd::Pause | PreviewCmd::TogglePlay) => {
@@ -4237,7 +4455,7 @@ fn run_preview_thread(
                 if stop_now || stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Some(target_secs) = pending_seek {
+                if let Some((target_secs, scrub_only)) = pending_seek {
                     clear_frame_queue(&frame_queue, &recycle_tx);
                     if let Some(ref mut gpu) = opened.gpu {
                         gpu.reset_all_rings();
@@ -4248,7 +4466,8 @@ fn run_preview_thread(
                     } else {
                         target_secs.max(0.0)
                     };
-                    let audio_play = playing && speed_allows_audio(clock.speed);
+                    let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                    let audio_play = !scrub_only && playing && speed_allows_audio(clock.speed);
                     let _ = seek_reader_secs(&opened.reader, clamped);
                     if let Ok(SyncPlayerFrameOutcome::Frame {
                         payload,
@@ -4257,13 +4476,15 @@ fn run_preview_thread(
                         out_h,
                         used_gpu_convert,
                         used_zero_copy,
-                    }) = read_next_sync_player_frame(
+                    }) = read_accurate_seek_frame(
                         &mut opened,
+                        clamped,
                         PREVIEW_MAX_WIDTH,
                         &zero_copy_enabled,
                         &frame_queue,
                         &recycle_rx,
                         &recycle_tx,
+                        &stop_flag,
                     ) {
                         {
                             let mut pf = perf.lock().unwrap_or_else(|e| e.into_inner());
@@ -4275,10 +4496,12 @@ fn run_preview_thread(
                         last_queued_pts = pts_secs;
                         clock.reset_at(pts_secs);
                         clock.sync_to_shared(&shared, playing, false);
-                        let _ = audio_tx.send(PreviewAudioCmd::Seek {
-                            secs: pts_secs,
-                            playing: audio_play,
-                        });
+                        if audio_play {
+                            let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                                secs: pts_secs,
+                                playing: true,
+                            });
+                        }
                         enqueue_preview_payload(
                             &shared,
                             &frame_queue,
@@ -4288,10 +4511,10 @@ fn run_preview_thread(
                             false,
                             Some(&on_state),
                         );
-                    } else {
+                    } else if audio_play {
                         let _ = audio_tx.send(PreviewAudioCmd::Seek {
                             secs: clamped,
-                            playing: audio_play,
+                            playing: true,
                         });
                     }
                     continue;
@@ -4508,10 +4731,43 @@ fn stop_and_reset_wasapi(
         .audio_clock_active = false;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioSeekTrimAction {
+    DropAll,
+    TrimPrefix(usize),
+    Aligned,
+}
+
+/// Computes how many leading frames to drop from an audio buffer after `SetCurrentPosition`
+/// so no pre-target samples (`pts < target_pts`) ever play upon resuming after a seek.
+fn compute_audio_trim_action(
+    head_pts: f64,
+    queued_frames: usize,
+    target_pts: f64,
+    sample_rate: f64,
+) -> AudioSeekTrimAction {
+    if queued_frames == 0 || sample_rate <= 0.0 {
+        return AudioSeekTrimAction::DropAll;
+    }
+    let end_pts = head_pts + (queued_frames as f64) / sample_rate;
+    if end_pts <= target_pts + 0.001 {
+        return AudioSeekTrimAction::DropAll;
+    }
+    if head_pts < target_pts - 0.001 {
+        let skip = ((target_pts - head_pts) * sample_rate).round() as usize;
+        return AudioSeekTrimAction::TrimPrefix(skip.min(queued_frames));
+    }
+    AudioSeekTrimAction::Aligned
+}
+
+const AUDIO_SEEK_FADE_IN_FRAMES: usize = 192; // 4 ms @ 48 kHz prevents pop/click after seek
+
+#[allow(clippy::too_many_arguments)]
 fn run_preview_audio_thread(
     path: PathBuf,
     cmd_rx: mpsc::Receiver<PreviewAudioCmd>,
     stop_flag: Arc<AtomicBool>,
+    scrubbing: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedPreviewState>>,
     volume_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
@@ -4554,6 +4810,7 @@ fn run_preview_audio_thread(
     let mut queue_head_pts: Option<f64> = None;
     let mut last_submitted_end_pts: f64 = 0.0;
     let mut seek_trim_target: Option<f64> = None;
+    let mut fade_in_remaining: usize = 0;
     // Monotonic EMA-smoothed WASAPI heard position to filter 10-15 ms GetCurrentPadding steps.
     // Used ONLY for video clock estimation — never alters the continuous PCM stream.
     let mut smoothed_heard_pts: Option<(f64, Instant)> = None;
@@ -4572,12 +4829,16 @@ fn run_preview_audio_thread(
                       pcm_queue: &mut VecDeque<f32>,
                       queue_head_pts: &mut Option<f64>,
                       last_submitted_end_pts: &mut f64,
-                      seek_trim_target: &mut Option<f64>| match cmd {
+                      seek_trim_target: &mut Option<f64>,
+                      fade_in_remaining: &mut usize,
+                      smoothed_heard_pts: &mut Option<(f64, Instant)>| match cmd {
             PreviewAudioCmd::Stop => *stop_now = true,
             PreviewAudioCmd::Pause => {
                 *playing = false;
                 *queue_head_pts = None;
                 *seek_trim_target = None;
+                *fade_in_remaining = 0;
+                *smoothed_heard_pts = None;
                 stop_and_reset_wasapi(&audio_client, wasapi_started, pcm_queue, &shared);
             }
             PreviewAudioCmd::Seek {
@@ -4589,10 +4850,45 @@ fn run_preview_audio_thread(
                 *queue_head_pts = None;
                 *last_submitted_end_pts = secs.max(0.0);
                 *seek_trim_target = Some(secs.max(0.0));
+                *fade_in_remaining = AUDIO_SEEK_FADE_IN_FRAMES;
+                *smoothed_heard_pts = None;
                 *eof = false;
-                *playing = want_play;
+                *playing = want_play && !scrubbing.load(Ordering::SeqCst);
             }
         };
+
+        // Hard scrub guard: while user is dragging the timeline, keep WASAPI stopped & flushed.
+        if scrubbing.load(Ordering::SeqCst) {
+            if wasapi_started || !pcm_queue.is_empty() || playing {
+                playing = false;
+                queue_head_pts = None;
+                seek_trim_target = None;
+                fade_in_remaining = 0;
+                smoothed_heard_pts = None;
+                stop_and_reset_wasapi(&audio_client, &mut wasapi_started, &mut pcm_queue, &shared);
+            }
+            match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+                Ok(cmd) => handle(
+                    cmd,
+                    &mut stop_now,
+                    &mut playing,
+                    &mut eof,
+                    &mut wasapi_started,
+                    &mut pcm_queue,
+                    &mut queue_head_pts,
+                    &mut last_submitted_end_pts,
+                    &mut seek_trim_target,
+                    &mut fade_in_remaining,
+                    &mut smoothed_heard_pts,
+                ),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if stop_now || stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            continue;
+        }
 
         if !playing || eof {
             match cmd_rx.recv_timeout(Duration::from_millis(12)) {
@@ -4606,6 +4902,8 @@ fn run_preview_audio_thread(
                     &mut queue_head_pts,
                     &mut last_submitted_end_pts,
                     &mut seek_trim_target,
+                    &mut fade_in_remaining,
+                    &mut smoothed_heard_pts,
                 ),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -4622,12 +4920,14 @@ fn run_preview_audio_thread(
                 &mut queue_head_pts,
                 &mut last_submitted_end_pts,
                 &mut seek_trim_target,
+                &mut fade_in_remaining,
+                &mut smoothed_heard_pts,
             );
         }
         if stop_now || stop_flag.load(Ordering::SeqCst) {
             break;
         }
-        if !playing || eof {
+        if !playing || eof || scrubbing.load(Ordering::SeqCst) {
             continue;
         }
 
@@ -4654,25 +4954,30 @@ fn run_preview_audio_thread(
                     if queue_head_pts.is_none() {
                         queue_head_pts = Some(pts_secs);
                     }
-                    // Trim any pre-roll AAC samples ONLY once right after Start/Seek (never mid-stream).
+                    // Drop all pre-target AAC samples (`pts < target_pts`) strictly once right after
+                    // Start/Seek so audio resumes cleanly aligned with `target_pts` (never mid-stream).
                     if !wasapi_started {
                         if let Some(target) = seek_trim_target {
                             let head = queue_head_pts.unwrap_or(pts_secs);
-                            if head + (pcm_queue.len() / channels) as f64 / sample_rate_f64
-                                <= target + 0.001
-                            {
-                                pcm_queue.clear();
-                                queue_head_pts = None;
-                            } else {
-                                if head < target - 0.001 {
-                                    let skip_frames =
-                                        ((target - head) * sample_rate_f64).round() as usize;
-                                    let max_frames = pcm_queue.len() / channels;
-                                    let drop_f = skip_frames.min(max_frames);
+                            let queued_frames = pcm_queue.len() / channels;
+                            match compute_audio_trim_action(
+                                head,
+                                queued_frames,
+                                target,
+                                sample_rate_f64,
+                            ) {
+                                AudioSeekTrimAction::DropAll => {
+                                    pcm_queue.clear();
+                                    queue_head_pts = None;
+                                }
+                                AudioSeekTrimAction::TrimPrefix(drop_f) => {
                                     pcm_queue.drain(0..drop_f * channels);
                                     queue_head_pts = Some(head + drop_f as f64 / sample_rate_f64);
+                                    seek_trim_target = None;
                                 }
-                                seek_trim_target = None;
+                                AudioSeekTrimAction::Aligned => {
+                                    seek_trim_target = None;
+                                }
                             }
                         }
                     }
@@ -4719,6 +5024,8 @@ fn run_preview_audio_thread(
                             &mut queue_head_pts,
                             &mut last_submitted_end_pts,
                             &mut seek_trim_target,
+                            &mut fade_in_remaining,
+                            &mut smoothed_heard_pts,
                         ),
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -4743,13 +5050,23 @@ fn run_preview_audio_thread(
                 let sample_count = (to_write as usize) * channels;
                 let dst_slice =
                     unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, sample_count) };
-                for slot in dst_slice.iter_mut() {
-                    let s = pcm_queue.pop_front().unwrap_or(0.0);
-                    *slot = if s.is_finite() {
-                        (s * gain).clamp(-1.0, 1.0)
+                for frame_out in dst_slice.chunks_exact_mut(channels) {
+                    let ramp = if fade_in_remaining > 0 {
+                        let done = AUDIO_SEEK_FADE_IN_FRAMES - fade_in_remaining;
+                        fade_in_remaining -= 1;
+                        (done as f32) / (AUDIO_SEEK_FADE_IN_FRAMES as f32)
                     } else {
-                        0.0
+                        1.0
                     };
+                    let eff_gain = gain * ramp;
+                    for slot in frame_out.iter_mut() {
+                        let s = pcm_queue.pop_front().unwrap_or(0.0);
+                        *slot = if s.is_finite() {
+                            (s * eff_gain).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
                 }
                 unsafe {
                     let _ = render_client.ReleaseBuffer(to_write, 0);
@@ -4811,6 +5128,8 @@ fn run_preview_audio_thread(
                 &mut queue_head_pts,
                 &mut last_submitted_end_pts,
                 &mut seek_trim_target,
+                &mut fade_in_remaining,
+                &mut smoothed_heard_pts,
             ),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -5173,5 +5492,38 @@ mod tests {
             pool.slot_state(0),
             SlotState::GpuInFlight { pts_secs, .. } if (pts_secs - 1.0).abs() < 1e-6
         ));
+    }
+
+    #[test]
+    fn accurate_seek_tolerance_skips_pre_target_keyframes_and_caps_runaway() {
+        // Target = 10.80s, keyframe starts at 10.00s -> skip intermediate frames until >= 10.788s.
+        assert!(!seek_frame_reached_target(10.000, 10.800, 1));
+        assert!(!seek_frame_reached_target(10.750, 10.800, 45));
+        assert!(seek_frame_reached_target(10.790, 10.800, 48));
+        assert!(seek_frame_reached_target(10.800, 10.800, 49));
+        // Seeking to start (0.0s) lands immediately on frame 1.
+        assert!(seek_frame_reached_target(0.000, 0.000, 1));
+        // Safety cap prevents infinite decode loops on malformed files.
+        assert!(seek_frame_reached_target(2.000, 10.800, MAX_SEEK_SKIP_FRAMES));
+    }
+
+    #[test]
+    fn audio_seek_trim_drops_pre_target_samples_accurately() {
+        let rate = 48_000.0;
+        // Entire packet (10.00s .. 10.0213s) is before target 10.80s -> drop all.
+        assert_eq!(
+            compute_audio_trim_action(10.0, 1024, 10.8, rate),
+            AudioSeekTrimAction::DropAll
+        );
+        // Packet straddles target (10.79s .. 10.8113s, target = 10.80s -> trim 480 frames).
+        assert_eq!(
+            compute_audio_trim_action(10.79, 1024, 10.80, rate),
+            AudioSeekTrimAction::TrimPrefix(480)
+        );
+        // Packet starts at/after target -> already aligned, trim 0.
+        assert_eq!(
+            compute_audio_trim_action(10.80, 1024, 10.80, rate),
+            AudioSeekTrimAction::Aligned
+        );
     }
 }

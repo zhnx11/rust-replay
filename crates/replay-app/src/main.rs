@@ -831,7 +831,7 @@ fn main() -> Result<()> {
         }
     }
 
-    ui::run_tray_ui(config, config_path, engine)
+    ui::run_tray_ui(config, config_path, engine, cli.autostart_launch)
 }
 
 fn run_headless_regression_test(
