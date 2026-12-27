@@ -244,6 +244,7 @@ pub struct ReplayEngine {
     on_saved: Arc<Mutex<Option<SavedCallback>>>,
     on_save_error: Arc<Mutex<Option<SaveErrorCallback>>>,
     is_saving: Arc<AtomicBool>,
+    overlay_visible: Arc<AtomicBool>,
     last_save_request: Arc<Mutex<Option<Instant>>>,
     pinned_audio_pid: Option<u32>,
     simulate_reinit_secs: Option<f64>,
@@ -281,10 +282,15 @@ impl ReplayEngine {
             on_saved: Arc::new(Mutex::new(None)),
             on_save_error: Arc::new(Mutex::new(None)),
             is_saving: Arc::new(AtomicBool::new(false)),
+            overlay_visible: Arc::new(AtomicBool::new(false)),
             last_save_request: Arc::new(Mutex::new(None)),
             pinned_audio_pid,
             simulate_reinit_secs,
         }
+    }
+
+    pub fn overlay_visible_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.overlay_visible)
     }
 
     pub fn set_extra_audio_apps(&self, apps: Vec<String>) {
@@ -399,6 +405,7 @@ impl ReplayEngine {
         let on_saved = Arc::clone(&self.on_saved);
         let on_save_error = Arc::clone(&self.on_save_error);
         let is_saving = Arc::clone(&self.is_saving);
+        let overlay_visible = Arc::clone(&self.overlay_visible);
         let stop_for_thread = Arc::clone(&stop_flag);
         let pinned_pid = self.pinned_audio_pid;
         let simulate_reinit_secs = self.simulate_reinit_secs;
@@ -420,6 +427,7 @@ impl ReplayEngine {
                     on_saved,
                     on_save_error,
                     is_saving,
+                    overlay_visible,
                     init_tx,
                 );
             })
@@ -846,9 +854,13 @@ impl PipelineTelemetry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn maybe_log_and_reset(
         &mut self,
         capturer: &mut DesktopCapturer,
+        converter: &GpuConverter,
+        target_fps: u32,
+        overlay_visible: &AtomicBool,
         enc_telemetry: &Mutex<EncoderThreadTelemetry>,
         force: bool,
     ) {
@@ -892,9 +904,16 @@ impl PipelineTelemetry {
             0.0
         };
         let dxgi_access_lost = capturer.take_access_lost_events();
+        let frame_interval_ms = 1000.0 / target_fps.max(1) as f64;
+        let frame_budget_pct =
+            ((avg_capture_ms + avg_convert_ms + avg_input_ms) / frame_interval_ms) * 100.0;
+        let effective_fps = enc_snap.encoded_packets as f64 / elapsed.max(0.001);
+        let is_overlay_visible = overlay_visible.load(Ordering::Relaxed);
 
         info!(
             backend = capturer.backend_name(),
+            fps = target_fps,
+            effective_fps = format_args!("{:.1}", effective_fps),
             window_secs = format_args!("{:.2}", elapsed),
             new_dxgi_frames = self.new_dxgi_frames,
             static_timeout_frames = self.static_timeout_frames,
@@ -905,7 +924,10 @@ impl PipelineTelemetry {
             dxgi_access_lost,
             encoded_packets = enc_snap.encoded_packets,
             src_res = format_args!("{}x{}", capturer.width(), capturer.height()),
+            out_res = format_args!("{}x{}", converter.output_width(), converter.output_height()),
             src_fmt = capturer.format_id(),
+            overlay_visible = is_overlay_visible,
+            frame_budget_pct = format_args!("{:.1}", frame_budget_pct),
             avg_capture_ms = format_args!("{:.2}", avg_capture_ms),
             max_capture_ms = format_args!("{:.2}", self.capture_max_ms),
             avg_convert_ms = format_args!("{:.2}", avg_convert_ms),
@@ -1393,6 +1415,7 @@ fn run_engine_thread(
     on_saved: Arc<Mutex<Option<SavedCallback>>>,
     on_save_error: Arc<Mutex<Option<SaveErrorCallback>>>,
     is_saving: Arc<AtomicBool>,
+    overlay_visible: Arc<AtomicBool>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) {
     let _runtime = match RuntimeGuard::init() {
@@ -1417,6 +1440,7 @@ fn run_engine_thread(
         on_saved,
         on_save_error,
         is_saving,
+        overlay_visible,
         init_tx,
     ) {
         error!(error = %err, "ReplayEngine session terminated with error");
@@ -1440,6 +1464,7 @@ fn run_session_inner(
     on_saved: Arc<Mutex<Option<SavedCallback>>>,
     on_save_error: Arc<Mutex<Option<SaveErrorCallback>>>,
     is_saving: Arc<AtomicBool>,
+    overlay_visible: Arc<AtomicBool>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     let target_fps = config.fps.max(30);
@@ -2313,6 +2338,13 @@ fn run_session_inner(
         if capturer.backend_name() != prev_backend_name {
             converter.invalidate_input_cache();
             let new_backend = capturer.backend_name().to_string();
+            info!(
+                backend_from = prev_backend_name,
+                backend_to = %new_backend,
+                src_res = format_args!("{}x{}", capturer.width(), capturer.height()),
+                out_res = format_args!("{}x{}", converter.output_width(), converter.output_height()),
+                "Active capture backend changed"
+            );
             status_shared.modify(|st| {
                 st.capture_backend = new_backend;
             });
@@ -2374,7 +2406,14 @@ fn run_session_inner(
             }
         }
 
-        pipeline_telemetry.maybe_log_and_reset(&mut capturer, &enc_telemetry, false);
+        pipeline_telemetry.maybe_log_and_reset(
+            &mut capturer,
+            &converter,
+            target_fps,
+            &overlay_visible,
+            &enc_telemetry,
+            false,
+        );
 
         if last_telemetry_update.elapsed() >= Duration::from_millis(300) {
             last_telemetry_update = Instant::now();
@@ -2451,7 +2490,14 @@ fn run_session_inner(
     info!("stop(): joining encoder");
     let _ = encoder_thread.join();
 
-    pipeline_telemetry.maybe_log_and_reset(&mut capturer, &enc_telemetry, true);
+    pipeline_telemetry.maybe_log_and_reset(
+        &mut capturer,
+        &converter,
+        target_fps,
+        &overlay_visible,
+        &enc_telemetry,
+        true,
+    );
 
     // 3. Join WASAPI audio workers.
     info!("stop(): stopping audio");

@@ -542,8 +542,9 @@ impl DesktopCapturer {
     }
 
     pub fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
-        // Automatic DXGI -> WGC failover when DXGI enters a DXGI_ERROR_ACCESS_LOST storm
-        // (>= 3 events in 3 s, common on stretched 4:3 format=28 RGBA8 fullscreen games).
+        // Automatic DXGI -> WGC failover ONLY on a sustained DXGI_ERROR_ACCESS_LOST storm
+        // (>= 8 events in 5 s, >= 4 s sustained, >= 1 s quiet settle) so normal CS2 4:3 fullscreen
+        // switches stay on zero-copy DXGI without triggering WGC overhead.
         // Switching in-place preserves HardwareEncoder and RingBuffer with zero audio/video reset!
         let should_switch_to_wgc = match &self.backend {
             CaptureBackend::Dxgi(d) => {
@@ -560,11 +561,19 @@ impl DesktopCapturer {
                 let device = dxgi.device.clone();
                 let context = dxgi.context.clone();
                 let events = dxgi.recent_access_lost.len();
+                let storm_duration_secs = dxgi
+                    .storm_started_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
                 let prev_w = dxgi.width;
                 let prev_h = dxgi.height;
                 let prev_fmt = dxgi.format.0;
                 warn!(
+                    backend_from = "DXGI",
+                    backend_to = "WGC",
+                    reason = "sustained_dxgi_access_lost_storm",
                     events_in_5s = events,
+                    storm_duration_secs = format_args!("{:.2}", storm_duration_secs),
                     prev_res = format_args!("{prev_w}x{prev_h}"),
                     prev_format = prev_fmt,
                     "WGC fallback step 0: releasing stale DXGI duplication and flushing D3D11 context (no ClearState on shared NVENC device)"
@@ -587,7 +596,11 @@ impl DesktopCapturer {
                     match wgc_res {
                         Ok(Ok(wgc)) => {
                             warn!(
+                                backend_from = "DXGI",
+                                backend_to = "WGC",
+                                reason = "sustained_dxgi_access_lost_storm",
                                 events_in_5s = events,
+                                storm_duration_secs = format_args!("{:.2}", storm_duration_secs),
                                 prev_res = format_args!("{prev_w}x{prev_h}"),
                                 prev_format = prev_fmt,
                                 wgc_res = format_args!("{}x{}", wgc.width, wgc.height),

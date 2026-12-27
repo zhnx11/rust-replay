@@ -2178,10 +2178,10 @@ fn run_mic_mixer_thread(
     let _ = init_tx.send(Ok(()));
 
     const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
-    const MIC_STALL_WATCHDOG: Duration = Duration::from_secs(5);
     let mut last_reconnect_attempt = Instant::now();
     let mut last_default_check = Instant::now();
     let mut last_wasapi_packet_at = Instant::now();
+    let mut mic_watchdog = StallWatchdogState::new();
     let mut resampler = StereoCubicResampler::new(src_fmt.sample_rate);
     let mut denoiser = MicDenoiser::new();
     let mut gate_state = NoiseGateState::new();
@@ -2256,6 +2256,7 @@ fn run_mic_mixer_thread(
                             resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                             active_stream = Some((new_client, new_cap));
                             last_wasapi_packet_at = Instant::now();
+                            mic_watchdog.reset_hard();
                             info!(
                                 device = %dev_name,
                                 src_rate = src_fmt.sample_rate,
@@ -2290,6 +2291,7 @@ fn run_mic_mixer_thread(
                             resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                             active_stream = Some((new_client, new_cap));
                             last_wasapi_packet_at = Instant::now();
+                            mic_watchdog.reset_hard();
                             info!(
                                 device = %dev_name,
                                 src_rate = src_fmt.sample_rate,
@@ -2302,7 +2304,8 @@ fn run_mic_mixer_thread(
         }
 
         let mut device_lost = false;
-        let mut got_mic_packet = false;
+        let mut mic_packets_this_tick: u32 = 0;
+        let mut mic_non_silent_this_tick = false;
         if let Some((_, ref capture_client)) = active_stream {
             loop {
                 let next_frames = match unsafe { capture_client.GetNextPacketSize() } {
@@ -2355,7 +2358,7 @@ fn run_mic_mixer_thread(
                 temp_48k.clear();
 
                 if num_frames > 0 {
-                    got_mic_packet = true;
+                    mic_packets_this_tick = mic_packets_this_tick.saturating_add(1);
                     let is_silent =
                         (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
                     if is_silent {
@@ -2369,6 +2372,9 @@ fn run_mic_mixer_thread(
                             src_fmt,
                             &mut temp_stereo_src,
                         );
+                        if measure_pcm_peak(&temp_stereo_src) > 0.0005 {
+                            mic_non_silent_this_tick = true;
+                        }
                     }
 
                     // Pipeline order: WASAPI 48 kHz -> RNNoise (Wet/Dry) -> mic_gain -> Noise Gate -> VU & mix.
@@ -2400,21 +2406,24 @@ fn run_mic_mixer_thread(
             }
         }
 
-        if got_mic_packet {
+        if mic_packets_this_tick > 0 {
             last_wasapi_packet_at = Instant::now();
-        } else if !device_lost
-            && active_stream.is_some()
-            && last_wasapi_packet_at.elapsed() >= MIC_STALL_WATCHDOG
-        {
-            // Dead-stream watchdog: WASAPI eCapture must deliver packets continuously (~every 10 ms).
-            // Zero packets for 5 s means a post-boot headset/driver hung silently without raising
-            // AUDCLNT_E_DEVICE_INVALIDATED -> force clean reconnect!
-            warn!(
-                device = %dev_name,
-                stall_secs = 5,
-                "WASAPI microphone stream stalled (0 packets for 5s); reconnecting automatically"
-            );
-            device_lost = true;
+            mic_watchdog.on_packets(mic_packets_this_tick, mic_non_silent_this_tick);
+        } else if !device_lost && active_stream.is_some() {
+            let stall_window = wasapi_stall_backoff(mic_watchdog.consecutive_stalls);
+            if last_wasapi_packet_at.elapsed() >= stall_window {
+                let next_attempt = mic_watchdog.on_stall_reconnect();
+                let next_backoff = wasapi_stall_backoff(next_attempt);
+                warn!(
+                    device = %dev_name,
+                    virtual_device = is_virtual_audio_device_name(&dev_name),
+                    stall_secs = stall_window.as_secs(),
+                    attempt = next_attempt,
+                    next_backoff_secs = next_backoff.as_secs(),
+                    "WASAPI microphone stream stalled (0 packets); reconnecting with backoff"
+                );
+                device_lost = true;
+            }
         }
 
         if device_lost {
@@ -2426,6 +2435,7 @@ fn run_mic_mixer_thread(
             active_endpoint_id = None;
             matched_preferred = false;
             mic_controls.update_peak(0.0);
+            mic_watchdog.on_stream_reopened();
             last_reconnect_attempt = Instant::now();
             last_wasapi_packet_at = Instant::now();
         }
@@ -2620,8 +2630,7 @@ fn run_audio_thread(
     let mut last_default_dev_check = Instant::now();
     let mut last_wasapi_packet_at = Instant::now();
     let mut last_watchdog_check = Instant::now();
-    let mut consecutive_stall_reconnects: u32 = 0;
-    let mut virtual_idle_logged = false;
+    let mut stall_watchdog = StallWatchdogState::new();
     let mut last_aac_err_log: Option<Instant> = None;
     let mut resampler = StereoCubicResampler::new(src_fmt.sample_rate);
     let mut mic_denoiser = mic_controls.as_ref().map(|_| MicDenoiser::new());
@@ -2645,7 +2654,8 @@ fn run_audio_thread(
     while !stop_flag.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(8));
 
-        let mut received_any_wasapi = false;
+        let mut wasapi_packets_this_tick: u32 = 0;
+        let mut wasapi_non_silent_this_tick = false;
 
         // 1. When a specific output/mic device was configured in config.toml but we started on a
         //    temporary fallback after Windows boot, automatically upgrade once the preferred
@@ -2673,8 +2683,7 @@ fn run_audio_thread(
                         resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                         active_stream = Some((new_client, new_cap));
                         last_wasapi_packet_at = Instant::now();
-                        consecutive_stall_reconnects = 0;
-                        virtual_idle_logged = false;
+                        stall_watchdog.reset_hard();
                         info!(
                             track = label,
                             device = %dev_name,
@@ -2721,8 +2730,7 @@ fn run_audio_thread(
                         resampler = StereoCubicResampler::new(src_fmt.sample_rate);
                         active_stream = Some((new_client, new_cap));
                         last_wasapi_packet_at = Instant::now();
-                        consecutive_stall_reconnects = 0;
-                        virtual_idle_logged = false;
+                        stall_watchdog.reset_hard();
                         info!(
                             track = label,
                             device = %dev_name,
@@ -2828,7 +2836,7 @@ fn run_audio_thread(
                     break;
                 }
 
-                received_any_wasapi = true;
+                wasapi_packets_this_tick = wasapi_packets_this_tick.saturating_add(1);
                 temp_stereo_src.clear();
 
                 if num_frames > 0 {
@@ -2851,6 +2859,7 @@ fn run_audio_thread(
                             stream_peak_max = raw_peak;
                         }
                         if raw_peak > 0.0005 {
+                            wasapi_non_silent_this_tick = true;
                             non_silent_packets += 1;
                             if !logged_first_audio {
                                 logged_first_audio = true;
@@ -2917,14 +2926,15 @@ fn run_audio_thread(
             }
         }
 
-        if received_any_wasapi {
+        if wasapi_packets_this_tick > 0 {
             last_wasapi_packet_at = Instant::now();
-            if consecutive_stall_reconnects > 0 || virtual_idle_logged {
-                consecutive_stall_reconnects = 0;
-                virtual_idle_logged = false;
-            }
+            // Only reset the stall-reconnect backoff counter when real non-silent audio arrives OR
+            // sustained continuous delivery is established — prevents virtual audio enhancers
+            // (e.g. FxSound Speakers) that emit a single dummy silent buffer on Start() from
+            // resetting backoff to 5s and looping forever.
+            stall_watchdog.on_packets(wasapi_packets_this_tick, wasapi_non_silent_this_tick);
         } else if !device_lost && active_stream.is_some() && !is_idle_mixer {
-            let stall_window = wasapi_stall_backoff(consecutive_stall_reconnects);
+            let stall_window = wasapi_stall_backoff(stall_watchdog.consecutive_stalls);
             let check_interval = if is_system_loopback {
                 Duration::from_secs(5)
             } else {
@@ -2932,20 +2942,20 @@ fn run_audio_thread(
             };
             if last_watchdog_check.elapsed() >= check_interval {
                 last_watchdog_check = Instant::now();
+                let is_virtual = is_virtual_audio_device_name(&dev_name);
                 if is_standalone_mic {
                     if last_wasapi_packet_at.elapsed() >= stall_window {
-                        let next_backoff =
-                            wasapi_stall_backoff(consecutive_stall_reconnects.saturating_add(1));
+                        let next_attempt = stall_watchdog.on_stall_reconnect();
+                        let next_backoff = wasapi_stall_backoff(next_attempt);
                         warn!(
                             track = label,
                             device = %dev_name,
+                            virtual_device = is_virtual,
                             stall_secs = stall_window.as_secs(),
-                            attempt = consecutive_stall_reconnects + 1,
+                            attempt = next_attempt,
                             next_backoff_secs = next_backoff.as_secs(),
                             "WASAPI standalone microphone stalled (0 packets); reconnecting with exponential backoff"
                         );
-                        consecutive_stall_reconnects =
-                            consecutive_stall_reconnects.saturating_add(1);
                         device_lost = true;
                     }
                 } else if is_system_loopback {
@@ -2960,38 +2970,38 @@ fn run_audio_thread(
                             ep_inactive = true,
                             "WASAPI System Loopback endpoint left DEVICE_STATE_ACTIVE; reconnecting automatically"
                         );
-                        consecutive_stall_reconnects = 0;
-                        virtual_idle_logged = false;
+                        stall_watchdog.reset_hard();
                         device_lost = true;
-                    } else if consecutive_stall_reconnects >= MAX_VIRTUAL_STALL_RECONNECTS {
-                        // Virtual audio enhancers (FxSound Speakers, Voicemeeter, etc.) commonly
-                        // keep an active render session while delivering 0 loopback packets in
-                        // silence — pause aggressive reconnects until packets resume or the
-                        // endpoint changes/becomes inactive.
-                        if !virtual_idle_logged {
-                            virtual_idle_logged = true;
+                    } else if stall_watchdog.consecutive_stalls >= MAX_VIRTUAL_STALL_RECONNECTS {
+                        // Virtual audio enhancers (FxSound Speakers, Voicemeeter, VB-Cable, etc.)
+                        // commonly keep an active render session while delivering 0 loopback
+                        // packets in silence — stay on silence-fill and stop reconnecting until
+                        // real audio resumes or the endpoint changes/leaves DEVICE_STATE_ACTIVE.
+                        if !stall_watchdog.suppressed_logged {
+                            stall_watchdog.suppressed_logged = true;
                             info!(
                                 track = label,
                                 device = %dev_name,
-                                reconnect_attempts = consecutive_stall_reconnects,
-                                "Virtual/silent render device remained ACTIVE with 0 loopback packets after repeated reconnects; suppressing stall-reconnect loop until audio resumes or endpoint changes"
+                                virtual_device = is_virtual,
+                                reconnect_attempts = stall_watchdog.consecutive_stalls,
+                                "Virtual/silent render device remained ACTIVE with 0 loopback packets after repeated reconnects; staying on silence-fill until audio resumes or endpoint changes"
                             );
                         }
                     } else if last_wasapi_packet_at.elapsed() >= stall_window
                         && has_active_render_session_on(active_endpoint_id.as_deref())
                     {
-                        let next_attempt = consecutive_stall_reconnects.saturating_add(1);
+                        let next_attempt = stall_watchdog.on_stall_reconnect();
                         let next_backoff = wasapi_stall_backoff(next_attempt);
                         warn!(
                             track = label,
                             device = %dev_name,
+                            virtual_device = is_virtual,
                             ep_inactive = false,
                             stall_secs = stall_window.as_secs(),
                             attempt = next_attempt,
                             next_backoff_secs = next_backoff.as_secs(),
                             "WASAPI System Loopback stalled while playback is active (0 packets); reconnecting with backoff"
                         );
-                        consecutive_stall_reconnects = next_attempt;
                         device_lost = true;
                     }
                 }
@@ -3011,6 +3021,7 @@ fn run_audio_thread(
             } else if let Some(ref sys_ctrl) = system_controls {
                 sys_ctrl.update_peak(0.0);
             }
+            stall_watchdog.on_stream_reopened();
             last_reconnect_attempt = Instant::now();
             last_wasapi_packet_at = Instant::now();
         }
@@ -3032,7 +3043,7 @@ fn run_audio_thread(
         let produced_so_far = samples_emitted_48k + (pcm_48k_fifo.len() / 2) as u64;
 
         let lag = target_samples_48k.saturating_sub(produced_so_far);
-        let silence_threshold = if received_any_wasapi { 1920 } else { 720 };
+        let silence_threshold = if wasapi_packets_this_tick > 0 { 1920 } else { 720 };
         if lag >= silence_threshold {
             // Cap single fill chunk to 1 second so resume-from-sleep doesn't allocate huge buffers.
             let fill = (lag as usize).min(AUDIO_SAMPLE_RATE as usize);
@@ -3662,14 +3673,81 @@ fn decode_to_stereo_i16(raw: &[u8], num_frames: usize, fmt: SourceFormat, out: &
     }
 }
 
-/// Exponential backoff schedule (`5s -> 15s -> 30s -> 60s`) for WASAPI stall watchdog reconnects
-/// so virtual audio devices (e.g. `FxSound Speakers`, `Voicemeeter`) never loop every 5 seconds.
+/// Exponential backoff schedule (`5s -> 10s -> 20s -> 60s`) for WASAPI stall watchdog reconnects
+/// so virtual audio devices (e.g. `FxSound Speakers`, `Voicemeeter`, `VB-Cable`) never loop every 5 seconds.
 fn wasapi_stall_backoff(consecutive_stalls: u32) -> Duration {
     match consecutive_stalls {
         0 => Duration::from_secs(5),
-        1 => Duration::from_secs(15),
-        2 => Duration::from_secs(30),
+        1 => Duration::from_secs(10),
+        2 => Duration::from_secs(20),
         _ => Duration::from_secs(60),
+    }
+}
+
+/// Detects common virtual audio enhancers / software loopback drivers whose WASAPI endpoints
+/// frequently remain `DEVICE_STATE_ACTIVE` with an open render session while delivering 0 or
+/// brief silent loopback packets during silence.
+fn is_virtual_audio_device_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "fxsound",
+        "voicemeeter",
+        "vb-audio",
+        "cable input",
+        "cable output",
+        "virtual",
+        "steelseries sonar",
+        "nahimic",
+        "elgato wave",
+        "steam streaming",
+        "nvidia broadcast",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// State machine for the WASAPI dead-stream stall watchdog.
+/// Requires either real non-silent audio OR sustained continuous delivery (`>= 80` WASAPI packets,
+/// ~0.8 s) before resetting `consecutive_stalls`, so virtual audio devices that emit a single
+/// dummy silent buffer right after `IAudioClient::Start()` cannot reset backoff back to 5 seconds.
+#[derive(Debug, Default)]
+struct StallWatchdogState {
+    consecutive_stalls: u32,
+    packets_since_reopen: u32,
+    suppressed_logged: bool,
+}
+
+impl StallWatchdogState {
+    const SUSTAINED_PACKETS_TO_RESET: u32 = 80;
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn on_packets(&mut self, packet_count: u32, any_non_silent: bool) {
+        if packet_count == 0 {
+            return;
+        }
+        self.packets_since_reopen = self.packets_since_reopen.saturating_add(packet_count);
+        if any_non_silent || self.packets_since_reopen >= Self::SUSTAINED_PACKETS_TO_RESET {
+            self.consecutive_stalls = 0;
+            self.suppressed_logged = false;
+        }
+    }
+
+    fn on_stall_reconnect(&mut self) -> u32 {
+        self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
+        self.packets_since_reopen = 0;
+        self.consecutive_stalls
+    }
+
+    fn on_stream_reopened(&mut self) {
+        self.packets_since_reopen = 0;
+    }
+
+    fn reset_hard(&mut self) {
+        self.consecutive_stalls = 0;
+        self.packets_since_reopen = 0;
+        self.suppressed_logged = false;
     }
 }
 
@@ -3680,10 +3758,42 @@ mod tests {
     #[test]
     fn wasapi_stall_backoff_escalates_exponentially() {
         assert_eq!(wasapi_stall_backoff(0), Duration::from_secs(5));
-        assert_eq!(wasapi_stall_backoff(1), Duration::from_secs(15));
-        assert_eq!(wasapi_stall_backoff(2), Duration::from_secs(30));
+        assert_eq!(wasapi_stall_backoff(1), Duration::from_secs(10));
+        assert_eq!(wasapi_stall_backoff(2), Duration::from_secs(20));
         assert_eq!(wasapi_stall_backoff(3), Duration::from_secs(60));
         assert_eq!(wasapi_stall_backoff(10), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stall_watchdog_ignores_brief_silent_packets_after_reconnect() {
+        let mut wd = StallWatchdogState::new();
+        assert_eq!(wd.on_stall_reconnect(), 1);
+        // Simulate FxSound Speakers emitting 1-5 dummy silent packets immediately after reconnect:
+        // must NOT reset backoff counter back to 0.
+        for _ in 0..5 {
+            wd.on_packets(1, false);
+        }
+        assert_eq!(wd.consecutive_stalls, 1);
+        assert_eq!(wd.on_stall_reconnect(), 2);
+        assert_eq!(wasapi_stall_backoff(wd.consecutive_stalls), Duration::from_secs(20));
+
+        // Actual non-silent audio immediately resets backoff.
+        wd.on_packets(1, true);
+        assert_eq!(wd.consecutive_stalls, 0);
+
+        // Sustained continuous silent delivery (>= 80 packets) also resets backoff.
+        assert_eq!(wd.on_stall_reconnect(), 1);
+        wd.on_packets(StallWatchdogState::SUSTAINED_PACKETS_TO_RESET, false);
+        assert_eq!(wd.consecutive_stalls, 0);
+    }
+
+    #[test]
+    fn virtual_audio_device_name_detection() {
+        assert!(is_virtual_audio_device_name("FxSound Speakers (FxSound Audio Enhancer)"));
+        assert!(is_virtual_audio_device_name("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"));
+        assert!(is_virtual_audio_device_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(!is_virtual_audio_device_name("Speakers (Realtek(R) Audio)"));
+        assert!(!is_virtual_audio_device_name("Headphones (HyperX Cloud II)"));
     }
 
     #[test]

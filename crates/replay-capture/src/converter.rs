@@ -192,6 +192,9 @@ impl GpuConverter {
         let dst_tex = self.nv12_pool[self.pool_index].texture.clone();
         self.pool_index = (self.pool_index + 1) % pool_len;
 
+        // Single Flush() per frame (capture.rs does NOT flush on normal frames): ensures the
+        // VRAM CopyResource is submitted to WDDM before the separate `replay-encoder` thread
+        // maps `dst_tex` into NVENC/AMF via IMFDXGIDeviceManager.
         unsafe {
             self.d3d_context.CopyResource(&dst_tex, &src_tex);
             self.d3d_context.Flush();
@@ -327,6 +330,9 @@ impl GpuConverter {
 
         blt_res.context("ID3D11VideoContext::VideoProcessorBlt failed")?;
 
+        // Single Flush() per frame (capture.rs does NOT flush on normal frames): ensures
+        // VideoProcessorBlt completes in the D3D11 command queue before `replay-encoder` submits
+        // this NV12 texture to NVENC/AMF MFT on a separate thread.
         unsafe {
             self.d3d_context.Flush();
         }

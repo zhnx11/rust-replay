@@ -805,7 +805,7 @@ impl ReplayApp {
         }));
 
         let (ov_action_tx, ov_action_rx) = mpsc::channel::<OverlayAction>();
-        let overlay = match OverlayManager::start(ov_action_tx) {
+        let overlay = match OverlayManager::start(ov_action_tx, engine.overlay_visible_flag()) {
             Ok(mgr) => {
                 mgr.update_settings(
                     config.overlay_toasts_enabled,
@@ -6810,7 +6810,7 @@ impl ReplayApp {
             setting_row(
                 ui,
                 "Мини-индикатор REC / LIVE",
-                Some("Маленькая точка статуса в выбранном углу экрана"),
+                Some("Точка статуса в углу экрана (может снижать FPS в полноэкранных играх из-за DWM)"),
                 |ui| {
                     toggle_switch(ui, &mut self.draft.overlay_indicator_enabled, "", false);
                 },

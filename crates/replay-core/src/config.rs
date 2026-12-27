@@ -425,7 +425,10 @@ impl Default for AppConfig {
             auto_check_updates: true,
             minimize_to_tray_on_close: true,
             overlay_toasts_enabled: true,
-            overlay_indicator_enabled: true,
+            // Off by default: a permanent WS_EX_TOPMOST | WS_EX_LAYERED indicator over fullscreen
+            // games forces Windows DWM compositing instead of Direct Flip / Independent Flip (MPO),
+            // which can cut FPS in competitive titles like CS2.
+            overlay_indicator_enabled: false,
             overlay_corner: OverlayCorner::TopRight,
             overlay_hotkey: "Alt+F8".to_string(),
         }

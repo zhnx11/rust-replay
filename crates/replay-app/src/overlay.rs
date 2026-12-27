@@ -1,4 +1,5 @@
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -88,28 +89,34 @@ pub struct OverlayManager {
     win32_thread_id: u32,
     wake_hwnd: isize,
     cmd_tx: mpsc::Sender<OverlayCmd>,
+    any_visible: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl OverlayManager {
-    pub fn start(action_tx: mpsc::Sender<OverlayAction>) -> Result<Self> {
+    pub fn start(
+        action_tx: mpsc::Sender<OverlayAction>,
+        any_visible: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<OverlayCmd>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, isize)>>(1);
+        let visible_for_thread = Arc::clone(&any_visible);
 
         let handle = thread::Builder::new()
             .name("win32-overlay".to_string())
             .spawn(move || {
-                run_overlay_thread(cmd_rx, action_tx, ready_tx);
+                run_overlay_thread(cmd_rx, action_tx, visible_for_thread, ready_tx);
             })
             .context("Failed to spawn win32-overlay thread")?;
 
         match ready_rx.recv() {
             Ok(Ok((tid, wake_hwnd))) => {
-                info!("Safe native Win32 overlay initialized (WDA_EXCLUDEFROMCAPTURE active)");
+                info!("Safe native Win32 overlay initialized (WDA_EXCLUDEFROMCAPTURE active, all HWNDs hidden)");
                 Ok(Self {
                     win32_thread_id: tid,
                     wake_hwnd,
                     cmd_tx,
+                    any_visible,
                     join_handle: Some(handle),
                 })
             }
@@ -122,6 +129,11 @@ impl OverlayManager {
                 Err(anyhow::anyhow!("Overlay thread exited unexpectedly"))
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_any_visible(&self) -> bool {
+        self.any_visible.load(Ordering::Relaxed)
     }
 
     pub fn update_settings(&self, toasts_enabled: bool, indicator_enabled: bool, corner: OverlayCorner) {
@@ -192,15 +204,32 @@ struct OverlayRuntime {
     mic_muted: bool,
     // Toast animation state
     toast_active: bool,
+    toast_visible: bool,
     toast_started: Instant,
+    toast_last_alpha: Option<u8>,
+    toast_hold_timer_set: bool,
     toast_title: String,
     toast_subtitle: String,
     toast_kind: ToastKind,
     toast_canvas: Vec<u8>, // cached premultiplied BGRA bitmap for fast alpha fades
+    // Corner indicator state
+    indicator_visible: bool,
+    indicator_rendered_state: Option<(bool, OverlayCorner)>,
     // Quick panel state
     panel_visible: bool,
     hovered_button: Option<usize>,
     mouse_tracked: bool,
+    // Shared visibility flag for pipeline telemetry (true iff any HWND is currently shown).
+    any_visible: Arc<AtomicBool>,
+}
+
+impl OverlayRuntime {
+    fn sync_visible_flag(&self) {
+        self.any_visible.store(
+            self.toast_visible || self.indicator_visible || self.panel_visible,
+            Ordering::Relaxed,
+        );
+    }
 }
 
 static PANEL_BUTTON_RECTS: [(i32, i32, i32, i32); 6] = [
@@ -218,6 +247,7 @@ static OVERLAY_STATE: Mutex<Option<usize>> = Mutex::new(None);
 fn run_overlay_thread(
     cmd_rx: mpsc::Receiver<OverlayCmd>,
     action_tx: mpsc::Sender<OverlayAction>,
+    any_visible: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<(u32, isize)>>,
 ) {
     let init_res = create_overlay_windows();
@@ -229,6 +259,8 @@ fn run_overlay_thread(
         }
     };
 
+    any_visible.store(false, Ordering::Relaxed);
+
     let mut state = Box::new(OverlayRuntime {
         toast_hwnd,
         indicator_hwnd,
@@ -236,20 +268,26 @@ fn run_overlay_thread(
         cmd_rx,
         action_tx,
         toasts_enabled: true,
-        indicator_enabled: true,
+        indicator_enabled: false,
         corner: OverlayCorner::TopRight,
         is_recording: true,
         is_direct_recording: false,
         mic_muted: false,
         toast_active: false,
+        toast_visible: false,
         toast_started: Instant::now(),
+        toast_last_alpha: None,
+        toast_hold_timer_set: false,
         toast_title: String::new(),
         toast_subtitle: String::new(),
         toast_kind: ToastKind::Saved,
         toast_canvas: Vec::new(),
+        indicator_visible: false,
+        indicator_rendered_state: None,
         panel_visible: false,
         hovered_button: None,
         mouse_tracked: false,
+        any_visible,
     });
 
     let raw_ptr = (&mut *state as *mut OverlayRuntime) as usize;
@@ -271,6 +309,7 @@ fn run_overlay_thread(
     }
 
     *OVERLAY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    state.any_visible.store(false, Ordering::Relaxed);
     unsafe {
         if state.toast_active {
             let _ = KillTimer(Some(toast_hwnd), TIMER_TOAST_ANIM);
@@ -520,6 +559,9 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                 st.toast_kind = kind;
                 st.toast_started = Instant::now();
                 st.toast_active = true;
+                st.toast_visible = true;
+                st.toast_last_alpha = None;
+                st.toast_hold_timer_set = false;
                 st.toast_canvas = build_toast_bitmap(&st.toast_title, &st.toast_subtitle, st.toast_kind);
 
                 let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
@@ -536,6 +578,7 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                     let _ = ShowWindow(st.toast_hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, 16, None);
                 }
+                st.sync_visible_flag();
                 step_toast_animation(st);
             }
             OverlayCmd::ToggleQuickPanel => {
@@ -561,8 +604,22 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
     let alpha_f = if elapsed_ms < fade_in {
         (elapsed_ms / fade_in).clamp(0.0, 1.0)
     } else if elapsed_ms < hold_end {
+        // Sleep the timer across the static 2.6 s hold window instead of firing 160x @ 60 Hz.
+        if !st.toast_hold_timer_set {
+            let wait_ms = ((hold_end - elapsed_ms).ceil() as u32).max(16);
+            unsafe {
+                let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, wait_ms, None);
+            }
+            st.toast_hold_timer_set = true;
+        }
         1.0
     } else if elapsed_ms < total_end {
+        if st.toast_hold_timer_set {
+            unsafe {
+                let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, 16, None);
+            }
+            st.toast_hold_timer_set = false;
+        }
         (1.0 - (elapsed_ms - hold_end) / (total_end - hold_end)).clamp(0.0, 1.0)
     } else {
         hide_toast(st);
@@ -570,29 +627,49 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
     };
 
     let const_alpha = (alpha_f * 255.0).round() as u8;
+    if st.toast_last_alpha == Some(const_alpha) {
+        return;
+    }
+    st.toast_last_alpha = Some(const_alpha);
     let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
     commit_layered_surface(st.toast_hwnd, &st.toast_canvas, TOAST_W, TOAST_H, x, y, const_alpha);
 }
 
 fn hide_toast(st: &mut OverlayRuntime) {
     st.toast_active = false;
+    st.toast_visible = false;
+    st.toast_last_alpha = None;
+    st.toast_hold_timer_set = false;
     unsafe {
         let _ = KillTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM);
         let _ = ShowWindow(st.toast_hwnd, SW_HIDE);
     }
+    st.sync_visible_flag();
 }
 
 fn refresh_indicator(st: &mut OverlayRuntime) {
     if st.indicator_enabled && st.is_recording {
+        let desired = (st.is_direct_recording, st.corner);
+        if st.indicator_visible && st.indicator_rendered_state == Some(desired) {
+            return;
+        }
         let pixels = build_indicator_bitmap(st.is_direct_recording);
         let (x, y) = indicator_position(st.corner);
         commit_layered_surface(st.indicator_hwnd, &pixels, IND_W, IND_H, x, y, 235);
         unsafe {
             let _ = ShowWindow(st.indicator_hwnd, SW_SHOWNOACTIVATE);
         }
+        st.indicator_visible = true;
+        st.indicator_rendered_state = Some(desired);
+        st.sync_visible_flag();
     } else {
-        unsafe {
-            let _ = ShowWindow(st.indicator_hwnd, SW_HIDE);
+        if st.indicator_visible || st.indicator_rendered_state.is_some() {
+            unsafe {
+                let _ = ShowWindow(st.indicator_hwnd, SW_HIDE);
+            }
+            st.indicator_visible = false;
+            st.indicator_rendered_state = None;
+            st.sync_visible_flag();
         }
     }
 }
@@ -605,6 +682,7 @@ fn show_quick_panel(st: &mut OverlayRuntime) {
         let _ = ShowWindow(st.panel_hwnd, SW_SHOW);
         let _ = SetForegroundWindow(st.panel_hwnd);
     }
+    st.sync_visible_flag();
 }
 
 fn hide_quick_panel(st: &mut OverlayRuntime) {
@@ -614,6 +692,7 @@ fn hide_quick_panel(st: &mut OverlayRuntime) {
     unsafe {
         let _ = ShowWindow(st.panel_hwnd, SW_HIDE);
     }
+    st.sync_visible_flag();
 }
 
 fn render_quick_panel(st: &OverlayRuntime) {
