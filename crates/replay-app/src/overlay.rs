@@ -445,98 +445,115 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr_opt = OVERLAY_STATE.lock().ok().and_then(|g| *g);
-    let Some(raw) = ptr_opt else {
+    // Fast-path unhandled messages BEFORE dereferencing OVERLAY_STATE into `&mut OverlayRuntime`.
+    // Win32 APIs like ShowWindow/SetWindowPos/SetForegroundWindow synchronously re-enter this
+    // WndProc with WM_WINDOWPOSCHANGING/WM_SHOWWINDOW/WM_ACTIVATE on the same thread; forwarding
+    // them directly avoids creating an aliasing `&mut OverlayRuntime` while an outer handler holds it.
+    let handled = matches!(
+        msg,
+        WM_OVERLAY_WAKE | WM_TIMER | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_KEYDOWN
+    );
+    if !handled {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    };
-    let st = unsafe { &mut *(raw as *mut OverlayRuntime) };
-
-    match msg {
-        WM_OVERLAY_WAKE => {
-            process_overlay_commands(st);
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == TIMER_TOAST_ANIM => {
-            step_toast_animation(st);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE if hwnd == st.panel_hwnd => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if !st.mouse_tracked {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                unsafe {
-                    let _ = TrackMouseEvent(&mut tme);
-                }
-                st.mouse_tracked = true;
-            }
-            let new_hover = hit_test_panel_button(x, y);
-            if new_hover != st.hovered_button {
-                st.hovered_button = new_hover;
-                render_quick_panel(st);
-            }
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE if hwnd == st.panel_hwnd => {
-            st.mouse_tracked = false;
-            if st.hovered_button.is_some() {
-                st.hovered_button = None;
-                render_quick_panel(st);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN if hwnd == st.panel_hwnd => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if let Some(btn_idx) = hit_test_panel_button(x, y) {
-                match btn_idx {
-                    0 => {
-                        let _ = st.action_tx.send(OverlayAction::SaveReplay);
-                        hide_quick_panel(st);
-                    }
-                    1 => {
-                        st.is_direct_recording = !st.is_direct_recording;
-                        let _ = st.action_tx.send(OverlayAction::ToggleDirectRecording);
-                        render_quick_panel(st);
-                        refresh_indicator(st);
-                    }
-                    2 => {
-                        st.mic_muted = !st.mic_muted;
-                        let _ = st.action_tx.send(OverlayAction::ToggleMicMute);
-                        render_quick_panel(st);
-                    }
-                    3 => {
-                        st.is_recording = !st.is_recording;
-                        let _ = st.action_tx.send(OverlayAction::ToggleRecording);
-                        render_quick_panel(st);
-                        refresh_indicator(st);
-                    }
-                    4 => {
-                        let _ = st.action_tx.send(OverlayAction::OpenSettings);
-                        hide_quick_panel(st);
-                    }
-                    5 => {
-                        hide_quick_panel(st);
-                    }
-                    _ => {}
-                }
-            }
-            LRESULT(0)
-        }
-        WM_KEYDOWN if hwnd == st.panel_hwnd => {
-            if wparam.0 == VK_ESCAPE.0 as usize {
-                hide_quick_panel(st);
-                return LRESULT(0);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+
+    // Never allow a Rust panic to unwind across the Win32 `extern "system"` WndProc boundary
+    // (unwinding across FFI aborts the process with `Unknown Hard Error`).
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ptr_opt = OVERLAY_STATE.lock().ok().and_then(|g| *g);
+        let Some(raw) = ptr_opt else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        let st = unsafe { &mut *(raw as *mut OverlayRuntime) };
+
+        match msg {
+            WM_OVERLAY_WAKE => {
+                process_overlay_commands(st);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_TOAST_ANIM => {
+                step_toast_animation(st);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE if hwnd == st.panel_hwnd => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if !st.mouse_tracked {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    st.mouse_tracked = true;
+                }
+                let new_hover = hit_test_panel_button(x, y);
+                if new_hover != st.hovered_button {
+                    st.hovered_button = new_hover;
+                    render_quick_panel(st);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE if hwnd == st.panel_hwnd => {
+                st.mouse_tracked = false;
+                if st.hovered_button.is_some() {
+                    st.hovered_button = None;
+                    render_quick_panel(st);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN if hwnd == st.panel_hwnd => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(btn_idx) = hit_test_panel_button(x, y) {
+                    match btn_idx {
+                        0 => {
+                            let _ = st.action_tx.send(OverlayAction::SaveReplay);
+                            hide_quick_panel(st);
+                        }
+                        1 => {
+                            st.is_direct_recording = !st.is_direct_recording;
+                            let _ = st.action_tx.send(OverlayAction::ToggleDirectRecording);
+                            render_quick_panel(st);
+                            refresh_indicator(st);
+                        }
+                        2 => {
+                            st.mic_muted = !st.mic_muted;
+                            let _ = st.action_tx.send(OverlayAction::ToggleMicMute);
+                            render_quick_panel(st);
+                        }
+                        3 => {
+                            st.is_recording = !st.is_recording;
+                            let _ = st.action_tx.send(OverlayAction::ToggleRecording);
+                            render_quick_panel(st);
+                            refresh_indicator(st);
+                        }
+                        4 => {
+                            let _ = st.action_tx.send(OverlayAction::OpenSettings);
+                            hide_quick_panel(st);
+                        }
+                        5 => {
+                            hide_quick_panel(st);
+                        }
+                        _ => {}
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN if hwnd == st.panel_hwnd => {
+                if wparam.0 == VK_ESCAPE.0 as usize {
+                    hide_quick_panel(st);
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }))
+    .unwrap_or_else(|_| LRESULT(0))
 }
 
 fn process_overlay_commands(st: &mut OverlayRuntime) {
@@ -627,9 +644,12 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
             OverlayCmd::SetLanguage(lang) => {
                 if st.lang != lang {
                     st.lang = lang;
-                    // Drop cached toast bitmap so subsequent toasts render in the new language.
+                    // Invalidate cached toast bitmap so subsequent toasts render in the new
+                    // language, without blanking an actively animating toast canvas mid-fade.
                     st.toast_rendered_key = None;
-                    st.toast_canvas.clear();
+                    if !st.toast_active {
+                        st.toast_canvas.clear();
+                    }
                     if st.panel_visible {
                         render_quick_panel(st);
                     }
@@ -1255,6 +1275,19 @@ fn commit_layered_surface(
     screen_y: i32,
     const_alpha: u8,
 ) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return;
+    };
+    if bgra_premul.len() < expected_len {
+        return;
+    }
+
     unsafe {
         let mem_dc: HDC = CreateCompatibleDC(None);
         if mem_dc.is_invalid() {
@@ -1283,7 +1316,7 @@ fn commit_layered_surface(
             std::ptr::copy_nonoverlapping(
                 bgra_premul.as_ptr(),
                 bits_ptr as *mut u8,
-                bgra_premul.len(),
+                expected_len,
             );
         }
 
@@ -1319,5 +1352,19 @@ fn commit_layered_surface(
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(hbmp.into());
         let _ = DeleteDC(mem_dc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_layered_surface_ignores_empty_or_short_canvas_safely() {
+        // Must return early before touching GDI/DIB pointers when canvas is empty or undersized.
+        commit_layered_surface(HWND::default(), &[], TOAST_W, TOAST_H, 0, 0, 255);
+        commit_layered_surface(HWND::default(), &[0u8; 16], TOAST_W, TOAST_H, 0, 0, 255);
+        commit_layered_surface(HWND::default(), &[0u8; 16], 0, TOAST_H, 0, 0, 255);
+        commit_layered_surface(HWND::default(), &[0u8; 16], -10, 10, 0, 0, 255);
     }
 }

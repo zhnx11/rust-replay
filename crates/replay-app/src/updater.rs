@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,25 +75,46 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// Removes any leftover `rust-replay.exe.old` (or `.new`) left behind by a prior self-update.
+/// Builds a sibling path preserving the actual running executable filename (for example
+/// `rust-replay (1).exe` -> `rust-replay (1).exe.old` / `rust-replay (1).exe.new`).
+fn sibling_with_suffix(exe: &Path, suffix: &str) -> PathBuf {
+    let mut name = exe
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from(RELEASE_ASSET_NAME));
+    name.push(suffix);
+    exe.with_file_name(name)
+}
+
+/// Removes any leftover `.old` / `.new` binaries left behind by a prior self-update
+/// (both for the actual exe filename such as `rust-replay (1).exe.old` and legacy `rust-replay.exe.old`).
 pub fn cleanup_old_binary() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let old_path = exe.with_file_name("rust-replay.exe.old");
-    if old_path.exists() {
-        match std::fs::remove_file(&old_path) {
-            Ok(()) => info!(path = %old_path.display(), "Cleaned up previous rust-replay.exe.old"),
-            Err(err) => warn!(
-                path = %old_path.display(),
-                error = %err,
-                "Could not remove rust-replay.exe.old on startup"
-            ),
+    let old_candidates = [
+        sibling_with_suffix(&exe, ".old"),
+        exe.with_file_name("rust-replay.exe.old"),
+    ];
+    for old_path in old_candidates {
+        if old_path.exists() {
+            match std::fs::remove_file(&old_path) {
+                Ok(()) => info!(path = %old_path.display(), "Cleaned up previous backup binary"),
+                Err(err) => warn!(
+                    path = %old_path.display(),
+                    error = %err,
+                    "Could not remove previous backup binary on startup"
+                ),
+            }
         }
     }
-    let stale_new = exe.with_file_name("rust-replay.exe.new");
-    if stale_new.exists() {
-        let _ = std::fs::remove_file(&stale_new);
+    for stale_new in [
+        sibling_with_suffix(&exe, ".new"),
+        exe.with_file_name("rust-replay.exe.new"),
+    ] {
+        if stale_new.exists() {
+            let _ = std::fs::remove_file(&stale_new);
+        }
     }
 }
 
@@ -216,8 +237,8 @@ pub fn check_latest_release(current_version: &str) -> Result<UpdateCheckOutcome>
     }))
 }
 
-/// Downloads the updated `rust-replay.exe` to `<exe_dir>\rust-replay.exe.new`, validates the PE
-/// header (`MZ`), and returns the path to the staged `.new` file.
+/// Downloads the updated `rust-replay.exe` to `<current_exe>.new`, validates its exact byte size
+/// and PE header + section table integrity, and returns the path to the staged `.new` file.
 pub fn download_update_binary(
     download_url: &str,
     expected_size: u64,
@@ -225,7 +246,7 @@ pub fn download_update_binary(
     on_progress: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<PathBuf> {
     let current_exe = std::env::current_exe().context("Не удалось определить путь текущего .exe")?;
-    let staged_path = current_exe.with_file_name("rust-replay.exe.new");
+    let staged_path = sibling_with_suffix(&current_exe, ".new");
 
     if expected_size > 0 {
         progress.total.store(expected_size, Ordering::Relaxed);
@@ -352,9 +373,14 @@ pub fn download_update_binary(
         }
 
         file.flush().context("Ошибка сброса буфера файла обновления")?;
+        file.sync_all()
+            .context("Ошибка синхронизации файла обновления на диск")?;
+        drop(file);
+
         if total_written < 64 * 1024 || !header_checked {
             bail!("Скачанный файл слишком мал ({total_written} Б) или повреждён");
         }
+        validate_downloaded_pe_binary(&staged_path, expected_size, content_len)?;
         Ok(total_written)
     })();
 
@@ -372,16 +398,92 @@ pub fn download_update_binary(
     Ok(staged_path)
 }
 
-/// Atomically swaps `rust-replay.exe` -> `rust-replay.exe.old`, moves `staged_new` -> `rust-replay.exe`,
+/// Verifies that a downloaded Windows PE executable is complete (matches expected/HTTP size when
+/// known) and structurally valid (`MZ`, `e_lfanew`, `PE\0\0`, PE32/PE32+ optional header, and all
+/// section raw byte ranges fit within the downloaded file). Prevents swapping a truncated download
+/// over the user's running `.exe` (which causes Windows `Unknown Hard Error` on relaunch).
+fn validate_downloaded_pe_binary(
+    path: &Path,
+    expected_size: u64,
+    content_len: u64,
+) -> Result<()> {
+    let file_len = std::fs::metadata(path)
+        .context("Не удалось прочитать размер скачанного файла обновления")?
+        .len();
+    if expected_size > 0 && file_len != expected_size {
+        bail!(
+            "Скачанный файл обрезан: получено {file_len} Б, ожидалось {expected_size} Б"
+        );
+    }
+    if content_len > 0 && file_len != content_len {
+        bail!(
+            "Скачанный файл неполный: получено {file_len} Б из {content_len} Б"
+        );
+    }
+    if file_len < 1024 {
+        bail!("Скачанный файл слишком мал для PE-образа ({file_len} Б)");
+    }
+
+    let mut f = File::open(path).context("Не удалось открыть скачанный файл для проверки PE")?;
+    let header_read_len = (file_len as usize).min(16 * 1024);
+    let mut hdr = vec![0u8; header_read_len];
+    f.read_exact(&mut hdr)
+        .context("Не удалось прочитать PE-заголовок обновления")?;
+
+    if &hdr[0..2] != b"MZ" {
+        bail!("Отсутствует DOS-сигнатура MZ");
+    }
+    let pe_off = u32::from_le_bytes(hdr[0x3C..0x40].try_into().unwrap_or([0; 4])) as usize;
+    if pe_off < 0x40 || pe_off + 24 > hdr.len() {
+        bail!("Некорректное смещение PE-заголовка ({pe_off})");
+    }
+    if &hdr[pe_off..pe_off + 4] != b"PE\0\0" {
+        bail!("Отсутствует сигнатура PE\\0\\0");
+    }
+    let num_sections =
+        u16::from_le_bytes(hdr[pe_off + 6..pe_off + 8].try_into().unwrap_or([0; 2])) as usize;
+    let opt_hdr_size =
+        u16::from_le_bytes(hdr[pe_off + 20..pe_off + 22].try_into().unwrap_or([0; 2])) as usize;
+    let opt_off = pe_off + 24;
+    if opt_hdr_size < 2 || opt_off + opt_hdr_size > hdr.len() {
+        bail!("Повреждён Optional Header PE");
+    }
+    let opt_magic = u16::from_le_bytes(hdr[opt_off..opt_off + 2].try_into().unwrap_or([0; 2]));
+    if opt_magic != 0x10B && opt_magic != 0x20B {
+        bail!("Неизвестный формат PE Optional Header (0x{opt_magic:04X})");
+    }
+
+    let sec_table_off = opt_off + opt_hdr_size;
+    let sec_table_end = sec_table_off.saturating_add(num_sections.saturating_mul(40));
+    if num_sections == 0 || sec_table_end > hdr.len() {
+        bail!("Повреждена таблица секций PE (секций: {num_sections})");
+    }
+    for i in 0..num_sections {
+        let s = sec_table_off + i * 40;
+        let raw_size = u32::from_le_bytes(hdr[s + 16..s + 20].try_into().unwrap_or([0; 4])) as u64;
+        let raw_ptr = u32::from_le_bytes(hdr[s + 20..s + 24].try_into().unwrap_or([0; 4])) as u64;
+        if raw_size > 0 && raw_ptr.saturating_add(raw_size) > file_len {
+            bail!(
+                "Секция PE #{i} выходит за пределы файла ({} > {file_len} Б) — бинарник повреждён",
+                raw_ptr.saturating_add(raw_size)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Atomically swaps `<current_exe>` -> `<current_exe>.old`, moves `staged_new` -> `<current_exe>`,
 /// and spawns the new executable with `--relaunch` (preserving original CLI arguments) so it waits
 /// briefly for the old process to release the single-instance mutex and then deletes `.old`.
 pub fn apply_staged_update_and_relaunch(staged_new: &Path) -> Result<()> {
     let current_exe = std::env::current_exe().context("Не удалось определить путь текущего .exe")?;
-    let old_exe = current_exe.with_file_name("rust-replay.exe.old");
+    let old_exe = sibling_with_suffix(&current_exe, ".old");
 
     if !staged_new.exists() {
         bail!("Файл обновления {} не найден", staged_new.display());
     }
+    // Re-validate PE structure right before swap so we never replace a working binary with junk.
+    validate_downloaded_pe_binary(staged_new, 0, 0)?;
 
     // Remove any leftover .old from an earlier update first.
     if old_exe.exists() {
@@ -392,13 +494,13 @@ pub fn apply_staged_update_and_relaunch(staged_new: &Path) -> Result<()> {
     match std::fs::rename(&current_exe, &old_exe) {
         Ok(()) => {
             if let Err(err) = std::fs::rename(staged_new, &current_exe) {
-                // Roll back so the user is never left without rust-replay.exe!
+                // Roll back so the user is never left without the executable!
                 let _ = std::fs::rename(&old_exe, &current_exe);
-                return Err(err).context("Не удалось переименовать rust-replay.exe.new в rust-replay.exe");
+                return Err(err).context("Не удалось переименовать обновлённый .exe");
             }
             info!(
                 exe = %current_exe.display(),
-                "Swapped rust-replay.exe cleanly; launching updated version"
+                "Swapped executable cleanly; launching updated version"
             );
 
             let mut cmd = Command::new(&current_exe);
@@ -409,27 +511,18 @@ pub fn apply_staged_update_and_relaunch(staged_new: &Path) -> Result<()> {
             }
             cmd.arg("--relaunch");
             cmd.spawn()
-                .context("Обновление установлено, но не удалось перезапустить rust-replay.exe")?;
+                .context("Обновление установлено, но не удалось перезапустить rust-replay")?;
             Ok(())
         }
         Err(rename_err) => {
             // Fallback if antivirus briefly locks renaming the running binary: run a hidden
-            // PowerShell one-liner that waits for our PID to exit, replaces the .exe, and relaunches.
+            // PowerShell one-liner that waits for our PID to exit, replaces the .exe via
+            // `-LiteralPath` (safe with spaces, parentheses `(1)`, and brackets), and relaunches.
             warn!(
                 error = %rename_err,
                 "Direct .exe rename blocked; falling back to PID-wait PowerShell self-replace"
             );
-            let pid = std::process::id();
-            let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
-            let script = format!(
-                "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
-                 Start-Sleep -Milliseconds 300; \
-                 Move-Item -Force -Path '{}' -Destination '{}'; \
-                 Start-Process -FilePath '{}' -ArgumentList '--relaunch'",
-                esc(staged_new),
-                esc(&current_exe),
-                esc(&current_exe),
-            );
+            let script = build_ps_fallback_script(std::process::id(), staged_new, &current_exe);
             Command::new("powershell.exe")
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -438,6 +531,19 @@ pub fn apply_staged_update_and_relaunch(staged_new: &Path) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn build_ps_fallback_script(pid: u32, staged_new: &Path, current_exe: &Path) -> String {
+    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    format!(
+        "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+         Start-Sleep -Milliseconds 400; \
+         Move-Item -Force -LiteralPath '{}' -Destination '{}' -ErrorAction Stop; \
+         Start-Process -FilePath '{}' -ArgumentList '--relaunch'",
+        esc(staged_new),
+        esc(current_exe),
+        esc(current_exe),
+    )
 }
 
 fn query_http_status(request: *mut c_void) -> u32 {
@@ -673,5 +779,47 @@ mod tests {
             Arc::new(|| {}),
         );
         assert!(res.is_err(), "Unreachable endpoint must fail cleanly");
+    }
+
+    #[test]
+    fn sibling_paths_and_ps_script_preserve_parenthesized_exe_name() {
+        let exe = PathBuf::from(r"C:\Users\Test\Downloads\rust-replay (1).exe");
+        assert_eq!(
+            sibling_with_suffix(&exe, ".old"),
+            PathBuf::from(r"C:\Users\Test\Downloads\rust-replay (1).exe.old")
+        );
+        let staged = sibling_with_suffix(&exe, ".new");
+        let script = build_ps_fallback_script(4242, &staged, &exe);
+        assert!(script.contains("-LiteralPath"));
+        assert!(script.contains("-ErrorAction Stop"));
+        assert!(script.contains("rust-replay (1).exe"));
+    }
+
+    #[test]
+    fn pe_validator_accepts_current_exe_and_rejects_truncated_download() {
+        let current_exe = std::env::current_exe().expect("current_exe");
+        let real_len = std::fs::metadata(&current_exe).expect("metadata").len();
+        assert!(validate_downloaded_pe_binary(&current_exe, real_len, real_len).is_ok());
+        assert!(
+            validate_downloaded_pe_binary(&current_exe, real_len + 1024, 0).is_err(),
+            "Size mismatch vs expected_size must be rejected"
+        );
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let trunc_path = std::env::temp_dir().join(format!("rust-replay-trunc-{unique}.exe"));
+        let mut raw = vec![0u8; 4096];
+        {
+            let mut src = File::open(&current_exe).expect("open current_exe");
+            src.read_exact(&mut raw).expect("read header");
+        }
+        std::fs::write(&trunc_path, &raw).expect("write truncated exe");
+        assert!(
+            validate_downloaded_pe_binary(&trunc_path, 0, 0).is_err(),
+            "Truncated PE whose section table points past EOF must be rejected"
+        );
+        let _ = std::fs::remove_file(&trunc_path);
     }
 }

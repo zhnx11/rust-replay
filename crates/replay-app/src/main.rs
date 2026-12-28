@@ -10,8 +10,10 @@ mod updater;
 mod wgl_interop;
 
 use std::backtrace::Backtrace;
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,19 +25,23 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_ALWAYS,
+};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT,
     SetConsoleCtrlHandler,
 };
 use windows::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+    EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::core::{BOOL, HSTRING};
+use windows::core::{BOOL, HSTRING, PCWSTR};
 
 use replay_core::{
     AppConfig, AudioModeConfig, CaptureSource, OutputResolution, RateControlMode, ScaleMode,
@@ -344,6 +350,10 @@ impl CliArgs {
 }
 
 static CRASH_LOG_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+/// Pre-encoded null-terminated UTF-16 paths so `unhandled_seh_filter` can append crash reports
+/// with zero heap allocations or Rust std I/O locks.
+static CRASH_LOG_WIDE_PATHS: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
+static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct DualLogMakeWriter {
@@ -423,63 +433,58 @@ fn append_crash_report_to_logs(report: &str) {
     let _ = io::stderr().flush();
 }
 
-static FATAL_VEH_LOGGED: AtomicBool = AtomicBool::new(false);
-
-/// Returns `true` strictly for non-recoverable fatal Windows exception codes so normal C++/COM
-/// or debugger/thread-naming (`0x406D1388`) exceptions are NEVER logged to `rust-replay.log`.
-#[inline]
-fn is_fatal_veh_exception_code(code: u32) -> bool {
-    matches!(
-        code,
-        0xC000_0005 // EXCEPTION_ACCESS_VIOLATION
-        | 0xC000_00FD // EXCEPTION_STACK_OVERFLOW
-        | 0x4000_0015 // STATUS_FATAL_APP_EXIT
-        | 0xC000_027B // STATUS_STOWED_EXCEPTION (WinRT RoFailFastWithErrorContext)
-        | 0xC000_0409 // STATUS_STACK_BUFFER_OVERRUN (__fastfail)
-        | 0xC000_001D // EXCEPTION_ILLEGAL_INSTRUCTION
-        | 0xC000_0374 // STATUS_HEAP_CORRUPTION
-    )
+/// Fixed-capacity stack buffer for allocation-free formatting inside `unhandled_seh_filter`.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
 }
 
-unsafe extern "system" fn fatal_veh_handler(exception_info: *mut EXCEPTION_POINTERS) -> i32 {
-    if exception_info.is_null() {
-        return 0; // EXCEPTION_CONTINUE_SEARCH
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
     }
-    let rec = unsafe { (*exception_info).ExceptionRecord };
-    if rec.is_null() {
-        return 0;
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
-    let (code, flags, addr) = unsafe {
-        (
-            (*rec).ExceptionCode.0 as u32,
-            (*rec).ExceptionFlags,
-            (*rec).ExceptionAddress as usize,
-        )
-    };
-    if !is_fatal_veh_exception_code(code) {
-        return 0;
-    }
-    if FATAL_VEH_LOGGED.swap(true, Ordering::SeqCst) {
-        return 0;
-    }
-    let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    let tid = unsafe { GetCurrentThreadId() };
-    let bt = Backtrace::force_capture();
-    let report = format!(
-        "\n========================================================================\n\
-         [{ts}] FATAL NATIVE VEH EXCEPTION (v{})\n\
-         Thread ID: {tid}\n\
-         ExceptionCode: 0x{code:08X}  Flags: 0x{flags:08X}  Address: 0x{addr:016X}\n\
-         Backtrace:\n{bt}\n\
-         ========================================================================\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    append_crash_report_to_logs(&report);
-    0 // EXCEPTION_CONTINUE_SEARCH
 }
 
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let avail = N.saturating_sub(self.len);
+        let n = s.len().min(avail);
+        if n > 0 {
+            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+        }
+        Ok(())
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn WriteFile(
+        h_file: *mut core::ffi::c_void,
+        lp_buffer: *const u8,
+        n_number_of_bytes_to_write: u32,
+        lp_number_of_bytes_written: *mut u32,
+        lp_overlapped: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+static UNHANDLED_SEH_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Allocation-free, lock-free native crash logger installed via `SetUnhandledExceptionFilter`.
+/// Intentionally does NOT install a first-chance VEH (`AddVectoredExceptionHandler(1, ...)`) so
+/// recoverable `__try/__except` blocks inside `ntdll` / NVIDIA `nvoglv64.dll` / `nvwgf2umx.dll`
+/// are never hijacked and can never double-fault into `Unknown Hard Error`.
 unsafe extern "system" fn unhandled_seh_filter(exception_info: *const EXCEPTION_POINTERS) -> i32 {
-    let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    if UNHANDLED_SEH_LOGGED.swap(true, Ordering::SeqCst) {
+        return 0;
+    }
     let tid = unsafe { GetCurrentThreadId() };
     let (code, flags, addr) = if !exception_info.is_null() {
         let rec = unsafe { (*exception_info).ExceptionRecord };
@@ -497,15 +502,53 @@ unsafe extern "system" fn unhandled_seh_filter(exception_info: *const EXCEPTION_
     } else {
         (0, 0, 0)
     };
-    let report = format!(
-        "\n========================================================================\n\
-         [{ts}] FATAL NATIVE SEH CRASH (v{})\n\
-         Thread ID: {tid}\n\
-         ExceptionCode: 0x{code:08X}  Flags: 0x{flags:08X}  Address: 0x{addr:016X}\n\
-         ========================================================================\n",
+
+    let mut msg = StackBuf::<512>::new();
+    let _ = writeln!(
+        msg,
+        "\n========================================================================"
+    );
+    let _ = writeln!(
+        msg,
+        "FATAL NATIVE UNHANDLED SEH CRASH (v{})",
         env!("CARGO_PKG_VERSION")
     );
-    append_crash_report_to_logs(&report);
+    let _ = writeln!(
+        msg,
+        "Thread ID: {tid}  ExceptionCode: 0x{code:08X}  Flags: 0x{flags:08X}  Address: 0x{addr:016X}"
+    );
+    let _ = writeln!(
+        msg,
+        "========================================================================"
+    );
+
+    if let Some(paths) = CRASH_LOG_WIDE_PATHS.get() {
+        let bytes = msg.as_bytes();
+        for wide in paths {
+            unsafe {
+                if let Ok(handle) = CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_APPEND_DATA.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                ) {
+                    let mut written = 0u32;
+                    let _ = WriteFile(
+                        handle.0,
+                        bytes.as_ptr(),
+                        bytes.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    );
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+
     // EXCEPTION_CONTINUE_SEARCH = 0
     0
 }
@@ -542,7 +585,6 @@ fn install_crash_hooks() {
     }));
 
     unsafe {
-        let _ = AddVectoredExceptionHandler(1, Some(fatal_veh_handler));
         let _ = SetUnhandledExceptionFilter(Some(unhandled_seh_filter));
     }
 }
@@ -615,11 +657,22 @@ fn init_logging(headless_test: bool) {
             active_paths.push(cwd_path);
         }
     }
-    let _ = CRASH_LOG_PATHS.set(if active_paths.is_empty() {
+    let chosen_paths = if active_paths.is_empty() {
         candidates
     } else {
         active_paths
-    });
+    };
+    let wide_paths: Vec<Vec<u16>> = chosen_paths
+        .iter()
+        .map(|p| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        })
+        .collect();
+    let _ = CRASH_LOG_PATHS.set(chosen_paths);
+    let _ = CRASH_LOG_WIDE_PATHS.set(wide_paths);
 
     let writer = DualLogMakeWriter { files, also_stdout };
 
@@ -632,6 +685,7 @@ fn init_logging(headless_test: bool) {
         .with_writer(writer)
         .init();
 
+    LOGGING_INITIALIZED.store(true, Ordering::Release);
     install_crash_hooks();
 }
 
@@ -664,6 +718,25 @@ fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
 }
 
 fn main() -> Result<()> {
+    match run_main() {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if LOGGING_INITIALIZED.load(Ordering::Acquire) {
+                error!(error = %format!("{err:#}"), "Fatal startup/runtime error before exit");
+            } else {
+                let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+                let report = format!(
+                    "[{ts}] ERROR Fatal startup error (v{}): {err:#}\n",
+                    env!("CARGO_PKG_VERSION")
+                );
+                append_crash_report_to_logs(&report);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_main() -> Result<()> {
     let cli = CliArgs::parse()?;
     let headless_test = cli.test_save_after.is_some()
         || cli.test_preview_path.is_some()

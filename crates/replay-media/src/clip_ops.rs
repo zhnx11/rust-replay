@@ -1849,10 +1849,11 @@ fn enumerate_hw_video_mfts(output_subtype: GUID) -> Result<Vec<(String, IMFActiv
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, count as usize) };
         for slot in slice.iter_mut() {
             if let Some(act) = slot.take() {
-                let attrs: IMFAttributes = act.cast()?;
-                let name = read_attr_string(&attrs, &MFT_FRIENDLY_NAME_Attribute)
-                    .unwrap_or_else(|| "<HW MFT>".to_string());
-                out.push((name, act));
+                if let Ok(attrs) = act.cast::<IMFAttributes>() {
+                    let name = read_attr_string(&attrs, &MFT_FRIENDLY_NAME_Attribute)
+                        .unwrap_or_else(|| "<HW MFT>".to_string());
+                    out.push((name, act));
+                }
             }
         }
         unsafe { CoTaskMemFree(Some(ptr as *const _)) };
@@ -3498,47 +3499,59 @@ fn pack_nv12_sample_for_writer(
     }
 
     let copy_res = (|| -> Result<()> {
+        if dst_ptr.is_null() {
+            bail!("Destination NV12 IMFMediaBuffer::Lock returned null");
+        }
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
 
+        let mut used_2d = false;
         if let Ok(buf2d) = src_buf.cast::<IMF2DBuffer>() {
             let mut src_ptr: *mut u8 = std::ptr::null_mut();
             let mut pitch: i32 = 0;
-            unsafe {
-                buf2d.Lock2D(&mut src_ptr, &mut pitch)?;
+            if unsafe { buf2d.Lock2D(&mut src_ptr, &mut pitch) }.is_ok() {
+                // Only read via Lock2D when top-down (pitch > 0) and stride covers width;
+                // negative pitch points to the bottom scanline, so fall back to contiguous Lock().
+                if !src_ptr.is_null() && pitch > 0 && (pitch as usize) >= src_w as usize {
+                    let pitch_u = pitch as usize;
+                    let src_h_u = src_h as usize;
+                    let total_src = pitch_u.saturating_mul(src_h_u.saturating_add(src_h_u / 2));
+                    let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, total_src) };
+                    copy_or_scale_nv12(
+                        src_slice,
+                        src_w as usize,
+                        src_h_u,
+                        pitch_u,
+                        dst_slice,
+                        dst_w,
+                        dst_h,
+                    );
+                    used_2d = true;
+                }
+                unsafe {
+                    let _ = buf2d.Unlock2D();
+                }
             }
-            let pitch_u = (pitch.unsigned_abs() as usize).max(src_w as usize);
-            let src_h_u = src_h as usize;
-            let total_src = pitch_u * (src_h_u + src_h_u / 2);
-            let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, total_src) };
-            copy_or_scale_nv12(
-                src_slice,
-                src_w as usize,
-                src_h_u,
-                pitch_u,
-                dst_slice,
-                dst_w,
-                dst_h,
-            );
-            unsafe {
-                let _ = buf2d.Unlock2D();
-            }
-        } else {
+        }
+
+        if !used_2d {
             let mut src_ptr: *mut u8 = std::ptr::null_mut();
             let mut cur_len: u32 = 0;
             unsafe {
                 src_buf.Lock(&mut src_ptr, None, Some(&mut cur_len))?;
             }
-            let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, cur_len as usize) };
-            let stride = default_stride.max(src_w as usize);
-            copy_or_scale_nv12(
-                src_slice,
-                src_w as usize,
-                src_h as usize,
-                stride,
-                dst_slice,
-                dst_w,
-                dst_h,
-            );
+            if !src_ptr.is_null() && cur_len > 0 {
+                let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, cur_len as usize) };
+                let stride = default_stride.max(src_w as usize);
+                copy_or_scale_nv12(
+                    src_slice,
+                    src_w as usize,
+                    src_h as usize,
+                    stride,
+                    dst_slice,
+                    dst_w,
+                    dst_h,
+                );
+            }
             unsafe {
                 let _ = src_buf.Unlock();
             }

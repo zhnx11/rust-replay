@@ -2080,12 +2080,18 @@ fn extract_rgba_from_buffer(
     if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
         let mut scanline0 = std::ptr::null_mut();
         let mut pitch = 0i32;
-        if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() && !scanline0.is_null() {
-            let result = convert_bgrx_2d_to_rgba(scanline0, pitch, w, h, max_width, rgba_buf);
+        if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() {
+            let valid = !scanline0.is_null() && (pitch.unsigned_abs() as usize) >= w * 4;
+            if valid {
+                let result = convert_bgrx_2d_to_rgba(scanline0, pitch, w, h, max_width, rgba_buf);
+                unsafe {
+                    let _ = buf2d.Unlock2D();
+                }
+                return Ok(result);
+            }
             unsafe {
                 let _ = buf2d.Unlock2D();
             }
-            return Ok(result);
         }
     }
 
@@ -5053,6 +5059,14 @@ fn run_preview_audio_thread(
             };
             if let Ok(dst_ptr) = unsafe { render_client.GetBuffer(to_write) } {
                 let sample_count = (to_write as usize) * channels;
+                if dst_ptr.is_null()
+                    || !(dst_ptr as usize).is_multiple_of(std::mem::align_of::<f32>())
+                {
+                    unsafe {
+                        let _ = render_client.ReleaseBuffer(0, 0);
+                    }
+                    continue;
+                }
                 let dst_slice =
                     unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, sample_count) };
                 for frame_out in dst_slice.chunks_exact_mut(channels) {

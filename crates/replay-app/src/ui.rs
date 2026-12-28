@@ -678,7 +678,7 @@ pub fn run_tray_ui(
         ..Default::default()
     };
 
-    eframe::run_native(
+    if let Err(err) = eframe::run_native(
         "rust-replay",
         options,
         Box::new(move |cc| {
@@ -701,8 +701,11 @@ pub fn run_tray_ui(
             );
             Ok(Box::new(app))
         }),
-    )
-    .map_err(|err| anyhow::anyhow!("eframe::run_native failed: {err}"))
+    ) {
+        error!(error = %err, "eframe::run_native failed (OpenGL/WGL/winit initialization error)");
+        return Err(anyhow::anyhow!("eframe::run_native failed: {err}"));
+    }
+    Ok(())
 }
 
 struct ReplayApp {
@@ -797,6 +800,8 @@ struct ReplayApp {
     available_update: Option<AvailableUpdate>,
     downloading_update: Option<Arc<DownloadProgress>>,
     update_status: Option<(String, bool)>,
+    /// Staged `.new` executable deferred until `on_exit()` after GL/WGL teardown completes.
+    pending_update_relaunch: Option<PathBuf>,
 }
 
 impl ReplayApp {
@@ -1018,6 +1023,7 @@ impl ReplayApp {
             available_update: None,
             downloading_update: None,
             update_status: None,
+            pending_update_relaunch: None,
         };
         if !start_hidden {
             app.refresh_library();
@@ -2076,21 +2082,14 @@ impl ReplayApp {
                     self.downloading_update = None;
                     match res {
                         Ok(staged_path) => {
-                            info!(path = %staged_path.display(), "Applying staged update and relaunching");
+                            info!(
+                                path = %staged_path.display(),
+                                "Staged update verified; closing UI/GL before swapping executable"
+                            );
                             self.shutdown_background_workers();
-                            match apply_staged_update_and_relaunch(&staged_path) {
-                                Ok(()) => {
-                                    self.exiting = true;
-                                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                                }
-                                Err(err) => {
-                                    error!(error = %err, "Failed to apply downloaded update");
-                                    let msg = format!("Ошибка установки обновления: {err:#}");
-                                    self.update_status = Some((msg.clone(), true));
-                                    self.set_feedback(msg, true);
-                                    let _ = self.engine.start(self.active_config.clone());
-                                }
-                            }
+                            self.pending_update_relaunch = Some(staged_path);
+                            self.exiting = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
                         Err(err) => {
                             warn!(error = %err, "Failed to download update binary");
@@ -2885,6 +2884,15 @@ impl eframe::App for ReplayApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.shutdown_background_workers();
         self.zero_copy_presenter.destroy(gl);
+        if let Some(staged_path) = self.pending_update_relaunch.take() {
+            if let Err(err) = apply_staged_update_and_relaunch(&staged_path) {
+                error!(
+                    path = %staged_path.display(),
+                    error = %format!("{err:#}"),
+                    "Failed to apply staged update during exit"
+                );
+            }
+        }
     }
 }
 

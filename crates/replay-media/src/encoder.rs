@@ -1238,7 +1238,7 @@ impl HardwareEncoder {
     }
 
     fn extract_packet(&self, sample: &IMFSample) -> Result<EncodedPacket> {
-        let default_duration = 10_000_000i64 / self.config.fps as i64;
+        let default_duration = 10_000_000i64 / self.config.fps.max(1) as i64;
         let pts_100ns = unsafe { sample.GetSampleTime().unwrap_or(0) };
         let duration_100ns = unsafe { sample.GetSampleDuration().unwrap_or(default_duration) };
         let is_keyframe =
@@ -1617,10 +1617,11 @@ fn enumerate_hardware_activates(output_subtype: Option<GUID>) -> Result<Vec<(Str
         let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
         for slot in slice.iter_mut() {
             if let Some(activate) = slot.take() {
-                let attrs: IMFAttributes = activate.cast()?;
-                let name = get_allocated_attr_string(&attrs, &MFT_FRIENDLY_NAME_Attribute)
-                    .unwrap_or_else(|| "<Unknown Hardware MFT>".to_string());
-                results.push((name, activate));
+                if let Ok(attrs) = activate.cast::<IMFAttributes>() {
+                    let name = get_allocated_attr_string(&attrs, &MFT_FRIENDLY_NAME_Attribute)
+                        .unwrap_or_else(|| "<Unknown Hardware MFT>".to_string());
+                    results.push((name, activate));
+                }
             }
         }
         unsafe {

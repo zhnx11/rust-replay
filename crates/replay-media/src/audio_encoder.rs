@@ -175,6 +175,9 @@ impl AacEncoder {
         }
 
         let frames = pcm_interleaved_i16.len() / AUDIO_CHANNELS as usize;
+        if frames == 0 {
+            return Ok(());
+        }
         let byte_len = (frames * AUDIO_BYTES_PER_FRAME as usize) as u32;
         let duration_hns = (frames as i64 * 10_000_000) / AUDIO_SAMPLE_RATE as i64;
 
@@ -184,6 +187,10 @@ impl AacEncoder {
             buffer
                 .Lock(&mut dst, None, None)
                 .context("IMFMediaBuffer::Lock failed")?;
+            if dst.is_null() {
+                let _ = buffer.Unlock();
+                anyhow::bail!("IMFMediaBuffer::Lock(audio) returned null pointer");
+            }
             std::ptr::copy_nonoverlapping(
                 pcm_interleaved_i16.as_ptr() as *const u8,
                 dst,

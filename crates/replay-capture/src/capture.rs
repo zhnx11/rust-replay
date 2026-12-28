@@ -218,55 +218,62 @@ pub fn find_matching_window(query: &str) -> Option<WindowInfo> {
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // CRITICAL: Check PID *before* calling GetWindowTextLengthW/GetWindowTextW!
-    // Calling GetWindowText* on a window belonging to our own process sends a synchronous
-    // WM_GETTEXT message to the UI thread, which deadlocks if the UI thread is busy.
-    let mut pid: u32 = 0;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if lparam.0 == 0 {
+        return BOOL(0);
     }
-    if pid == 0 || pid == std::process::id() {
-        return BOOL(1);
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // CRITICAL: Check PID *before* calling GetWindowTextLengthW/GetWindowTextW!
+        // Calling GetWindowText* on a window belonging to our own process sends a synchronous
+        // WM_GETTEXT message to the UI thread, which deadlocks if the UI thread is busy.
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() {
+            return BOOL(1);
+        }
 
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        return BOOL(1);
-    }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
 
-    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return BOOL(1);
-    }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
 
-    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
-    if title_len <= 0 {
-        return BOOL(1);
-    }
+        let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+        if title_len <= 0 {
+            return BOOL(1);
+        }
 
-    let mut title_buf = vec![0u16; (title_len as usize) + 1];
-    let copied = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
-    if copied <= 0 {
-        return BOOL(1);
-    }
-    let raw_title = String::from_utf16_lossy(&title_buf[..copied as usize]);
-    let title = sanitize_window_title(&raw_title);
-    if title.is_empty() {
-        return BOOL(1);
-    }
+        let mut title_buf = vec![0u16; (title_len as usize).saturating_add(1)];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        if copied <= 0 {
+            return BOOL(1);
+        }
+        let copied_len = (copied as usize).min(title_buf.len());
+        let raw_title = String::from_utf16_lossy(&title_buf[..copied_len]);
+        let title = sanitize_window_title(&raw_title);
+        if title.is_empty() {
+            return BOOL(1);
+        }
 
-    let exe_name = query_process_exe_name(pid).unwrap_or_default();
-    if is_excluded_system_window(&exe_name, &title) {
-        return BOOL(1);
-    }
+        let exe_name = query_process_exe_name(pid).unwrap_or_default();
+        if is_excluded_system_window(&exe_name, &title) {
+            return BOOL(1);
+        }
 
-    let list = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
-    list.push(WindowInfo {
-        hwnd: hwnd.0 as isize,
-        pid,
-        exe_name,
-        title,
-    });
-    BOOL(1)
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
+        list.push(WindowInfo {
+            hwnd: hwnd.0 as isize,
+            pid,
+            exe_name,
+            title,
+        });
+        BOOL(1)
+    }))
+    .unwrap_or(BOOL(1))
 }
 
 fn query_process_exe_name(pid: u32) -> Option<String> {
@@ -2427,5 +2434,11 @@ mod tests {
             select_dxgi_output_index(&only_display2, Some(r"\\.\DISPLAY1"), true),
             Some(0)
         );
+    }
+
+    #[test]
+    fn enum_windows_proc_rejects_null_lparam_without_ub() {
+        let res = unsafe { enum_windows_proc(HWND::default(), LPARAM(0)) };
+        assert_eq!(res, BOOL(0));
     }
 }

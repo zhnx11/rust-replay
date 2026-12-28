@@ -727,7 +727,13 @@ fn write_sample(
         buffer
             .Lock(&mut dst_ptr, None, None)
             .context("IMFMediaBuffer::Lock failed")?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, data.len());
+        if dst_ptr.is_null() {
+            let _ = buffer.Unlock();
+            bail!("IMFMediaBuffer::Lock returned null pointer");
+        }
+        if !data.is_empty() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr, data.len());
+        }
         buffer
             .Unlock()
             .context("IMFMediaBuffer::Unlock failed")?;
