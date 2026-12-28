@@ -37,9 +37,10 @@ use replay_capture::{
     enumerate_windows,
 };
 use replay_core::{
-    AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, ClipNotesStore, CodecChoice,
-    ColorRangeMode, EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode,
-    RateControlMode, SaveSoundPreset, SavedReplayInfo, ScaleMode, validate_clip_rename,
+    AppConfig, AppLanguage, AudioModeConfig, CaptureBackendChoice, CaptureSource, ClipNotesStore,
+    CodecChoice, ColorRangeMode, EncoderLatencyMode, OutputResolution, OverlayCorner,
+    PreviewZeroCopyMode, RateControlMode, SaveSoundPreset, SavedReplayInfo, ScaleMode,
+    validate_clip_rename,
 };
 use replay_media::{
     AudioMixSettings, ClipOpResult, CompressBackend, CompressMode, CompressRequest, Mp4ClipMeta,
@@ -49,6 +50,12 @@ use replay_media::{
 };
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
+use crate::i18n::{
+    Language, app_language_option_label, capture_backend_label, color_range_label, corner_label,
+    format_bytes_human_lang, format_duration_short_lang, latency_mode_label,
+    preview_zero_copy_label, resolution_label, resolve_language, scale_mode_label,
+    sound_preset_label, tr,
+};
 use crate::overlay::{OverlayAction, OverlayManager, ToastKind};
 use crate::platform::{
     apply_autostart, copy_file_to_clipboard, delete_file_to_recycle_bin, get_disk_space_bytes,
@@ -64,8 +71,7 @@ use crate::ui_widgets::{
     BG_ELEVATED, BG_RAIL, BG_SUBBAR, BG_TOPBAR, BORDER_HOVER, BORDER_SUBTLE, BORDER_TOPBAR,
     MiniIcon, NavTab, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card, card_section_title,
     draw_folder_icon, draw_game_pill, draw_mini_icon, draw_search_icon, draw_vu_meter,
-    format_bytes_human, format_clip_duration, format_clip_duration_tenths, format_duration_short,
-    format_mm_ss, game_accent_color, hotkey_keycap_bind_button, mini_icon_button, mini_toggle,
+    format_bytes_human, format_clip_duration, format_clip_duration_tenths, format_mm_ss, game_accent_color, hotkey_keycap_bind_button, mini_icon_button, mini_toggle,
     mode_card, page_header, preset_chip, rail_nav_button, render_empty_library_steps, segment_pill,
     segmented_container, semibold_family, setting_divider, setting_row, toggle_switch,
     topbar_hotkey_action,
@@ -725,12 +731,21 @@ struct ReplayApp {
     library_clips: Vec<LibraryClip>,
     library_games: Vec<(String, usize)>,
     library_total_bytes: u64,
+    library_revision: u64,
+    library_loaded: bool,
+    filtered_cache_rev: u64,
+    filtered_cache_game: Option<String>,
+    filtered_cache_query: String,
+    filtered_indices_cache: Vec<usize>,
+    filtered_bytes_cache: u64,
     disk_space: Option<(u64, u64)>,
     selected_game_filter: Option<String>,
     search_query: String,
     clip_meta_cache: ClipMetaCache,
     clip_notes: ClipNotesStore,
-    thumb_service: ThumbnailService,
+    /// Lazily initialized on first visible UI open so `--autostart` tray boots spawn zero
+    /// preview/thumbnail worker threads and perform zero disk scans.
+    thumb_service: Option<ThumbnailService>,
     thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
     thumb_lru: VecDeque<PathBuf>,
     active_preview: Option<ActivePreview>,
@@ -761,6 +776,12 @@ struct ReplayApp {
     _tray_icon: Option<TrayIcon>,
     save_menu_item: Option<MenuItem>,
     toggle_menu_item: Option<MenuItem>,
+    open_menu_item: Option<MenuItem>,
+    folder_menu_item: Option<MenuItem>,
+    exit_menu_item: Option<MenuItem>,
+
+    // Active resolved UI language (`RU / EN / UK / PL`)
+    lang: Language,
 
     // Window & transient feedback state
     window_visible: bool,
@@ -792,21 +813,46 @@ impl ReplayApp {
         start_hidden: bool,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
-        let microphones = enumerate_microphones();
-        let output_devices = enumerate_output_devices();
-        let audio_session_apps = enumerate_audio_session_apps();
-        let default_output_hands_free = default_device_is_hands_free(false);
-        let default_mic_hands_free = default_device_is_hands_free(true);
-        let available_windows = enumerate_windows();
-
-        let thumb_ctx = ctx.clone();
-        let thumb_service = ThumbnailService::new(Arc::new(move || {
-            thumb_ctx.request_repaint();
-        }));
+        let lang = resolve_language(config.language);
+        let (
+            microphones,
+            output_devices,
+            audio_session_apps,
+            default_output_hands_free,
+            default_mic_hands_free,
+            available_windows,
+            thumb_service,
+        ) = if start_hidden {
+            // Lazy UI init for `--autostart` tray launch: defer device/window enumeration,
+            // clips folder scanning, and thumbnail worker thread until first ShowWindow.
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                Vec::new(),
+                None,
+            )
+        } else {
+            let thumb_ctx = ctx.clone();
+            (
+                enumerate_microphones(),
+                enumerate_output_devices(),
+                enumerate_audio_session_apps(),
+                default_device_is_hands_free(false),
+                default_device_is_hands_free(true),
+                enumerate_windows(),
+                Some(ThumbnailService::new(Arc::new(move || {
+                    thumb_ctx.request_repaint();
+                }))),
+            )
+        };
 
         let (ov_action_tx, ov_action_rx) = mpsc::channel::<OverlayAction>();
         let overlay = match OverlayManager::start(ov_action_tx, engine.overlay_visible_flag()) {
             Ok(mgr) => {
+                mgr.set_language(lang);
                 mgr.update_settings(
                     config.overlay_toasts_enabled,
                     config.overlay_indicator_enabled,
@@ -862,15 +908,17 @@ impl ReplayApp {
             }));
         }
 
-        let (tray_icon, save_menu_item, toggle_menu_item) = setup_tray(
-            &ctx,
-            &cmd_tx,
-            &config.hotkey,
-            engine.is_running(),
-            icon_rgba,
-            icon_w,
-            icon_h,
-        );
+        let (tray_icon, save_menu_item, toggle_menu_item, open_menu_item, folder_menu_item, exit_menu_item) =
+            setup_tray(
+                &ctx,
+                &cmd_tx,
+                &config.hotkey,
+                engine.is_running(),
+                lang,
+                icon_rgba,
+                icon_w,
+                icon_h,
+            );
 
         let (hotkey_controller, hotkey_conflicts) = Self::spawn_hotkeys(&config, &cmd_tx, &ctx);
         let (custom_res_w, custom_res_h) = match config.output_resolution {
@@ -916,6 +964,13 @@ impl ReplayApp {
             library_clips: Vec::new(),
             library_games: Vec::new(),
             library_total_bytes: 0,
+            library_revision: 0,
+            library_loaded: false,
+            filtered_cache_rev: u64::MAX,
+            filtered_cache_game: None,
+            filtered_cache_query: String::new(),
+            filtered_indices_cache: Vec::new(),
+            filtered_bytes_cache: 0,
             disk_space: None,
             selected_game_filter: None,
             search_query: String::new(),
@@ -946,6 +1001,10 @@ impl ReplayApp {
             _tray_icon: tray_icon,
             save_menu_item,
             toggle_menu_item,
+            open_menu_item,
+            folder_menu_item,
+            exit_menu_item,
+            lang,
             window_visible: !start_hidden,
             tray_idle_active: false,
             pending_initial_hide: start_hidden,
@@ -960,8 +1019,8 @@ impl ReplayApp {
             downloading_update: None,
             update_status: None,
         };
-        app.refresh_library();
         if !start_hidden {
+            app.refresh_library();
             // Queue visible library thumbnails immediately on first launch so cards render
             // real preview frames right away without waiting for tray hide/reopen or clicks.
             app.prefetch_library_thumbnails();
@@ -1032,6 +1091,55 @@ impl ReplayApp {
             });
     }
 
+    fn ensure_thumb_service(&mut self) -> &mut ThumbnailService {
+        if self.thumb_service.is_none() {
+            let thumb_ctx = self.ctx.clone();
+            self.thumb_service = Some(ThumbnailService::new(Arc::new(move || {
+                thumb_ctx.request_repaint();
+            })));
+        }
+        self.thumb_service
+            .as_mut()
+            .expect("thumb_service initialized")
+    }
+
+    fn sync_tray_labels(&self) {
+        let t = tr(self.lang);
+        if let Some(ref item) = self.save_menu_item {
+            item.set_text(format!("{} ({})", t.tray_save_replay, self.active_config.hotkey));
+        }
+        if let Some(ref item) = self.toggle_menu_item {
+            let running = self.engine.is_running();
+            item.set_text(if running { t.tray_pause } else { t.tray_resume });
+        }
+        if let Some(ref item) = self.open_menu_item {
+            item.set_text(t.tray_open_app);
+        }
+        if let Some(ref item) = self.folder_menu_item {
+            item.set_text(t.tray_open_folder);
+        }
+        if let Some(ref item) = self.exit_menu_item {
+            item.set_text(t.tray_exit);
+        }
+        if let Some(ref tray) = self._tray_icon {
+            let _ = tray.set_tooltip(Some(t.tray_tooltip));
+        }
+    }
+
+    fn apply_language_immediately(&mut self, pref: AppLanguage) {
+        self.draft.language = pref;
+        self.active_config.language = pref;
+        let next_lang = resolve_language(pref);
+        self.lang = next_lang;
+        if let Err(err) = self.active_config.save_to(&self.config_path) {
+            warn!(error = %err, "Failed to persist language preference to config.toml");
+        }
+        if let Some(ref ov) = self.overlay {
+            ov.set_language(next_lang);
+        }
+        self.sync_tray_labels();
+    }
+
     fn set_feedback(&mut self, msg: impl Into<String>, is_err: bool) {
         self.ui_feedback = Some((msg.into(), is_err, Instant::now()));
     }
@@ -1042,6 +1150,8 @@ impl ReplayApp {
         self.library_clips = clips;
         self.library_games = games;
         self.library_total_bytes = total_bytes;
+        self.library_loaded = true;
+        self.library_revision = self.library_revision.wrapping_add(1);
         self.disk_space = get_disk_space_bytes(&dir);
 
         // Drop textures for clips that no longer exist.
@@ -1219,8 +1329,10 @@ impl ReplayApp {
         let cleared_thumbs = self.thumb_textures.len();
         self.thumb_textures.clear();
         self.thumb_lru.clear();
-        self.thumb_service.clear_tracking();
-        let _ = self.thumb_service.poll_ready();
+        if let Some(ref mut ts) = self.thumb_service {
+            ts.clear_tracking();
+            let _ = ts.poll_ready();
+        }
         if let Some(gl) = gl {
             self.zero_copy_presenter.release_clip_slots_if_stale(gl);
         }
@@ -1584,6 +1696,8 @@ impl ReplayApp {
         };
 
         let AppConfig {
+            config_version: _,
+            language: _,
             buffer_secs,
             fps,
             bitrate_mbps,
@@ -1681,12 +1795,17 @@ impl ReplayApp {
 
     fn prefetch_library_thumbnails(&mut self) {
         const PREFETCH_LIMIT: usize = 24;
+        if self.library_clips.is_empty() {
+            return;
+        }
+        self.ensure_thumb_service();
         let mut queued = 0usize;
-        for clip in self.library_clips.iter().take(PREFETCH_LIMIT) {
-            if !self.thumb_textures.contains_key(&clip.path) {
-                self.thumb_service
-                    .request(clip.path.clone(), clip.size_bytes, clip.modified);
-                queued += 1;
+        if let Some(ref mut ts) = self.thumb_service {
+            for clip in self.library_clips.iter().take(PREFETCH_LIMIT) {
+                if !self.thumb_textures.contains_key(&clip.path) {
+                    ts.request(clip.path.clone(), clip.size_bytes, clip.modified);
+                    queued += 1;
+                }
             }
         }
         if queued > 0 {
@@ -1708,7 +1827,9 @@ impl ReplayApp {
         while self.thumb_textures.len() > MAX_CACHED_THUMB_TEXTURES {
             if let Some(oldest) = self.thumb_lru.pop_front() {
                 self.thumb_textures.remove(&oldest);
-                self.thumb_service.forget(&oldest);
+                if let Some(ref mut ts) = self.thumb_service {
+                    ts.forget(&oldest);
+                }
             } else {
                 break;
             }
@@ -1729,13 +1850,19 @@ impl ReplayApp {
         if let Some(pos) = self.thumb_lru.iter().position(|p| p.as_path() == path) {
             self.thumb_lru.remove(pos);
         }
-        self.thumb_service.forget(path);
+        if let Some(ref mut ts) = self.thumb_service {
+            ts.forget(path);
+        }
         self.thumb_textures.remove(path)
     }
 
     fn poll_background_thumbnails(&mut self, ctx: &egui::Context) {
+        let ready_items = match self.thumb_service.as_mut() {
+            Some(ts) => ts.poll_ready(),
+            None => return,
+        };
         let mut loaded_any = false;
-        for ready in self.thumb_service.poll_ready() {
+        for ready in ready_items {
             let img = egui::ColorImage::from_rgba_unmultiplied(
                 [ready.width as usize, ready.height as usize],
                 &ready.rgba,
@@ -1768,10 +1895,11 @@ impl ReplayApp {
                     self.tray_idle_active = false;
                     self.pending_initial_hide = false;
                     self.last_shown_at = Some(Instant::now());
-                    // Reset any stale tracking and immediately prefetch visible clip thumbnails
-                    // so cards render with real frames on open without needing extra clicks.
-                    self.thumb_service.clear_tracking();
-                    let _ = self.thumb_service.poll_ready();
+                    // Lazily initialize ThumbnailService on first ShowWindow, clear stale tracking,
+                    // and prefetch visible clip thumbnails immediately.
+                    let ts = self.ensure_thumb_service();
+                    ts.clear_tracking();
+                    let _ = ts.poll_ready();
                     self.prefetch_library_thumbnails();
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -1787,20 +1915,20 @@ impl ReplayApp {
                 }
                 UiCommand::ReplaySaved(info) => {
                     info!(path = %info.path.display(), "UI notified of saved clip");
-                    self.refresh_library();
+                    if self.window_visible || self.library_loaded {
+                        self.refresh_library();
+                    }
                     if self.window_visible {
                         ctx.request_repaint();
                     }
+                    let t = tr(self.lang);
+                    let title = if info.is_direct_recording {
+                        t.toast_recording_saved
+                    } else {
+                        t.toast_replay_saved
+                    };
                     self.set_feedback(
-                        format!(
-                            "{} ({:.1} МБ)",
-                            if info.is_direct_recording {
-                                "Запись сохранена"
-                            } else {
-                                "Откат сохранён"
-                            },
-                            info.size_mb
-                        ),
+                        format!("{title} ({:.1} {})", info.size_mb, t.unit_mb),
                         false,
                     );
                     if let Some(ref ov) = self.overlay {
@@ -1810,25 +1938,22 @@ impl ReplayApp {
                             st.is_direct_recording,
                             self.engine.is_mic_muted(),
                         );
-                        let title = if info.is_direct_recording {
-                            "Запись сохранена"
-                        } else {
-                            "Откат сохранён"
-                        };
-                        let dur_label = format_duration_short(info.duration_secs.round() as u32);
+                        let dur_label =
+                            format_duration_short_lang(self.lang, info.duration_secs.round() as u32);
                         ov.show_toast(
                             title,
-                            format!("{dur_label} • {:.1} МБ", info.size_mb),
+                            format!("{dur_label} • {:.1} {}", info.size_mb, t.unit_mb),
                             ToastKind::Saved,
                         );
                     }
                 }
                 UiCommand::ReplaySaveFailed(reason) => {
                     warn!(reason = %reason, "UI notified of replay save failure");
-                    self.set_feedback(format!("Ошибка сохранения: {reason}"), true);
+                    let t = tr(self.lang);
+                    self.set_feedback(format!("{}: {reason}", t.toast_save_failed), true);
                     if let Some(ref ov) = self.overlay {
                         let short_reason: String = reason.chars().take(48).collect();
-                        ov.show_toast("Ошибка сохранения", short_reason, ToastKind::Error);
+                        ov.show_toast(t.toast_save_failed, short_reason, ToastKind::Error);
                     }
                 }
                 UiCommand::ToggleRecording => {
@@ -1836,16 +1961,17 @@ impl ReplayApp {
                 }
                 UiCommand::ToggleMicMute => {
                     let muted = self.engine.toggle_mic_mute();
+                    let t = tr(self.lang);
                     if let Some(ref ov) = self.overlay {
                         let st = self.engine.status();
                         ov.update_state(st.is_recording, st.is_direct_recording, muted);
                         ov.show_toast(
                             if muted {
-                                "Микрофон выключен"
+                                t.toast_mic_muted
                             } else {
-                                "Микрофон включён"
+                                t.toast_mic_unmuted
                             },
-                            "Быстрая панель",
+                            t.hotkey_overlay,
                             ToastKind::Info,
                         );
                     }
@@ -1875,83 +2001,73 @@ impl ReplayApp {
                 }
                 UiCommand::EngineRestartFinished(res) => {
                     self.is_restarting = false;
+                    let t = tr(self.lang);
                     match res {
                         Ok(()) => {
-                            if let Some(ref item) = self.toggle_menu_item {
-                                item.set_text("Пауза записи");
-                            }
+                            self.sync_tray_labels();
                             if let Some(ref ov) = self.overlay {
                                 ov.update_state(true, false, self.engine.is_mic_muted());
                             }
-                            self.set_feedback("Изменения применены", false);
+                            self.set_feedback(t.fb_applied, false);
                         }
                         Err(err) => {
                             error!(error = %err, "Failed to restart ReplayEngine");
-                            self.set_feedback(format!("Ошибка перезапуска: {err}"), true);
+                            self.set_feedback(format!("{}: {err}", t.toast_save_failed), true);
                         }
                     }
                 }
                 UiCommand::EngineToggleFinished { running, error } => {
                     self.is_restarting = false;
+                    let t = tr(self.lang);
                     if let Some(err) = error {
                         error!(error = %err, "Failed to resume replay capture");
-                        self.set_feedback(format!("Ошибка запуска: {err}"), true);
+                        self.set_feedback(format!("{}: {err}", t.toast_save_failed), true);
                     } else if running {
-                        if let Some(ref item) = self.toggle_menu_item {
-                            item.set_text("Пауза записи");
-                        }
+                        self.sync_tray_labels();
                         self.ui_feedback = None;
                         if let Some(ref ov) = self.overlay {
                             ov.update_state(true, false, self.engine.is_mic_muted());
                             ov.show_toast(
-                                "Запись возобновлена",
+                                t.toast_recording_resumed,
                                 format!(
                                     "{} • {} FPS",
-                                    format_duration_short(self.active_config.buffer_secs),
+                                    format_duration_short_lang(self.lang, self.active_config.buffer_secs),
                                     self.active_config.fps
                                 ),
                                 ToastKind::Resumed,
                             );
                         }
                     } else {
-                        if let Some(ref item) = self.toggle_menu_item {
-                            item.set_text("Возобновить запись");
-                        }
+                        self.sync_tray_labels();
                         if let Some(ref ov) = self.overlay {
                             ov.update_state(false, false, self.engine.is_mic_muted());
-                            ov.show_toast("Запись на паузе", "Буфер остановлен", ToastKind::Paused);
+                            ov.show_toast(t.toast_recording_paused, t.status_paused, ToastKind::Paused);
                         }
                     }
                 }
                 UiCommand::UpdateCheckFinished { silent, result } => {
                     self.checking_updates = false;
+                    let t = tr(self.lang);
                     match result {
                         Ok(UpdateCheckOutcome::UpToDate { latest_tag }) => {
                             self.available_update = None;
                             if !silent {
-                                self.update_status = Some((
-                                    format!("У вас актуальная версия ({latest_tag})"),
-                                    false,
-                                ));
+                                self.update_status =
+                                    Some((format!("{} ({latest_tag})", t.fb_up_to_date), false));
                             }
                         }
                         Ok(UpdateCheckOutcome::UpdateAvailable(upd)) => {
                             let tag = upd.tag_name.clone();
-                            let has_exe = upd.download_url.is_some();
                             self.available_update = Some(upd);
                             if !silent {
-                                let msg = if has_exe {
-                                    format!("Доступно обновление {tag} — нажмите «Обновить»")
-                                } else {
-                                    format!("Доступна версия {tag} на GitHub")
-                                };
-                                self.update_status = Some((msg, false));
+                                self.update_status =
+                                    Some((format!("{} {tag}", t.top_update_available), false));
                             }
                         }
                         Err(err) => {
                             if !silent {
                                 self.update_status =
-                                    Some((format!("Ошибка проверки: {err}"), true));
+                                    Some((format!("{}: {err}", t.fb_update_check_err), true));
                             }
                         }
                     }
@@ -1999,7 +2115,9 @@ impl ReplayApp {
                             if replace_original {
                                 self.remove_thumb_texture(&src_path);
                                 self.clip_meta_cache.retain(|(p, _, _), _| p != &src_path);
-                                self.thumb_service.clear_tracking();
+                                if let Some(ref mut ts) = self.thumb_service {
+                                    ts.clear_tracking();
+                                }
                                 if self
                                     .active_preview
                                     .as_ref()
@@ -2069,6 +2187,7 @@ impl ReplayApp {
                     if let Some(ref mut active) = self.active_preview {
                         active.saving_frame = false;
                     }
+                    let t = tr(self.lang);
                     match res {
                         Ok((saved_path, w, h)) => {
                             let fname = saved_path
@@ -2076,13 +2195,13 @@ impl ReplayApp {
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_else(|| "frame.png".to_string());
                             self.set_feedback(
-                                format!("Кадр сохранён: {fname} ({w}x{h})"),
+                                format!("{}: {fname} ({w}x{h})", t.fb_png_saved),
                                 false,
                             );
                         }
                         Err(err) => {
                             warn!(error = %err, "Failed to save full-resolution PNG frame");
-                            self.set_feedback(format!("Ошибка сохранения кадра: {err}"), true);
+                            self.set_feedback(format!("{}: {err}", t.fb_png_error), true);
                         }
                     }
                 }
@@ -2097,13 +2216,14 @@ impl ReplayApp {
     }
 
     fn toggle_direct_recording(&mut self) {
+        let t = tr(self.lang);
         match self.engine.toggle_direct_recording() {
             Some(true) => {
                 if let Some(ref ov) = self.overlay {
                     ov.update_state(true, true, self.engine.is_mic_muted());
                     ov.show_toast(
-                        "Запись начата",
-                        format!("Стоп: {}", self.active_config.record_hotkey),
+                        t.toast_direct_rec_started,
+                        format!("{}: {}", t.overlay_stop_rec, self.active_config.record_hotkey),
                         ToastKind::Resumed,
                     );
                 }
@@ -2115,7 +2235,7 @@ impl ReplayApp {
             }
             None => {
                 if let Some(ref ov) = self.overlay {
-                    ov.show_toast("Запись на паузе", "Сначала возобновите движок", ToastKind::Paused);
+                    ov.show_toast(t.toast_recording_paused, t.tray_resume, ToastKind::Paused);
                 }
             }
         }
@@ -2215,7 +2335,7 @@ impl ReplayApp {
             self.hotkey_controller = ctrl;
             self.hotkey_conflicts = conflicts;
             if let Some(ref item) = self.save_menu_item {
-                item.set_text(format!("Сохранить откат ({})", new_cfg.hotkey));
+                item.set_text(format!("{} ({})", tr(self.lang).tray_save_replay, new_cfg.hotkey));
             }
         }
 
@@ -2273,7 +2393,9 @@ impl ReplayApp {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        self.thumb_service.clear_tracking();
+        if let Some(ref mut ts) = self.thumb_service {
+            ts.clear_tracking();
+        }
         self.refresh_library();
 
         let engine_running = self.engine.is_running();
@@ -2352,19 +2474,21 @@ impl ReplayApp {
     }
 
     fn copy_clip(&mut self, path: &Path) {
+        let t = tr(self.lang);
         match copy_file_to_clipboard(path) {
             Ok(()) => {
                 self.copied_clip_feedback = Some((path.to_path_buf(), Instant::now()));
-                self.set_feedback("Скопировано! Нажмите Ctrl+V в Discord или Telegram", false);
+                self.set_feedback(t.fb_copied, false);
             }
             Err(err) => {
                 warn!(error = %err, "Failed to copy clip file to clipboard");
-                self.set_feedback(format!("Ошибка копирования: {err}"), true);
+                self.set_feedback(format!("{}: {err}", t.fb_copy_error), true);
             }
         }
     }
 
     fn delete_clip(&mut self, path: &Path) {
+        let t = tr(self.lang);
         if self
             .active_preview
             .as_ref()
@@ -2377,11 +2501,11 @@ impl ReplayApp {
                 self.remove_thumb_texture(path);
                 self.clip_notes.remove(path);
                 self.refresh_library();
-                self.set_feedback("Клип перемещён в корзину", false);
+                self.set_feedback(t.fb_deleted, false);
             }
             Err(err) => {
                 warn!(error = %err, "Failed to move clip to Recycle Bin");
-                self.set_feedback(format!("Ошибка удаления: {err}"), true);
+                self.set_feedback(format!("{}: {err}", t.fb_delete_error), true);
             }
         }
     }
@@ -2424,8 +2548,18 @@ impl eframe::App for ReplayApp {
             self.window_visible = true;
             self.tray_idle_active = false;
             self.last_shown_at = Some(Instant::now());
-            self.thumb_service.clear_tracking();
-            let _ = self.thumb_service.poll_ready();
+            if !self.library_loaded {
+                self.microphones = enumerate_microphones();
+                self.output_devices = enumerate_output_devices();
+                self.audio_session_apps = enumerate_audio_session_apps();
+                self.default_output_hands_free = default_device_is_hands_free(false);
+                self.default_mic_hands_free = default_device_is_hands_free(true);
+                self.available_windows = enumerate_windows();
+                self.refresh_library();
+            }
+            let ts = self.ensure_thumb_service();
+            ts.clear_tracking();
+            let _ = ts.poll_ready();
             self.prefetch_library_thumbnails();
             ctx.request_repaint();
             ctx.request_repaint_after(Duration::from_millis(60));
@@ -2471,11 +2605,13 @@ impl eframe::App for ReplayApp {
             } else {
                 let interval = if self.active_tab == NavTab::Audio
                     || self.clip_job.is_some()
-                    || self.thumb_service.has_pending()
+                    || self.thumb_service.as_ref().is_some_and(|ts| ts.has_pending())
+                    || self.is_restarting
                 {
                     Duration::from_millis(60)
                 } else {
-                    Duration::from_millis(250)
+                    // 2 Hz idle refresh when Library/Settings is open (0 Hz when hidden in tray).
+                    Duration::from_millis(500)
                 };
                 ctx.request_repaint_after(interval);
             }
@@ -2524,6 +2660,7 @@ impl eframe::App for ReplayApp {
             )
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
+                    let t = tr(self.lang);
                     // Brand icon at top
                     let logo_resp = ui
                         .add(
@@ -2532,7 +2669,7 @@ impl eframe::App for ReplayApp {
                                 .corner_radius(CornerRadius::same(6))
                                 .sense(Sense::click()),
                         )
-                        .on_hover_text("rust-replay — Клипы");
+                        .on_hover_text(format!("rust-replay — {}", t.nav_clips));
                     if logo_resp.clicked() {
                         self.active_tab = NavTab::Clips;
                         self.close_preview();
@@ -2540,10 +2677,10 @@ impl eframe::App for ReplayApp {
 
                     ui.add_space(14.0);
 
-                    rail_nav_button(ui, &mut self.active_tab, NavTab::Clips, "Клипы");
-                    rail_nav_button(ui, &mut self.active_tab, NavTab::Video, "Видео");
-                    rail_nav_button(ui, &mut self.active_tab, NavTab::Audio, "Аудио");
-                    rail_nav_button(ui, &mut self.active_tab, NavTab::Settings, "Настройки");
+                    rail_nav_button(ui, &mut self.active_tab, NavTab::Clips, t.nav_clips);
+                    rail_nav_button(ui, &mut self.active_tab, NavTab::Video, t.nav_video);
+                    rail_nav_button(ui, &mut self.active_tab, NavTab::Audio, t.nav_audio);
+                    rail_nav_button(ui, &mut self.active_tab, NavTab::Settings, t.nav_settings);
                 });
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
@@ -2664,8 +2801,9 @@ impl eframe::App for ReplayApp {
                             };
                             ui.label(RichText::new(msg).size(12.5).color(col));
                         } else if dirty {
+                            let t = tr(self.lang);
                             ui.label(
-                                RichText::new("Есть несохранённые изменения")
+                                RichText::new(t.unsaved_banner)
                                     .family(semibold_family())
                                     .size(12.5)
                                     .color(ACCENT_AMBER),
@@ -2673,13 +2811,14 @@ impl eframe::App for ReplayApp {
                         }
 
                         if dirty || self.is_restarting {
+                            let t = tr(self.lang);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let can_apply = dirty && !self.is_restarting;
                                 let (fill, label) = if self.is_restarting {
-                                    (Color32::from_rgb(130, 52, 38), "Применение...")
+                                    (Color32::from_rgb(130, 52, 38), t.btn_applying)
                                 } else {
-                                    (ACCENT_BRAND, "Применить изменения")
+                                    (ACCENT_BRAND, t.btn_apply)
                                 };
                                 let apply_btn = egui::Button::new(
                                     RichText::new(label)
@@ -2695,7 +2834,7 @@ impl eframe::App for ReplayApp {
                                 }
 
                                 let reset_btn = egui::Button::new(
-                                    RichText::new("Сбросить").size(12.5).color(TEXT_SECONDARY),
+                                    RichText::new(t.btn_reset).size(12.5).color(TEXT_SECONDARY),
                                 )
                                 .fill(BG_ELEVATED)
                                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -2753,6 +2892,7 @@ impl eframe::App for ReplayApp {
 
 impl ReplayApp {
     fn render_top_status_bar(&mut self, ui: &mut egui::Ui, status: &replay_core::EngineStatus) {
+        let t = tr(self.lang);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
@@ -2763,17 +2903,20 @@ impl ReplayApp {
                     Color32::from_rgba_unmultiplied(239, 68, 68, 30),
                     format!("LIVE {}", format_mm_ss(status.direct_recording_secs as u32)),
                     format!(
-                        "Прямая запись на диск • {} • {}x{} • {} FPS",
-                        status.active_codec, status.resolution.0, status.resolution.1, status.fps
+                        "{} • {} • {}x{} • {} FPS",
+                        t.status_rec_active,
+                        status.active_codec,
+                        status.resolution.0,
+                        status.resolution.1,
+                        status.fps
                     ),
                 )
             } else if status.window_capture_waiting {
                 (
                     ACCENT_AMBER,
                     Color32::from_rgba_unmultiplied(245, 158, 11, 24),
-                    "Ожидание окна".to_string(),
-                    "Выбранное окно игры пока не открыто — захват подключится автоматически"
-                        .to_string(),
+                    t.status_waiting_window.to_string(),
+                    t.status_waiting_window.to_string(),
                 )
             } else if status.is_recording {
                 let backend = if status.capture_backend.is_empty() {
@@ -2781,16 +2924,19 @@ impl ReplayApp {
                 } else {
                     status.capture_backend.as_str()
                 };
-                let dur = format_duration_short(self.active_config.buffer_secs);
+                let dur = format_duration_short_lang(self.lang, self.active_config.buffer_secs);
                 (
                     ACCENT_GREEN,
                     BG_SUBBAR,
-                    format!("Буфер готов • {dur} • {backend}"),
+                    format!("{} • {dur} • {backend}", t.status_buffer_ready),
                     format!(
-                        "Буфер: {:.1} с / {} с • {:.1} МБ RAM\n{} • {}x{} • {} FPS",
+                        "{:.1} {} / {} {} • {:.1} {} RAM\n{} • {}x{} • {} FPS",
                         status.buffered_secs,
+                        t.unit_sec,
                         self.active_config.buffer_secs,
+                        t.unit_sec,
                         status.buffer_ram_mb,
+                        t.unit_mb,
                         status.active_codec,
                         status.resolution.0,
                         status.resolution.1,
@@ -2801,8 +2947,8 @@ impl ReplayApp {
                 (
                     ACCENT_AMBER,
                     BG_SUBBAR,
-                    "Буфер на паузе".to_string(),
-                    "Нажмите кнопку воспроизведения рядом, чтобы возобновить запись".to_string(),
+                    t.status_paused.to_string(),
+                    t.top_resume_tip.to_string(),
                 )
             };
 
@@ -2829,9 +2975,9 @@ impl ReplayApp {
 
             // Quick Pause / Resume button
             let (toggle_icon, toggle_tip) = if status.is_recording {
-                (MiniIcon::Pause, "Поставить буфер на паузу")
+                (MiniIcon::Pause, t.top_pause_tip)
             } else {
-                (MiniIcon::Play, "Возобновить запись буфера")
+                (MiniIcon::Play, t.top_resume_tip)
             };
             if ui
                 .add_enabled_ui(!self.is_restarting, |ui| {
@@ -2847,9 +2993,9 @@ impl ReplayApp {
             if status.is_recording && status.mic_active {
                 let muted = self.engine.is_mic_muted();
                 let tip = if muted {
-                    "Микрофон выключен (нажмите, чтобы включить)"
+                    t.top_mic_unmute_tip
                 } else {
-                    "Микрофон включён (нажмите, чтобы заглушить)"
+                    t.top_mic_mute_tip
                 };
                 if mini_icon_button(ui, MiniIcon::Mic { muted }, tip).clicked() {
                     let _ = self.cmd_tx.send(UiCommand::ToggleMicMute);
@@ -2861,25 +3007,25 @@ impl ReplayApp {
             ui.painter()
                 .rect_filled(div_r, CornerRadius::ZERO, BORDER_SUBTLE);
 
-            // Medal-style clickable keycap hotkey buttons: [Alt] [F10] Откат & [Alt] [F9] Запись
+            // Medal-style clickable keycap hotkey buttons
             let save_enabled = status.is_recording && !self.engine.is_saving();
             if topbar_hotkey_action(
                 ui,
                 &self.active_config.hotkey,
-                "Откат",
+                t.top_clip_hint,
                 false,
                 save_enabled,
             )
-            .on_hover_text("Сохранить мгновенный откат")
+            .on_hover_text(t.tray_save_replay)
             .clicked()
             {
                 let _ = self.engine.save_replay();
             }
 
             let rec_label = if status.is_direct_recording {
-                format!("Стоп {}", format_mm_ss(status.direct_recording_secs as u32))
+                format!("{} {}", t.overlay_stop_rec, format_mm_ss(status.direct_recording_secs as u32))
             } else {
-                "Запись".to_string()
+                t.top_rec_hint.to_string()
             };
             if topbar_hotkey_action(
                 ui,
@@ -2888,7 +3034,11 @@ impl ReplayApp {
                 status.is_direct_recording,
                 status.is_recording,
             )
-            .on_hover_text("Начать или остановить прямую запись на диск")
+            .on_hover_text(if status.is_direct_recording {
+                t.top_direct_rec_stop_tip
+            } else {
+                t.top_direct_rec_start_tip
+            })
             .clicked()
             {
                 self.toggle_direct_recording();
@@ -2924,13 +3074,13 @@ impl ReplayApp {
                     p.text(
                         Pos2::new(folder_rect.left() + 28.0, folder_rect.center().y),
                         Align2::LEFT_CENTER,
-                        "Открыть папку",
+                        t.top_open_folder,
                         FontId::proportional(11.5),
                         fg,
                     );
                 }
                 if folder_resp
-                    .on_hover_text("Открыть папку клипов в проводнике")
+                    .on_hover_text(t.top_open_folder_tip)
                     .clicked()
                 {
                     open_folder_in_explorer(&self.active_config.resolved_output_dir());
@@ -2940,11 +3090,18 @@ impl ReplayApp {
                 if let Some(ref prog) = self.downloading_update {
                     let pct_text = match prog.fraction() {
                         Some(f) => format!(
-                            "Обновление {:.0}% ({:.1} МБ)",
+                            "{} {:.0}% ({:.1} {})",
+                            t.top_downloading,
                             f * 100.0,
-                            prog.downloaded_mb()
+                            prog.downloaded_mb(),
+                            t.unit_mb
                         ),
-                        None => format!("Обновление ({:.1} МБ)...", prog.downloaded_mb()),
+                        None => format!(
+                            "{} ({:.1} {})...",
+                            t.top_downloading,
+                            prog.downloaded_mb(),
+                            t.unit_mb
+                        ),
                     };
                     Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(255, 77, 46, 30))
@@ -2964,11 +3121,8 @@ impl ReplayApp {
                         });
                 } else if let Some(ref upd) = self.available_update {
                     if upd.download_url.is_some() {
-                        let lbl = format!("Обновление v{}", upd.version);
-                        let tip = format!(
-                            "Доступно обновление {} — нажмите, чтобы скачать и перезапустить",
-                            upd.tag_name
-                        );
+                        let lbl = format!("{} v{}", t.top_update_available, upd.version);
+                        let tip = format!("{} ({})", t.top_update_tip, upd.tag_name);
                         let btn = egui::Button::new(
                             RichText::new(lbl)
                                 .family(semibold_family())
@@ -3005,14 +3159,14 @@ impl ReplayApp {
                                     egui::TextEdit::singleline(&mut self.search_query)
                                         .frame(Frame::NONE)
                                         .hint_text(
-                                            RichText::new("Поиск клипов...")
+                                            RichText::new(t.top_search_hint)
                                                 .size(11.5)
                                                 .color(TEXT_MUTED),
                                         )
                                         .desired_width(142.0),
                                 );
                                 if !self.search_query.is_empty()
-                                    && mini_icon_button(ui, MiniIcon::Close, "Очистить поиск")
+                                    && mini_icon_button(ui, MiniIcon::Close, t.top_clear_search)
                                         .clicked()
                                 {
                                     self.search_query.clear();
@@ -3045,15 +3199,16 @@ impl ReplayApp {
                     .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ui, |ui| {
+                let t = tr(self.lang);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Библиотека")
+                        RichText::new(t.lib_title)
                             .family(semibold_family())
                             .size(14.5)
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if mini_icon_button(ui, MiniIcon::Refresh, "Обновить список клипов")
+                        if mini_icon_button(ui, MiniIcon::Refresh, t.lib_refresh_tip)
                             .clicked()
                         {
                             self.refresh_library();
@@ -3065,7 +3220,7 @@ impl ReplayApp {
 
                 // Primary filter: All Clips
                 let all_selected = self.selected_game_filter.is_none();
-                if sidebar_filter_row(ui, "Все клипы", self.library_clips.len(), all_selected)
+                if sidebar_filter_row(ui, t.lib_all_clips, self.library_clips.len(), all_selected)
                     .clicked()
                 {
                     self.selected_game_filter = None;
@@ -3074,7 +3229,7 @@ impl ReplayApp {
 
                 ui.add_space(14.0);
                 ui.label(
-                    RichText::new("ПО ИГРАМ")
+                    RichText::new(t.lib_by_games)
                         .family(semibold_family())
                         .size(10.0)
                         .color(TEXT_MUTED),
@@ -3091,28 +3246,33 @@ impl ReplayApp {
                     .show(ui, |ui| {
                         if self.library_games.is_empty() {
                             ui.label(
-                                RichText::new("Игры появятся после первого отката")
+                                RichText::new(t.lib_games_empty)
                                     .size(11.0)
                                     .color(TEXT_MUTED),
                             );
                         } else {
-                            let games = self.library_games.clone();
-                            for (game, count) in games {
+                            let mut clicked_game: Option<Option<String>> = None;
+                            for (game, count) in &self.library_games {
                                 let selected =
                                     self.selected_game_filter.as_deref() == Some(game.as_str());
-                                if sidebar_filter_row(ui, &game, count, selected).clicked() {
-                                    if selected {
-                                        self.selected_game_filter = None;
+                                if sidebar_filter_row(ui, game, *count, selected).clicked() {
+                                    clicked_game = Some(if selected {
+                                        None
                                     } else {
-                                        self.selected_game_filter = Some(game);
-                                    }
-                                    self.close_preview();
+                                        Some(game.clone())
+                                    });
                                 }
+                            }
+                            if let Some(next_filter) = clicked_game {
+                                self.selected_game_filter = next_filter;
+                                self.close_preview();
                             }
                         }
                     });
 
                 // Bottom pinned Storage block (clean 2-line layout without awkward wrapping)
+                let lang = self.lang;
+                let t = tr(lang);
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     let used_bytes = self.library_total_bytes;
                     let (ratio, line1, line2) = if self.active_config.max_folder_gb > 0 {
@@ -3122,8 +3282,15 @@ impl ReplayApp {
                             as f32;
                         (
                             r,
-                            format!("{} клипов", format_bytes_human(used_bytes)),
-                            format!("Лимит: {} ГБ", self.active_config.max_folder_gb),
+                            format!(
+                                "{} {}",
+                                format_bytes_human_lang(lang, used_bytes),
+                                t.lib_clips_word
+                            ),
+                            format!(
+                                "{}: {} {}",
+                                t.lib_limit, self.active_config.max_folder_gb, t.unit_gb
+                            ),
                         )
                     } else if let Some((total_disk, free_disk)) = self.disk_space {
                         let disk_used = total_disk.saturating_sub(free_disk);
@@ -3131,13 +3298,25 @@ impl ReplayApp {
                             as f32;
                         (
                             r,
-                            format!("{} клипов", format_bytes_human(used_bytes)),
-                            format!("Свободно: {}", format_bytes_human(free_disk)),
+                            format!(
+                                "{} {}",
+                                format_bytes_human_lang(lang, used_bytes),
+                                t.lib_clips_word
+                            ),
+                            format!(
+                                "{}: {}",
+                                t.lib_free,
+                                format_bytes_human_lang(lang, free_disk)
+                            ),
                         )
                     } else {
                         (
                             0.0,
-                            format!("{} клипов", format_bytes_human(used_bytes)),
+                            format!(
+                                "{} {}",
+                                format_bytes_human_lang(lang, used_bytes),
+                                t.lib_clips_word
+                            ),
                             String::new(),
                         )
                     };
@@ -3171,13 +3350,13 @@ impl ReplayApp {
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("ХРАНИЛИЩЕ")
+                            RichText::new(t.lib_storage)
                                 .family(semibold_family())
                                 .size(10.0)
                                 .color(TEXT_MUTED),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if mini_icon_button(ui, MiniIcon::Gear, "Настройки папки и лимита")
+                            if mini_icon_button(ui, MiniIcon::Gear, t.lib_storage_settings_tip)
                                 .clicked()
                             {
                                 self.active_tab = NavTab::Settings;
@@ -3209,23 +3388,33 @@ impl ReplayApp {
                 }
 
                 if self.library_clips.is_empty() {
+                    let t = tr(self.lang);
                     render_empty_library_steps(
                         ui,
                         &self.active_config.hotkey,
-                        self.active_config.buffer_secs,
+                        t.empty_step1_title,
+                        t.empty_step1_desc,
+                        t.empty_step2_title,
+                        t.empty_step2_desc,
+                        t.empty_step3_title,
+                        t.empty_step3_desc,
                     );
                     return;
                 }
 
-                let query_lower = self.search_query.trim().to_lowercase();
-                let filtered_indices: Vec<usize> = self
-                    .library_clips
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, c)| {
+                // Recompute filtered clip indices & byte total ONLY when library revision,
+                // selected game filter, or search query actually changed (zero per-frame allocs).
+                if self.filtered_cache_rev != self.library_revision
+                    || self.filtered_cache_game != self.selected_game_filter
+                    || self.filtered_cache_query != self.search_query
+                {
+                    let query_lower = self.search_query.trim().to_lowercase();
+                    self.filtered_indices_cache.clear();
+                    let mut total_bytes: u64 = 0;
+                    for (idx, c) in self.library_clips.iter().enumerate() {
                         if let Some(ref game) = self.selected_game_filter {
                             if !c.game_name.eq_ignore_ascii_case(game) {
-                                return None;
+                                continue;
                             }
                         }
                         if !query_lower.is_empty() {
@@ -3237,32 +3426,39 @@ impl ReplayApp {
                                 .get(&c.path)
                                 .is_some_and(|n| n.to_lowercase().contains(&query_lower));
                             if !in_name && !in_game && !in_date && !in_note {
-                                return None;
+                                continue;
                             }
                         }
-                        Some(idx)
-                    })
-                    .collect();
+                        self.filtered_indices_cache.push(idx);
+                        total_bytes += c.size_bytes;
+                    }
+                    self.filtered_bytes_cache = total_bytes;
+                    self.filtered_cache_rev = self.library_revision;
+                    self.filtered_cache_game = self.selected_game_filter.clone();
+                    self.filtered_cache_query.clear();
+                    self.filtered_cache_query.push_str(&self.search_query);
+                }
 
-                if filtered_indices.is_empty() {
+                if self.filtered_indices_cache.is_empty() {
+                    let t = tr(self.lang);
                     let top_pad = ((ui.available_height() - 120.0) * 0.35).max(32.0);
                     ui.add_space(top_pad);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Клипы не найдены")
+                            RichText::new(t.lib_not_found_title)
                                 .family(semibold_family())
                                 .size(16.0)
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Попробуйте изменить поисковый запрос или выбрать другую игру.")
+                            RichText::new(t.lib_not_found_desc)
                                 .size(12.5)
                                 .color(TEXT_SECONDARY),
                         );
                         ui.add_space(12.0);
                         let btn = egui::Button::new(
-                            RichText::new("Сбросить фильтры").size(12.0).color(TEXT_PRIMARY),
+                            RichText::new(t.lib_reset_filters).size(12.0).color(TEXT_PRIMARY),
                         )
                         .fill(BG_CARD)
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -3276,14 +3472,13 @@ impl ReplayApp {
                 }
 
                 // Header strip above the grid
+                let t = tr(self.lang);
                 let header_title = self
                     .selected_game_filter
                     .as_deref()
-                    .unwrap_or("Все клипы");
-                let filtered_bytes: u64 = filtered_indices
-                    .iter()
-                    .map(|&idx| self.library_clips[idx].size_bytes)
-                    .sum();
+                    .unwrap_or(t.lib_all_clips);
+                let filtered_count = self.filtered_indices_cache.len();
+                let filtered_bytes = self.filtered_bytes_cache;
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(header_title)
@@ -3295,8 +3490,8 @@ impl ReplayApp {
                     ui.label(
                         RichText::new(format!(
                             "{} • {}",
-                            filtered_indices.len(),
-                            format_bytes_human(filtered_bytes)
+                            filtered_count,
+                            format_bytes_human_lang(self.lang, filtered_bytes)
                         ))
                         .monospace()
                         .size(11.5)
@@ -3331,7 +3526,11 @@ impl ReplayApp {
                         let track_lru_touches =
                             self.thumb_textures.len() >= MAX_CACHED_THUMB_TEXTURES;
                         let mut touched_thumbs: Vec<PathBuf> = Vec::new();
-                        for row in filtered_indices.chunks(cols) {
+                        let total_filtered = self.filtered_indices_cache.len();
+                        let mut row_start = 0usize;
+                        while row_start < total_filtered {
+                            let row_end = (row_start + cols).min(total_filtered);
+                            let row = &self.filtered_indices_cache[row_start..row_end];
                             let row_has_note = row.iter().any(|&idx| {
                                 self.clip_notes.get(&self.library_clips[idx].path).is_some()
                             });
@@ -3356,11 +3555,13 @@ impl ReplayApp {
                                                 touched_thumbs.push(clip.path.clone());
                                             }
                                         } else {
-                                            self.thumb_service.request(
-                                                clip.path.clone(),
-                                                clip.size_bytes,
-                                                clip.modified,
-                                            );
+                                            if let Some(ref mut ts) = self.thumb_service {
+                                                ts.request(
+                                                    clip.path.clone(),
+                                                    clip.size_bytes,
+                                                    clip.modified,
+                                                );
+                                            }
                                         }
                                     }
 
@@ -3381,7 +3582,8 @@ impl ReplayApp {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
                                                 render_clip_card(
-                                                    ui, clip, clip_note, card_w, thumb_tex, is_copied,
+                                                    ui, clip, clip_note, card_w, thumb_tex,
+                                                    is_copied, self.lang,
                                                 )
                                             },
                                         )
@@ -3410,6 +3612,7 @@ impl ReplayApp {
                                 }
                             });
                             ui.add_space(gap);
+                            row_start = row_end;
                         }
                         for p in touched_thumbs {
                             self.touch_thumb_lru(&p);
@@ -3739,23 +3942,24 @@ impl ReplayApp {
             .as_ref()
             .is_some_and(|a| a.saving_frame);
 
+        let t = tr(self.lang);
         // Top preview header bar (reads `&active.clip` in-place with zero per-frame String/PathBuf clones)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            if mini_icon_button(ui, MiniIcon::Back, "Вернуться к клипам (Esc)").clicked() {
+            if mini_icon_button(ui, MiniIcon::Back, t.player_back_tip).clicked() {
                 close_now = true;
             }
             let back_lbl = ui.add(
                 egui::Label::new(
-                    RichText::new("Назад")
+                    RichText::new(t.player_back)
                         .family(semibold_family())
                         .size(12.0)
                         .color(TEXT_PRIMARY),
                 )
                 .sense(Sense::click()),
             );
-            if back_lbl.on_hover_text("Вернуться к клипам (Esc)").clicked() {
+            if back_lbl.on_hover_text(t.player_back_tip).clicked() {
                 close_now = true;
             }
 
@@ -3795,20 +3999,24 @@ impl ReplayApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                if mini_icon_button(ui, MiniIcon::Trash, "Удалить в корзину Windows").clicked() {
+                if mini_icon_button(ui, MiniIcon::Trash, t.card_delete_tip).clicked() {
                     delete_now = true;
                 }
-                if mini_icon_button(ui, MiniIcon::Folder, "Показать файл в проводнике").clicked() {
+                if mini_icon_button(ui, MiniIcon::Folder, t.card_reveal_tip).clicked() {
                     reveal_now = true;
                 }
-                if mini_icon_button(ui, MiniIcon::External, "Открыть в плеере Windows").clicked() {
+                if mini_icon_button(ui, MiniIcon::External, t.player_open_external).clicked() {
                     external_now = true;
                 }
-                if mini_icon_button(ui, MiniIcon::Edit, "Переименовать клип / заметка").clicked() {
+                if mini_icon_button(ui, MiniIcon::Edit, t.card_edit_tip).clicked() {
                     edit_now = true;
                 }
 
-                let copy_lbl = if is_copied { "Скопировано!" } else { "Копировать" };
+                let copy_lbl = if is_copied {
+                    t.card_copied
+                } else {
+                    t.player_copy
+                };
                 let copy_fill = if is_copied {
                     Color32::from_rgba_unmultiplied(34, 197, 94, 34)
                 } else {
@@ -3823,11 +4031,7 @@ impl ReplayApp {
                 .fill(copy_fill)
                 .corner_radius(CornerRadius::same(7))
                 .min_size(Vec2::new(98.0, 28.0));
-                if ui
-                    .add(copy_btn)
-                    .on_hover_text("Копировать файл в буфер (Ctrl+V в Discord / Telegram)")
-                    .clicked()
-                {
+                if ui.add(copy_btn).on_hover_text(t.card_copy_tip).clicked() {
                     copy_now = true;
                 }
 
@@ -3837,9 +4041,13 @@ impl ReplayApp {
                         preview_toolbar_button(
                             ui,
                             MiniIcon::Camera,
-                            if saving_frame { "PNG..." } else { "Кадр" },
+                            if saving_frame {
+                                "PNG..."
+                            } else {
+                                t.player_save_png
+                            },
                             false,
-                            "Сохранить текущий кадр в PNG в полном разрешении рядом с клипом",
+                            t.player_save_png_tip,
                         )
                     })
                     .inner
@@ -3852,9 +4060,9 @@ impl ReplayApp {
                 if preview_toolbar_button(
                     ui,
                     MiniIcon::Compress,
-                    "Сжать",
+                    t.player_compress,
                     false,
-                    "Сжать клип по качеству или целевому размеру (Discord 10 / 25 МБ)",
+                    t.player_compress_tip,
                 )
                 .clicked()
                 {
@@ -3867,9 +4075,9 @@ impl ReplayApp {
                     MiniIcon::Scissors {
                         active: trim_enabled,
                     },
-                    "Обрезать",
+                    t.player_trim_btn,
                     trim_enabled,
-                    "Режим обрезки In/Out без перекодирования (lossless)",
+                    t.player_trim_tip,
                 )
                 .clicked()
                 {
@@ -4628,7 +4836,8 @@ impl ReplayApp {
         });
         let any_job_busy = self.clip_job.is_some();
 
-        egui::Window::new("Сжать клип")
+        let t = tr(self.lang);
+        egui::Window::new(t.modal_compress_title)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
@@ -5385,7 +5594,8 @@ impl ReplayApp {
         let mut close_modal = false;
         let mut commit_now = false;
 
-        egui::Window::new("Переименовать / заметка")
+        let t = tr(self.lang);
+        egui::Window::new(t.modal_edit_title)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
@@ -5404,7 +5614,7 @@ impl ReplayApp {
                 };
 
                 ui.label(
-                    RichText::new("Имя файла (расширение .mp4 сохранится автоматически)")
+                    RichText::new(t.modal_filename)
                         .family(semibold_family())
                         .size(11.5)
                         .color(TEXT_SECONDARY),
@@ -5414,7 +5624,7 @@ impl ReplayApp {
                     let name_resp = ui.add(
                         egui::TextEdit::singleline(&mut modal.name_input)
                             .desired_width(ui.available_width() - 42.0)
-                            .hint_text("Например: 1v4 клатч на Mirage"),
+                            .hint_text(t.modal_note_hint),
                     );
                     if modal.focus_requested {
                         name_resp.request_focus();
@@ -5437,7 +5647,7 @@ impl ReplayApp {
                 ui.add_space(10.0);
 
                 ui.label(
-                    RichText::new("Короткая заметка (участвует в поиске)")
+                    RichText::new(t.modal_note)
                         .family(semibold_family())
                         .size(11.5)
                         .color(TEXT_SECONDARY),
@@ -5447,7 +5657,7 @@ impl ReplayApp {
                     egui::TextEdit::singleline(&mut modal.note_input)
                         .desired_width(ui.available_width())
                         .char_limit(240)
-                        .hint_text("Например: эйс с AWP, момент с тиммейтом..."),
+                        .hint_text(t.modal_note_hint),
                 );
                 if note_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     commit_now = true;
@@ -5466,7 +5676,7 @@ impl ReplayApp {
                 ui.horizontal(|ui| {
                     if !modal.note_input.trim().is_empty() {
                         let clear_btn = egui::Button::new(
-                            RichText::new("Очистить заметку")
+                            RichText::new(t.hotkey_clear)
                                 .size(11.5)
                                 .color(TEXT_MUTED),
                         )
@@ -5482,7 +5692,7 @@ impl ReplayApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let save_btn = egui::Button::new(
-                            RichText::new("Сохранить")
+                            RichText::new(t.modal_save)
                                 .family(semibold_family())
                                 .size(12.0)
                                 .color(Color32::WHITE),
@@ -5495,7 +5705,7 @@ impl ReplayApp {
                         }
 
                         let cancel_btn = egui::Button::new(
-                            RichText::new("Отмена").size(12.0).color(TEXT_SECONDARY),
+                            RichText::new(t.modal_cancel).size(12.0).color(TEXT_SECONDARY),
                         )
                         .fill(BG_ELEVATED)
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -5520,18 +5730,12 @@ impl ReplayApp {
 
 impl ReplayApp {
     fn render_video_tab(&mut self, ui: &mut egui::Ui) {
-        page_header(
-            ui,
-            "Видео",
-            "Источник захвата, пресеты качества, разрешение и длительность отката",
-        );
+        let lang = self.lang;
+        let t = tr(lang);
+        page_header(ui, t.video_header, t.video_subtitle);
 
         card(ui, |ui| {
-            card_section_title(
-                ui,
-                "Пресеты качества",
-                Some("Оптимальные профили сжатия без лишнего веса файла"),
-            );
+            card_section_title(ui, t.video_presets_title, Some(t.video_presets_desc));
 
             ui.columns(3, |cols| {
                 let is_compact = self.draft.rate_control == RateControlMode::Quality
@@ -5540,8 +5744,8 @@ impl ReplayApp {
                     && self.draft.output_resolution == OutputResolution::P1080;
                 preset_chip(
                     &mut cols[0],
-                    "Компактный",
-                    "Discord • 1080p • 60 FPS • QP 29",
+                    t.preset_compact,
+                    t.preset_compact_desc,
                     is_compact,
                     || {
                         self.draft.output_resolution = OutputResolution::P1080;
@@ -5561,8 +5765,8 @@ impl ReplayApp {
                     && !is_compact;
                 preset_chip(
                     &mut cols[1],
-                    "Баланс (рекомендуется)",
-                    "60 FPS • QP 23 • чёткий текст",
+                    t.preset_balanced,
+                    t.preset_balanced_desc,
                     is_balanced,
                     || {
                         self.draft.fps = 60;
@@ -5580,8 +5784,8 @@ impl ReplayApp {
                     && self.draft.bitrate_mbps >= 32;
                 preset_chip(
                     &mut cols[2],
-                    "Максимум",
-                    "120 FPS • QP 20 • 256 кбит/с",
+                    t.preset_ultra,
+                    t.preset_ultra_desc,
                     is_max,
                     || {
                         self.draft.fps = 120;
@@ -5599,20 +5803,23 @@ impl ReplayApp {
         ui.add_space(12.0);
 
         card(ui, |ui| {
-            card_section_title(ui, "Основные параметры захвата", None);
+            card_section_title(ui, t.video_main_title, None);
 
             setting_row(
                 ui,
-                "Источник захвата",
-                Some("Весь монитор (DXGI / авто-WGC) или конкретное окно игры"),
+                t.video_source,
+                None,
                 |ui| {
                     segmented_container(ui, |ui| {
                         let is_monitor =
                             matches!(self.draft.capture_source, CaptureSource::Monitor);
-                        if segment_pill(ui, is_monitor, "Весь экран").clicked() && !is_monitor {
+                        if segment_pill(ui, is_monitor, t.video_source_monitor).clicked()
+                            && !is_monitor
+                        {
                             self.draft.capture_source = CaptureSource::Monitor;
                         }
-                        if segment_pill(ui, !is_monitor, "Конкретное окно").clicked() && is_monitor
+                        if segment_pill(ui, !is_monitor, t.video_source_window).clicked()
+                            && is_monitor
                         {
                             self.available_windows = enumerate_windows();
                             let initial_target = self
@@ -5672,20 +5879,16 @@ impl ReplayApp {
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Длительность отката",
-                Some("Диапазон от 5 секунд до 20 минут (хранится в RAM)"),
-                |ui| {
+            setting_row(ui, t.video_duration, None, |ui| {
                     segmented_container(ui, |ui| {
                         for (secs, lbl) in [
-                            (15u32, "15 с"),
-                            (30, "30 с"),
-                            (60, "1 мин"),
-                            (120, "2 мин"),
-                            (300, "5 мин"),
+                            (15u32, format!("15 {}", t.unit_sec)),
+                            (30, format!("30 {}", t.unit_sec)),
+                            (60, format!("1 {}", t.unit_min)),
+                            (120, format!("2 {}", t.unit_min)),
+                            (300, format!("5 {}", t.unit_min)),
                         ] {
-                            if segment_pill(ui, self.draft.buffer_secs == secs, lbl).clicked() {
+                            if segment_pill(ui, self.draft.buffer_secs == secs, &lbl).clicked() {
                                 self.draft.buffer_secs = secs;
                                 self.duration_unit = if secs >= 60 {
                                     DurationUnit::Minutes
@@ -5703,13 +5906,21 @@ impl ReplayApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     segmented_container(ui, |ui| {
-                        if segment_pill(ui, self.duration_unit == DurationUnit::Seconds, "сек")
-                            .clicked()
+                        if segment_pill(
+                            ui,
+                            self.duration_unit == DurationUnit::Seconds,
+                            t.video_unit_sec,
+                        )
+                        .clicked()
                         {
                             self.duration_unit = DurationUnit::Seconds;
                         }
-                        if segment_pill(ui, self.duration_unit == DurationUnit::Minutes, "мин")
-                            .clicked()
+                        if segment_pill(
+                            ui,
+                            self.duration_unit == DurationUnit::Minutes,
+                            t.video_unit_min,
+                        )
+                        .clicked()
                         {
                             self.duration_unit = DurationUnit::Minutes;
                         }
@@ -5722,7 +5933,7 @@ impl ReplayApp {
                                     egui::DragValue::new(&mut secs)
                                         .range(5..=1200)
                                         .speed(1.0)
-                                        .suffix(" с"),
+                                        .suffix(format!(" {}", t.unit_sec)),
                                 )
                                 .changed()
                             {
@@ -5737,7 +5948,7 @@ impl ReplayApp {
                                         .range(0.1..=20.0)
                                         .speed(0.1)
                                         .fixed_decimals(1)
-                                        .suffix(" мин"),
+                                        .suffix(format!(" {}", t.unit_min)),
                                 )
                                 .changed()
                             {
@@ -5746,18 +5957,14 @@ impl ReplayApp {
                             }
                         }
                     }
-                    ui.label(RichText::new("Точно:").size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(t.video_exact).size(11.5).color(TEXT_MUTED));
                 });
             });
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Разрешение записи",
-                Some("Бесплатное аппаратное GPU-масштабирование (D3D11 Video Processor)"),
-                |ui| {
-                    let current_label = self.draft.output_resolution.label();
+            setting_row(ui, t.video_resolution, None, |ui| {
+                    let current_label = resolution_label(lang, self.draft.output_resolution);
                     let custom_selected =
                         matches!(self.draft.output_resolution, OutputResolution::Custom { .. });
 
@@ -5775,7 +5982,7 @@ impl ReplayApp {
                                 ui.selectable_value(
                                     &mut self.draft.output_resolution,
                                     preset,
-                                    preset.label(),
+                                    resolution_label(lang, preset),
                                 );
                             }
                             let (cw, ch) =
@@ -5783,7 +5990,13 @@ impl ReplayApp {
                             if ui
                                 .selectable_label(
                                     custom_selected,
-                                    format!("Своё (Custom — {cw}x{ch})"),
+                                    resolution_label(
+                                        lang,
+                                        OutputResolution::Custom {
+                                            width: cw,
+                                            height: ch,
+                                        },
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -5851,16 +6064,12 @@ impl ReplayApp {
 
             setting_divider(ui);
 
-            let scale_hint = match self.draft.scale_mode {
-                ScaleMode::Stretch => "Растягивает 4:3 (идеально для CS2 / Rust stretched)",
-                ScaleMode::Fit => "Сохраняет пропорции с чёрными полосами",
-            };
-            setting_row(ui, "Масштабирование", Some(scale_hint), |ui| {
+            setting_row(ui, t.video_scale_mode, None, |ui| {
                 segmented_container(ui, |ui| {
                     if segment_pill(
                         ui,
                         self.draft.scale_mode == ScaleMode::Stretch,
-                        ScaleMode::Stretch.label(),
+                        scale_mode_label(lang, ScaleMode::Stretch),
                     )
                     .clicked()
                     {
@@ -5869,7 +6078,7 @@ impl ReplayApp {
                     if segment_pill(
                         ui,
                         self.draft.scale_mode == ScaleMode::Fit,
-                        ScaleMode::Fit.label(),
+                        scale_mode_label(lang, ScaleMode::Fit),
                     )
                     .clicked()
                     {
@@ -5880,7 +6089,7 @@ impl ReplayApp {
 
             setting_divider(ui);
 
-            setting_row(ui, "Частота кадров", Some("Строгий CFR без джиттера"), |ui| {
+            setting_row(ui, t.video_fps, None, |ui| {
                 segmented_container(ui, |ui| {
                     for fps in [30u32, 60, 90, 120] {
                         if segment_pill(ui, self.draft.fps == fps, &format!("{fps} FPS")).clicked()
@@ -5893,12 +6102,7 @@ impl ReplayApp {
 
             if self.draft.rate_control == RateControlMode::Quality {
                 setting_divider(ui);
-                let qp_hint = match self.draft.quality_qp {
-                    16..=21 => "Максимум чёткости",
-                    22..=26 => "Баланс качества и веса (рекомендуется)",
-                    _ => "Компактный размер файла",
-                };
-                setting_row(ui, "Качество сжатия (QP)", Some(qp_hint), |ui| {
+                setting_row(ui, t.video_quality_qp, None, |ui| {
                     ui.add(
                         egui::Slider::new(&mut self.draft.quality_qp, 16..=35).prefix("QP "),
                     );
@@ -5907,30 +6111,13 @@ impl ReplayApp {
 
             setting_divider(ui);
 
-            let br_title = if self.draft.rate_control == RateControlMode::Quality {
-                "Потолок битрейта"
-            } else {
-                "Битрейт видео"
-            };
-            setting_row(
-                ui,
-                br_title,
-                Some("Ограничивает максимальный размер файла на динамичных сценах"),
-                |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut self.draft.bitrate_mbps, 4..=50)
-                            .suffix(" Мбит/с"),
-                    );
-                },
-            );
+            setting_row(ui, t.video_bitrate, None, |ui| {
+                ui.add(egui::Slider::new(&mut self.draft.bitrate_mbps, 4..=50).suffix(" Mbps"));
+            });
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Аппаратный кодек",
-                Some("Автоматический фоллбек AV1 → HEVC → H.264 на любой видеокарте"),
-                |ui| {
+            setting_row(ui, t.video_codec, None, |ui| {
                     egui::ComboBox::from_id_salt("video_codec_combo")
                         .selected_text(self.draft.codec.label())
                         .width(240.0)
@@ -5993,7 +6180,7 @@ impl ReplayApp {
         // Collapsible Pro video settings
         card(ui, |ui| {
             egui::CollapsingHeader::new(
-                RichText::new("Расширенные настройки (Pro)")
+                RichText::new(t.video_pro_title)
                     .family(semibold_family())
                     .size(13.0)
                     .color(TEXT_PRIMARY),
@@ -6002,60 +6189,54 @@ impl ReplayApp {
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(8.0);
-                setting_row(
-                    ui,
-                    "Метод захвата",
-                    Some("DXGI с автоматическим фоллбеком на WGC при шторме ACCESS_LOST"),
-                    |ui| {
-                        segmented_container(ui, |ui| {
+                setting_row(ui, t.video_capture_backend, None, |ui| {
+                    segmented_container(ui, |ui| {
+                        if segment_pill(
+                            ui,
+                            self.draft.capture_backend == CaptureBackendChoice::Dxgi,
+                            capture_backend_label(lang, CaptureBackendChoice::Dxgi),
+                        )
+                        .clicked()
+                        {
+                            self.draft.capture_backend = CaptureBackendChoice::Dxgi;
+                        }
+                        if segment_pill(
+                            ui,
+                            self.draft.capture_backend == CaptureBackendChoice::Wgc,
+                            capture_backend_label(lang, CaptureBackendChoice::Wgc),
+                        )
+                        .clicked()
+                        {
+                            self.draft.capture_backend = CaptureBackendChoice::Wgc;
+                        }
+                    });
+                });
+                setting_divider(ui);
+                setting_row(ui, t.video_preview_zero_copy, None, |ui| {
+                    segmented_container(ui, |ui| {
+                        for mode in [
+                            PreviewZeroCopyMode::Auto,
+                            PreviewZeroCopyMode::Enabled,
+                            PreviewZeroCopyMode::Disabled,
+                        ] {
                             if segment_pill(
                                 ui,
-                                self.draft.capture_backend == CaptureBackendChoice::Dxgi,
-                                CaptureBackendChoice::Dxgi.label(),
+                                self.draft.preview_zero_copy == mode,
+                                preview_zero_copy_label(lang, mode),
                             )
                             .clicked()
                             {
-                                self.draft.capture_backend = CaptureBackendChoice::Dxgi;
+                                self.draft.preview_zero_copy = mode;
                             }
-                            if segment_pill(
-                                ui,
-                                self.draft.capture_backend == CaptureBackendChoice::Wgc,
-                                CaptureBackendChoice::Wgc.label(),
-                            )
-                            .clicked()
-                            {
-                                self.draft.capture_backend = CaptureBackendChoice::Wgc;
-                            }
-                        });
-                    },
-                );
+                        }
+                    });
+                });
                 setting_divider(ui);
                 setting_row(
                     ui,
-                    "Zero-copy превью (WGL)",
-                    Some("Автоматически переходит на CPU-буфер при тормозах драйвера"),
+                    t.video_rate_control,
+                    Some(t.video_rate_control_hint),
                     |ui| {
-                        segmented_container(ui, |ui| {
-                            for mode in [
-                                PreviewZeroCopyMode::Auto,
-                                PreviewZeroCopyMode::Enabled,
-                                PreviewZeroCopyMode::Disabled,
-                            ] {
-                                if segment_pill(
-                                    ui,
-                                    self.draft.preview_zero_copy == mode,
-                                    mode.label(),
-                                )
-                                .clicked()
-                                {
-                                    self.draft.preview_zero_copy = mode;
-                                }
-                            }
-                        });
-                    },
-                );
-                setting_divider(ui);
-                setting_row(ui, "Управление битрейтом", None, |ui| {
                     segmented_container(ui, |ui| {
                         if segment_pill(
                             ui,
@@ -6087,11 +6268,15 @@ impl ReplayApp {
                     });
                 });
                 setting_divider(ui);
-                setting_row(ui, "Интервал ключевых кадров (GOP)", None, |ui| {
+                setting_row(ui, t.video_gop, None, |ui| {
                     segmented_container(ui, |ui| {
                         for secs in [1u32, 2, 3] {
-                            if segment_pill(ui, self.draft.gop_secs == secs, &format!("{secs} с"))
-                                .clicked()
+                            if segment_pill(
+                                ui,
+                                self.draft.gop_secs == secs,
+                                &format!("{secs} {}", t.unit_sec),
+                            )
+                            .clicked()
                             {
                                 self.draft.gop_secs = secs;
                             }
@@ -6099,12 +6284,12 @@ impl ReplayApp {
                     });
                 });
                 setting_divider(ui);
-                setting_row(ui, "Цветовой диапазон", None, |ui| {
+                setting_row(ui, t.video_color_range, None, |ui| {
                     segmented_container(ui, |ui| {
                         if segment_pill(
                             ui,
                             self.draft.color_range == ColorRangeMode::Limited,
-                            ColorRangeMode::Limited.label(),
+                            color_range_label(lang, ColorRangeMode::Limited),
                         )
                         .clicked()
                         {
@@ -6113,7 +6298,7 @@ impl ReplayApp {
                         if segment_pill(
                             ui,
                             self.draft.color_range == ColorRangeMode::Full,
-                            ColorRangeMode::Full.label(),
+                            color_range_label(lang, ColorRangeMode::Full),
                         )
                         .clicked()
                         {
@@ -6122,12 +6307,16 @@ impl ReplayApp {
                     });
                 });
                 setting_divider(ui);
-                setting_row(ui, "Режим задержки энкодера", None, |ui| {
+                setting_row(
+                    ui,
+                    t.video_latency_mode,
+                    Some(t.video_latency_mode_hint),
+                    |ui| {
                     segmented_container(ui, |ui| {
                         if segment_pill(
                             ui,
                             self.draft.latency_mode == EncoderLatencyMode::LowLatency,
-                            EncoderLatencyMode::LowLatency.label(),
+                            latency_mode_label(lang, EncoderLatencyMode::LowLatency),
                         )
                         .clicked()
                         {
@@ -6136,7 +6325,7 @@ impl ReplayApp {
                         if segment_pill(
                             ui,
                             self.draft.latency_mode == EncoderLatencyMode::Quality,
-                            EncoderLatencyMode::Quality.label(),
+                            latency_mode_label(lang, EncoderLatencyMode::Quality),
                         )
                         .clicked()
                         {
@@ -6149,11 +6338,8 @@ impl ReplayApp {
     }
 
     fn render_audio_tab(&mut self, ui: &mut egui::Ui, status: &replay_core::EngineStatus) {
-        page_header(
-            ui,
-            "Аудио",
-            "Звук игры, дополнительные приложения, микрофон, RNNoise и Noise Gate",
-        );
+        let t = tr(self.lang);
+        page_header(ui, t.audio_header, t.audio_subtitle);
 
         // Smooth VU meter interpolation (fast attack, smooth decay)
         let raw_sys = self.engine.system_audio_peak();
@@ -6211,21 +6397,22 @@ impl ReplayApp {
         }
 
         card(ui, |ui| {
-            card_section_title(ui, "Источник звука игры", None);
+            let lang = self.lang;
+            card_section_title(ui, t.audio_system_title, None);
 
             mode_card(
                 ui,
                 self.draft.audio_mode == AudioModeConfig::SystemLoopback,
-                "Вся система",
-                "Записывает весь звук ПК: игры, Discord, браузер",
+                crate::i18n::audio_mode_label(lang, AudioModeConfig::SystemLoopback),
+                t.audio_system_title,
                 || self.draft.audio_mode = AudioModeConfig::SystemLoopback,
             );
             ui.add_space(6.0);
             mode_card(
                 ui,
                 self.draft.audio_mode == AudioModeConfig::ProcessLoopback,
-                "Только активная игра",
-                "Захват звука только активного окна игры + выбранных приложений",
+                crate::i18n::audio_mode_label(lang, AudioModeConfig::ProcessLoopback),
+                t.audio_extra_apps_desc,
                 || self.draft.audio_mode = AudioModeConfig::ProcessLoopback,
             );
 
@@ -6286,13 +6473,13 @@ impl ReplayApp {
 
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Дополнительные приложения (Discord, музыка и др.)")
+                                RichText::new(t.audio_extra_apps_title)
                                     .family(semibold_family())
                                     .size(12.0)
                                     .color(TEXT_PRIMARY),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Обновить").clicked() {
+                                if ui.small_button(t.audio_refresh_devices).clicked() {
                                     self.audio_session_apps = enumerate_audio_session_apps();
                                 }
                             });
@@ -6391,8 +6578,8 @@ impl ReplayApp {
             mode_card(
                 ui,
                 self.draft.audio_mode == AudioModeConfig::Off,
-                "Без звука игры",
-                "Захват системного звука отключён",
+                crate::i18n::audio_mode_label(self.lang, AudioModeConfig::Off),
+                t.audio_mode_label,
                 || self.draft.audio_mode = AudioModeConfig::Off,
             );
 
@@ -6400,19 +6587,19 @@ impl ReplayApp {
                 setting_divider(ui);
 
                 if self.draft.audio_mode == AudioModeConfig::SystemLoopback {
-                    setting_row(ui, "Устройство вывода", None, |ui| {
-                        if ui.button("Обновить").clicked() {
+                    setting_row(ui, t.audio_output_device, None, |ui| {
+                        if ui.button(t.audio_refresh_devices).clicked() {
                             self.output_devices = enumerate_output_devices();
                             self.default_output_hands_free = default_device_is_hands_free(false);
                         }
                         let selected_name = match &self.draft.output_device_id {
-                            None => "По умолчанию (Windows)".to_string(),
+                            None => t.audio_default_windows.to_string(),
                             Some(id) => self
                                 .output_devices
                                 .iter()
                                 .find(|d| &d.id == id)
                                 .map(|d| d.name.clone())
-                                .unwrap_or_else(|| "Устройство не найдено".to_string()),
+                                .unwrap_or_else(|| t.audio_default_windows.to_string()),
                         };
                         egui::ComboBox::from_id_salt("output_device_combo")
                             .selected_text(selected_name)
@@ -6421,7 +6608,7 @@ impl ReplayApp {
                                 ui.selectable_value(
                                     &mut self.draft.output_device_id,
                                     None,
-                                    "По умолчанию (Windows)",
+                                    t.audio_default_windows,
                                 );
                                 for dev in &self.output_devices {
                                     ui.selectable_value(
@@ -6435,7 +6622,7 @@ impl ReplayApp {
                     setting_divider(ui);
                 }
 
-                setting_row(ui, "Уровень звука игры", None, |ui| {
+                setting_row(ui, t.audio_system_volume, None, |ui| {
                     let pct = (self.smooth_sys_vu * 100.0).round() as u32;
                     ui.label(
                         RichText::new(format!("{pct:3}%"))
@@ -6448,7 +6635,7 @@ impl ReplayApp {
 
                 setting_divider(ui);
 
-                setting_row(ui, "Громкость игры", None, |ui| {
+                setting_row(ui, t.audio_system_volume, None, |ui| {
                     let mut vol_pct = (self.draft.system_volume * 100.0).round() as u32;
                     if ui
                         .add(egui::Slider::new(&mut vol_pct, 0..=150).suffix("%"))
@@ -6466,8 +6653,8 @@ impl ReplayApp {
         card(ui, |ui| {
             setting_row(
                 ui,
-                "Записывать микрофон",
-                Some("Голосовая дорожка с нейросетевым шумодавом RNNoise"),
+                t.audio_mic_enable,
+                Some(t.audio_mic_rnnoise_desc),
                 |ui| {
                     toggle_switch(ui, &mut self.draft.mic_enabled, "", false);
                 },
@@ -6476,19 +6663,19 @@ impl ReplayApp {
             if self.draft.mic_enabled {
                 setting_divider(ui);
 
-                setting_row(ui, "Микрофон", None, |ui| {
-                    if ui.button("Обновить").clicked() {
+                setting_row(ui, t.audio_mic_device, None, |ui| {
+                    if ui.button(t.audio_refresh_devices).clicked() {
                         self.microphones = enumerate_microphones();
                         self.default_mic_hands_free = default_device_is_hands_free(true);
                     }
                     let selected_name = match &self.draft.mic_device_id {
-                        None => "По умолчанию (гарнитура / система)".to_string(),
+                        None => t.audio_default_windows.to_string(),
                         Some(id) => self
                             .microphones
                             .iter()
                             .find(|d| &d.id == id)
                             .map(|d| d.name.clone())
-                            .unwrap_or_else(|| "Устройство не найдено".to_string()),
+                            .unwrap_or_else(|| t.audio_default_windows.to_string()),
                     };
                     egui::ComboBox::from_id_salt("mic_device_combo")
                         .selected_text(selected_name)
@@ -6497,7 +6684,7 @@ impl ReplayApp {
                             ui.selectable_value(
                                 &mut self.draft.mic_device_id,
                                 None,
-                                "По умолчанию (гарнитура / система)",
+                                t.audio_default_windows,
                             );
                             for dev in &self.microphones {
                                 ui.selectable_value(
@@ -6511,7 +6698,7 @@ impl ReplayApp {
 
                 setting_divider(ui);
 
-                setting_row(ui, "Уровень микрофона", None, |ui| {
+                setting_row(ui, t.audio_mic_title, None, |ui| {
                     let pct = (self.smooth_mic_vu * 100.0).round() as u32;
                     ui.label(
                         RichText::new(format!("{pct:3}%"))
@@ -6524,7 +6711,7 @@ impl ReplayApp {
 
                 setting_divider(ui);
 
-                setting_row(ui, "Усиление микрофона", None, |ui| {
+                setting_row(ui, t.audio_mic_gain, None, |ui| {
                     let mut gain_pct = (self.draft.mic_gain * 100.0).round() as u32;
                     if ui
                         .add(egui::Slider::new(&mut gain_pct, 50..=200).suffix("%"))
@@ -6539,8 +6726,8 @@ impl ReplayApp {
 
                 setting_row(
                     ui,
-                    "Шумоподавление (RNNoise)",
-                    Some("Убирает клики клавиатуры и фоновый гул (~0.1% CPU)"),
+                    t.audio_mic_rnnoise,
+                    Some(t.audio_mic_rnnoise_desc),
                     |ui| {
                         let prev_ns = self.draft.mic_noise_suppression;
                         toggle_switch(ui, &mut self.draft.mic_noise_suppression, "", false);
@@ -6555,8 +6742,8 @@ impl ReplayApp {
                     setting_divider(ui);
                     setting_row(
                         ui,
-                        "Сила подавления",
-                        Some("60–75% сохраняет естественный тембр голоса"),
+                        t.audio_mic_rnnoise_strength,
+                        None,
                         |ui| {
                             let mut strength_pct =
                                 (self.draft.mic_noise_suppression_strength * 100.0)
@@ -6579,12 +6766,7 @@ impl ReplayApp {
                 setting_divider(ui);
 
                 let gate_pct_val = (self.draft.mic_noise_gate * 100.0).round() as u32;
-                let gate_hint = if gate_pct_val == 0 {
-                    "Выключен (0%)"
-                } else {
-                    "Жёлтая риска на VU-метре показывает порог отсечения"
-                };
-                setting_row(ui, "Порог шума (Noise Gate)", Some(gate_hint), |ui| {
+                setting_row(ui, t.audio_mic_noise_gate, None, |ui| {
                     let mut gate_pct = gate_pct_val;
                     if ui
                         .add(egui::Slider::new(&mut gate_pct, 0..=25).suffix("%"))
@@ -6599,29 +6781,10 @@ impl ReplayApp {
 
                 setting_row(
                     ui,
-                    "Режим дорожки микрофона",
-                    Some("Смешивать для Discord/плеера или отдельная 2-я дорожка для монтажа"),
+                    t.audio_mic_separate_track,
+                    Some(t.audio_mic_separate_track_desc),
                     |ui| {
-                        segmented_container(ui, |ui| {
-                            if segment_pill(
-                                ui,
-                                !self.draft.mic_separate_track,
-                                "Смешивать с игрой",
-                            )
-                            .clicked()
-                            {
-                                self.draft.mic_separate_track = false;
-                            }
-                            if segment_pill(
-                                ui,
-                                self.draft.mic_separate_track,
-                                "Отдельная 2-я дорожка",
-                            )
-                            .clicked()
-                            {
-                                self.draft.mic_separate_track = true;
-                            }
-                        });
+                        toggle_switch(ui, &mut self.draft.mic_separate_track, "", false);
                     },
                 );
             }
@@ -6631,7 +6794,7 @@ impl ReplayApp {
 
         card(ui, |ui| {
             egui::CollapsingHeader::new(
-                RichText::new("Расширенные настройки (Pro)")
+                RichText::new(t.video_pro_title)
                     .family(semibold_family())
                     .size(13.0)
                     .color(TEXT_PRIMARY),
@@ -6640,68 +6803,83 @@ impl ReplayApp {
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(8.0);
-                setting_row(
-                    ui,
-                    "Битрейт аудио (AAC)",
-                    Some("Автоматический фоллбек на 192 kbps, если система не поддерживает 256/320"),
-                    |ui| {
-                        segmented_container(ui, |ui| {
-                            for kbps in [128u32, 192, 256, 320] {
-                                if segment_pill(
-                                    ui,
-                                    self.draft.audio_bitrate_kbps == kbps,
-                                    &format!("{kbps} kbps"),
-                                )
-                                .clicked()
-                                {
-                                    self.draft.audio_bitrate_kbps = kbps;
-                                }
-                            }
-                        });
-                    },
-                );
-                setting_divider(ui);
-                setting_row(
-                    ui,
-                    "Сдвиг синхронизации (мс)",
-                    Some("Компенсация задержки для Bluetooth-наушников"),
-                    |ui| {
-                        if self.draft.audio_offset_ms != 0 && ui.small_button("Сброс").clicked() {
-                            self.draft.audio_offset_ms = 0;
-                            self.engine.set_audio_offset_ms(0);
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.draft.audio_offset_ms, -200..=200)
-                                    .step_by(5.0)
-                                    .suffix(" мс"),
+                setting_row(ui, t.audio_bitrate, None, |ui| {
+                    segmented_container(ui, |ui| {
+                        for kbps in [128u32, 192, 256, 320] {
+                            if segment_pill(
+                                ui,
+                                self.draft.audio_bitrate_kbps == kbps,
+                                &format!("{kbps} kbps"),
                             )
-                            .changed()
-                        {
-                            self.engine.set_audio_offset_ms(self.draft.audio_offset_ms);
+                            .clicked()
+                            {
+                                self.draft.audio_bitrate_kbps = kbps;
+                            }
                         }
-                    },
-                );
+                    });
+                });
+                setting_divider(ui);
+                setting_row(ui, t.audio_sync_offset, None, |ui| {
+                    if self.draft.audio_offset_ms != 0 && ui.small_button(t.btn_reset).clicked() {
+                        self.draft.audio_offset_ms = 0;
+                        self.engine.set_audio_offset_ms(0);
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.draft.audio_offset_ms, -200..=200)
+                                .step_by(5.0)
+                                .suffix(" ms"),
+                        )
+                        .changed()
+                    {
+                        self.engine.set_audio_offset_ms(self.draft.audio_offset_ms);
+                    }
+                });
             });
         });
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        page_header(
-            ui,
-            "Настройки",
-            "Горячие клавиши, оверлей, папка клипов, звуковой сигнал и автозапуск",
-        );
+        let lang = self.lang;
+        let t = tr(lang);
+        page_header(ui, t.settings_header, t.settings_subtitle);
+
+        // Card 0: Interface Language (instant live switching, zero engine restart)
+        card(ui, |ui| {
+            card_section_title(ui, t.settings_lang_title, Some(t.settings_lang_desc));
+            let mut chosen = self.draft.language;
+            setting_row(ui, t.settings_lang_label, None, |ui| {
+                egui::ComboBox::from_id_salt("app_language_combo")
+                    .selected_text(app_language_option_label(chosen, lang))
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for opt in [
+                            AppLanguage::Auto,
+                            AppLanguage::Ru,
+                            AppLanguage::En,
+                            AppLanguage::Uk,
+                            AppLanguage::Pl,
+                        ] {
+                            ui.selectable_value(
+                                &mut chosen,
+                                opt,
+                                app_language_option_label(opt, lang),
+                            );
+                        }
+                    });
+            });
+            if chosen != self.draft.language {
+                self.apply_language_immediately(chosen);
+            }
+        });
+
+        ui.add_space(12.0);
 
         // Card 1: Hotkeys (Medal keycap style)
         card(ui, |ui| {
-            card_section_title(
-                ui,
-                "Горячие клавиши",
-                Some("Нажмите на комбинацию и введите новые клавиши (Esc — отмена)"),
-            );
+            card_section_title(ui, t.settings_hotkeys_title, Some(t.settings_hotkeys_desc));
 
-            setting_row(ui, "Сохранить откат", Some("Мгновенно сохраняет буфер в MP4"), |ui| {
+            setting_row(ui, t.hotkey_save, None, |ui| {
                 hotkey_keycap_bind_button(
                     ui,
                     &self.draft.hotkey,
@@ -6713,114 +6891,81 @@ impl ReplayApp {
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Прямая запись (Старт / Стоп)",
-                Some("Запись напрямую на диск без остановки буфера"),
-                |ui| {
-                    hotkey_keycap_bind_button(
-                        ui,
-                        &self.draft.record_hotkey,
-                        None,
-                        self.binding_hotkey == Some(BindingTarget::DirectRecord),
-                        || self.binding_hotkey = Some(BindingTarget::DirectRecord),
-                    );
-                },
-            );
+            setting_row(ui, t.hotkey_record, None, |ui| {
+                hotkey_keycap_bind_button(
+                    ui,
+                    &self.draft.record_hotkey,
+                    None,
+                    self.binding_hotkey == Some(BindingTarget::DirectRecord),
+                    || self.binding_hotkey = Some(BindingTarget::DirectRecord),
+                );
+            });
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Быстрая панель оверлея",
-                Some("Всплывающая панель поверх игр без инжекта"),
-                |ui| {
-                    hotkey_keycap_bind_button(
-                        ui,
-                        &self.draft.overlay_hotkey,
-                        None,
-                        self.binding_hotkey == Some(BindingTarget::OverlayPanel),
-                        || self.binding_hotkey = Some(BindingTarget::OverlayPanel),
-                    );
-                },
-            );
+            setting_row(ui, t.hotkey_overlay, None, |ui| {
+                hotkey_keycap_bind_button(
+                    ui,
+                    &self.draft.overlay_hotkey,
+                    None,
+                    self.binding_hotkey == Some(BindingTarget::OverlayPanel),
+                    || self.binding_hotkey = Some(BindingTarget::OverlayPanel),
+                );
+            });
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Микрофон (Вкл / Выкл)",
-                Some("Опционально — например Ctrl+M"),
-                |ui| {
-                    if !self.draft.mic_mute_hotkey.trim().is_empty()
-                        && ui.small_button("Очистить").clicked()
-                    {
-                        self.draft.mic_mute_hotkey.clear();
-                    }
-                    hotkey_keycap_bind_button(
-                        ui,
-                        &self.draft.mic_mute_hotkey,
-                        Some("Не назначен"),
-                        self.binding_hotkey == Some(BindingTarget::MicMute),
-                        || self.binding_hotkey = Some(BindingTarget::MicMute),
-                    );
-                },
-            );
+            setting_row(ui, t.hotkey_mic_mute, None, |ui| {
+                if !self.draft.mic_mute_hotkey.trim().is_empty()
+                    && ui.small_button(t.hotkey_clear).clicked()
+                {
+                    self.draft.mic_mute_hotkey.clear();
+                }
+                hotkey_keycap_bind_button(
+                    ui,
+                    &self.draft.mic_mute_hotkey,
+                    Some(t.hotkey_not_set),
+                    self.binding_hotkey == Some(BindingTarget::MicMute),
+                    || self.binding_hotkey = Some(BindingTarget::MicMute),
+                );
+            });
         });
 
         ui.add_space(12.0);
 
         // Card 2: Overlay
         card(ui, |ui| {
-            card_section_title(
-                ui,
-                "Оверлей (скрыт от записи)",
-                Some("Работает через системное окно Windows, 100% безопасен для античитов"),
-            );
+            card_section_title(ui, t.settings_overlay_title, Some(t.settings_overlay_desc));
 
-            setting_row(
-                ui,
-                "Toast-уведомления",
-                Some("Показывать компактное уведомление при сохранении и паузе"),
-                |ui| {
-                    toggle_switch(ui, &mut self.draft.overlay_toasts_enabled, "", false);
-                    if ui.small_button("Проверить").clicked() {
-                        if let Some(ref ov) = self.overlay {
-                            ov.update_settings(
-                                true,
-                                self.draft.overlay_indicator_enabled,
-                                self.draft.overlay_corner,
-                            );
-                            ov.show_toast(
-                                "Откат сохранён",
-                                format!(
-                                    "{} • ~{:.1} МБ",
-                                    format_duration_short(self.draft.buffer_secs),
-                                    self.draft.estimated_size_mb()
-                                ),
-                                ToastKind::Saved,
-                            );
-                        }
+            setting_row(ui, t.settings_toasts, Some(t.settings_toasts_desc), |ui| {
+                toggle_switch(ui, &mut self.draft.overlay_toasts_enabled, "", false);
+                if ui.small_button(t.settings_test_toast).clicked() {
+                    if let Some(ref ov) = self.overlay {
+                        ov.show_test_toast(
+                            t.toast_replay_saved,
+                            format!(
+                                "{} • ~{:.1} {}",
+                                format_duration_short_lang(lang, self.draft.buffer_secs),
+                                self.draft.estimated_size_mb(),
+                                t.unit_mb
+                            ),
+                            ToastKind::Saved,
+                        );
                     }
-                },
-            );
+                }
+            });
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Мини-индикатор REC / LIVE",
-                Some("Точка статуса в углу экрана (может снижать FPS в полноэкранных играх из-за DWM)"),
-                |ui| {
-                    toggle_switch(ui, &mut self.draft.overlay_indicator_enabled, "", false);
-                },
-            );
+            setting_row(ui, t.settings_indicator, Some(t.settings_indicator_desc), |ui| {
+                toggle_switch(ui, &mut self.draft.overlay_indicator_enabled, "", false);
+            });
 
             setting_divider(ui);
 
-            setting_row(ui, "Угол экрана", None, |ui| {
+            setting_row(ui, t.settings_corner, None, |ui| {
                 egui::ComboBox::from_id_salt("overlay_corner_combo")
-                    .selected_text(self.draft.overlay_corner.label())
+                    .selected_text(corner_label(lang, self.draft.overlay_corner))
                     .width(200.0)
                     .show_ui(ui, |ui| {
                         for corner in [
@@ -6832,7 +6977,7 @@ impl ReplayApp {
                             ui.selectable_value(
                                 &mut self.draft.overlay_corner,
                                 corner,
-                                corner.label(),
+                                corner_label(lang, corner),
                             );
                         }
                     });
@@ -6843,10 +6988,10 @@ impl ReplayApp {
 
         // Card 3: Storage, Autostart & Sound
         card(ui, |ui| {
-            card_section_title(ui, "Хранение и система", None);
+            card_section_title(ui, t.settings_storage_title, None);
 
-            setting_row(ui, "Папка для клипов", None, |ui| {
-                if ui.button("Открыть").clicked() {
+            setting_row(ui, t.settings_output_dir, None, |ui| {
+                if ui.button(t.top_open_folder).clicked() {
                     let p = PathBuf::from(self.output_dir_text.trim());
                     let resolved = if p.is_absolute() {
                         p
@@ -6855,7 +7000,7 @@ impl ReplayApp {
                     };
                     open_folder_in_explorer(&resolved);
                 }
-                if ui.button("Выбрать...").clicked() {
+                if ui.button(t.settings_browse).clicked() {
                     let tx = self.cmd_tx.clone();
                     let ctx_clone = self.ctx.clone();
                     thread::spawn(move || {
@@ -6872,26 +7017,26 @@ impl ReplayApp {
 
             setting_divider(ui);
 
-            let quota_hint = if self.draft.max_folder_gb == 0 {
-                "0 ГБ — без ограничения"
-            } else {
-                "Самые старые клипы удаляются автоматически при превышении лимита"
-            };
-            setting_row(ui, "Лимит папки клипов", Some(quota_hint), |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut self.draft.max_folder_gb)
-                        .range(0..=5000)
-                        .speed(1.0)
-                        .suffix(" ГБ"),
-                );
-            });
+            setting_row(
+                ui,
+                t.settings_max_folder,
+                Some(t.settings_max_folder_unlimited),
+                |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.draft.max_folder_gb)
+                            .range(0..=5000)
+                            .speed(1.0)
+                            .suffix(format!(" {}", t.unit_gb)),
+                    );
+                },
+            );
 
             setting_divider(ui);
 
             setting_row(
                 ui,
-                "Сортировать клипы по подпапкам игр",
-                Some("Сохранять в <Папка>/<Игра>/..."),
+                t.settings_sort_by_game,
+                Some(t.settings_sort_by_game_desc),
                 |ui| {
                     toggle_switch(ui, &mut self.draft.sort_by_game_folder, "", false);
                 },
@@ -6901,8 +7046,8 @@ impl ReplayApp {
 
             setting_row(
                 ui,
-                "Сворачивать в трей при закрытии окна (X)",
-                Some("Буфер продолжает работать в фоне с 0% нагрузки на UI"),
+                t.settings_minimize_tray,
+                Some(t.settings_minimize_tray_desc),
                 |ui| {
                     toggle_switch(ui, &mut self.draft.minimize_to_tray_on_close, "", false);
                 },
@@ -6912,8 +7057,8 @@ impl ReplayApp {
 
             setting_row(
                 ui,
-                "Запускать вместе с Windows",
-                Some("С авто-ожиданием готовности аудио и драйверов после включения ПК"),
+                t.settings_autostart,
+                Some(t.settings_autostart_desc),
                 |ui| {
                     toggle_switch(ui, &mut self.draft.autostart, "", false);
                 },
@@ -6921,31 +7066,21 @@ impl ReplayApp {
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Проверять обновления при запуске",
-                Some("Тихая фоновая проверка новых релизов rust-replay на GitHub"),
-                |ui| {
-                    toggle_switch(ui, &mut self.draft.auto_check_updates, "", false);
-                },
-            );
+            setting_row(ui, t.settings_auto_updates, None, |ui| {
+                toggle_switch(ui, &mut self.draft.auto_check_updates, "", false);
+            });
 
             setting_divider(ui);
 
-            setting_row(
-                ui,
-                "Звуковой сигнал при сохранении отката",
-                Some("Мягкий встроенный звук без внешних файлов"),
-                |ui| {
-                    toggle_switch(ui, &mut self.draft.play_sound_on_save, "", false);
-                },
-            );
+            setting_row(ui, t.settings_sound_on_save, None, |ui| {
+                toggle_switch(ui, &mut self.draft.play_sound_on_save, "", false);
+            });
 
             if self.draft.play_sound_on_save {
                 setting_divider(ui);
 
-                setting_row(ui, "Пресет звука", None, |ui| {
-                    if ui.button("Проверить").clicked() {
+                setting_row(ui, t.settings_sound_preset, None, |ui| {
+                    if ui.button(t.settings_sound_test).clicked() {
                         let custom = self.custom_sound_path_text.trim();
                         let custom_path = if custom.is_empty() {
                             None
@@ -6959,7 +7094,7 @@ impl ReplayApp {
                         );
                     }
                     egui::ComboBox::from_id_salt("save_sound_preset_combo")
-                        .selected_text(self.draft.save_sound_preset.label())
+                        .selected_text(sound_preset_label(lang, self.draft.save_sound_preset))
                         .width(220.0)
                         .show_ui(ui, |ui| {
                             for preset in [
@@ -6971,7 +7106,7 @@ impl ReplayApp {
                                 ui.selectable_value(
                                     &mut self.draft.save_sound_preset,
                                     preset,
-                                    preset.label(),
+                                    sound_preset_label(lang, preset),
                                 );
                             }
                         });
@@ -6979,7 +7114,7 @@ impl ReplayApp {
 
                 setting_divider(ui);
 
-                setting_row(ui, "Громкость сигнала", None, |ui| {
+                setting_row(ui, t.settings_sound_volume, None, |ui| {
                     let mut vol_pct = (self.draft.save_sound_volume * 100.0).round() as u32;
                     if ui
                         .add(egui::Slider::new(&mut vol_pct, 10..=100).suffix("%"))
@@ -6991,8 +7126,8 @@ impl ReplayApp {
 
                 if self.draft.save_sound_preset == SaveSoundPreset::Custom {
                     setting_divider(ui);
-                    setting_row(ui, "Файл звука (.wav)", None, |ui| {
-                        if ui.button("Выбрать...").clicked() {
+                    setting_row(ui, "WAV", None, |ui| {
+                        if ui.button(t.settings_browse).clicked() {
                             let tx = self.cmd_tx.clone();
                             let ctx_clone = self.ctx.clone();
                             thread::spawn(move || {
@@ -7004,7 +7139,7 @@ impl ReplayApp {
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.custom_sound_path_text)
-                                .hint_text("Путь к .wav файлу...")
+                                .hint_text(".wav...")
                                 .desired_width(230.0),
                         );
                     });
@@ -7023,9 +7158,9 @@ impl ReplayApp {
                         .color(TEXT_SECONDARY),
                 );
                 let btn_label = if self.checking_updates {
-                    "Проверка..."
+                    "..."
                 } else {
-                    "Проверить сейчас"
+                    t.settings_check_updates
                 };
                 if ui
                     .add_enabled(
@@ -7256,7 +7391,9 @@ fn render_clip_card(
     card_w: f32,
     thumb_tex: Option<&egui::TextureHandle>,
     is_copied: bool,
+    lang: Language,
 ) -> ClipCardAction {
+    let t = tr(lang);
     let mut action = ClipCardAction::None;
     let card_id = ui.make_persistent_id(("clip_card", &clip.path));
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
@@ -7368,7 +7505,7 @@ fn render_clip_card(
                 p.add(Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
             }
 
-            if thumb_resp.on_hover_text("Открыть предпросмотр").clicked() {
+            if thumb_resp.on_hover_text(t.player_open_preview_tip).clicked() {
                 action = ClipCardAction::OpenPreview;
             }
 
@@ -7421,25 +7558,25 @@ fn render_clip_card(
                         if show_actions {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                if mini_icon_button(ui, MiniIcon::Trash, "Удалить в корзину")
+                                if mini_icon_button(ui, MiniIcon::Trash, t.card_delete_tip)
                                     .clicked()
                                 {
                                     action = ClipCardAction::Delete;
                                 }
-                                if mini_icon_button(ui, MiniIcon::Folder, "Показать в папке")
+                                if mini_icon_button(ui, MiniIcon::Folder, t.card_reveal_tip)
                                     .clicked()
                                 {
                                     action = ClipCardAction::Reveal;
                                 }
-                                if mini_icon_button(ui, MiniIcon::Compress, "Сжать клип")
+                                if mini_icon_button(ui, MiniIcon::Compress, t.card_compress_tip)
                                     .clicked()
                                 {
                                     action = ClipCardAction::Compress;
                                 }
                                 let copy_tip = if is_copied {
-                                    "Скопировано!"
+                                    t.card_copied
                                 } else {
-                                    "Копировать файл (Ctrl+V в Discord / Telegram)"
+                                    t.card_copy_tip
                                 };
                                 if mini_icon_button(
                                     ui,
@@ -7450,13 +7587,7 @@ fn render_clip_card(
                                 {
                                     action = ClipCardAction::Copy;
                                 }
-                                if mini_icon_button(
-                                    ui,
-                                    MiniIcon::Edit,
-                                    "Переименовать / заметка",
-                                )
-                                .clicked()
-                                {
+                                if mini_icon_button(ui, MiniIcon::Edit, t.card_edit_tip).clicked() {
                                     action = ClipCardAction::Edit;
                                 }
                             });
@@ -7817,25 +7948,31 @@ fn configure_fonts_and_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+#[allow(clippy::type_complexity)]
 fn setup_tray(
     ctx: &egui::Context,
     cmd_tx: &mpsc::Sender<UiCommand>,
     hotkey_label: &str,
     is_running: bool,
+    lang: Language,
     rgba: Vec<u8>,
     width: u32,
     height: u32,
-) -> (Option<TrayIcon>, Option<MenuItem>, Option<MenuItem>) {
-    let save_item = MenuItem::new(format!("Сохранить откат ({hotkey_label})"), true, None);
-    let toggle_text = if is_running {
-        "Пауза записи"
-    } else {
-        "Возобновить запись"
-    };
+) -> (
+    Option<TrayIcon>,
+    Option<MenuItem>,
+    Option<MenuItem>,
+    Option<MenuItem>,
+    Option<MenuItem>,
+    Option<MenuItem>,
+) {
+    let t = tr(lang);
+    let save_item = MenuItem::new(format!("{} ({hotkey_label})", t.tray_save_replay), true, None);
+    let toggle_text = if is_running { t.tray_pause } else { t.tray_resume };
     let toggle_item = MenuItem::new(toggle_text, true, None);
-    let settings_item = MenuItem::new("Открыть rust-replay", true, None);
-    let folder_item = MenuItem::new("Открыть папку клипов", true, None);
-    let exit_item = MenuItem::new("Выход", true, None);
+    let settings_item = MenuItem::new(t.tray_open_app, true, None);
+    let folder_item = MenuItem::new(t.tray_open_folder, true, None);
+    let exit_item = MenuItem::new(t.tray_exit, true, None);
 
     let menu = Menu::new();
     let _ = menu.append(&save_item);
@@ -7902,23 +8039,30 @@ fn setup_tray(
         Ok(i) => i,
         Err(err) => {
             error!(?err, "Failed to build RGBA tray icon");
-            return (None, None, None);
+            return (None, None, None, None, None, None);
         }
     };
 
     match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("rust-replay — игровой откат")
+        .with_tooltip(t.tray_tooltip)
         .with_icon(icon)
         .build()
     {
         Ok(tray) => {
             info!("System tray icon initialized");
-            (Some(tray), Some(save_item), Some(toggle_item))
+            (
+                Some(tray),
+                Some(save_item),
+                Some(toggle_item),
+                Some(settings_item),
+                Some(folder_item),
+                Some(exit_item),
+            )
         }
         Err(err) => {
             error!(?err, "Failed to create system tray icon");
-            (None, None, None)
+            (None, None, None, None, None, None)
         }
     }
 }

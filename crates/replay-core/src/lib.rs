@@ -8,9 +8,9 @@ pub mod telemetry;
 
 pub use clip_notes::{ClipNotesStore, validate_clip_rename};
 pub use config::{
-    AppConfig, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice, ColorRangeMode,
-    EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode, RateControlMode,
-    ResolutionPreset, SaveSoundPreset, ScaleMode,
+    AppConfig, AppLanguage, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice,
+    ColorRangeMode, EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode,
+    RateControlMode, ResolutionPreset, SaveSoundPreset, ScaleMode,
 };
 pub use packet::{
     AAC_FRAME_DURATION_HNS, AAC_FRAME_SAMPLES, AUDIO_BITS_PER_SAMPLE, AUDIO_BYTES_PER_FRAME,
@@ -18,4 +18,4 @@ pub use packet::{
     EncodedPacket,
 };
 pub use ring_buffer::{ReplaySnapshot, RingBuffer, RingBufferStats};
-pub use telemetry::{EngineStatus, PipelineTelemetrySnapshot, SavedReplayInfo};
+pub use telemetry::{EngineStatus, PipelineTelemetrySnapshot, RnnoiseMode, SavedReplayInfo};

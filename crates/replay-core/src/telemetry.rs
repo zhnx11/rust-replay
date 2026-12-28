@@ -1,5 +1,44 @@
 use std::path::PathBuf;
 
+/// Typed runtime operating mode for the RNNoise microphone denoiser, shared lock-free across
+/// `replay-capture` and `replay-app` telemetry without stringly-typed flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RnnoiseMode {
+    #[default]
+    Off = 0,
+    Muted = 1,
+    IdleSkip = 2,
+    Active = 3,
+}
+
+impl RnnoiseMode {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::Muted,
+            2 => Self::IdleSkip,
+            _ => Self::Active,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Muted => "muted",
+            Self::IdleSkip => "idle-skip",
+            Self::Active => "active",
+        }
+    }
+}
+
 /// Details of a freshly saved replay or direct-recording MP4 (passed to Toast notifications and UI).
 #[derive(Debug, Clone)]
 pub struct SavedReplayInfo {

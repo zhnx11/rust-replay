@@ -1034,7 +1034,12 @@ pub fn draw_game_pill(ui: &mut egui::Ui, game: &str) {
 pub fn render_empty_library_steps(
     ui: &mut egui::Ui,
     hotkey: &str,
-    buffer_secs: u32,
+    step1_title: &str,
+    step1_desc: &str,
+    step2_title: &str,
+    step2_desc: &str,
+    step3_title: &str,
+    step3_desc: &str,
 ) {
     let avail = ui.available_size();
     let max_w = avail.x.min(820.0);
@@ -1045,32 +1050,19 @@ pub fn render_empty_library_steps(
         ui.set_max_width(max_w);
         ui.columns(3, |cols| {
             // Card 1: Launch a game
-            empty_step_card(
-                &mut cols[0],
-                "Запусти игру",
-                "rust-replay автоматически подхватит игру и будет держать буфер в RAM.",
-                None,
-                draw_step1_gamepad,
-            );
+            empty_step_card(&mut cols[0], step1_title, step1_desc, None, draw_step1_gamepad);
 
             // Card 2: Press hotkey
-            let dur_txt = format_duration_short(buffer_secs);
             empty_step_card(
                 &mut cols[1],
-                "Нажми",
-                &format!("Мгновенно сохранит последние {dur_txt} геймплея без просадок FPS."),
+                step2_title,
+                step2_desc,
                 Some(hotkey),
                 draw_step2_monitor_replay,
             );
 
             // Card 3: Browse & share
-            empty_step_card(
-                &mut cols[2],
-                "Смотри и делись",
-                "Открывай предпросмотр прямо здесь и копируй клипы в Discord по Ctrl+V.",
-                None,
-                draw_step3_clip_grid,
-            );
+            empty_step_card(&mut cols[2], step3_title, step3_desc, None, draw_step3_clip_grid);
         });
     });
 }
@@ -1254,16 +1246,6 @@ fn draw_step3_clip_grid(p: &egui::Painter, rect: Rect) {
                 Stroke::NONE,
             ));
         }
-    }
-}
-
-pub fn format_duration_short(total_secs: u32) -> String {
-    if total_secs >= 60 && total_secs.is_multiple_of(60) {
-        format!("{} мин", total_secs / 60)
-    } else if total_secs >= 60 {
-        format!("{} мин {} с", total_secs / 60, total_secs % 60)
-    } else {
-        format!("{total_secs} с")
     }
 }
 

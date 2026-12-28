@@ -304,9 +304,36 @@ impl EncoderLatencyMode {
     }
 }
 
+/// UI localization preference persisted in `config.toml`.
+/// `Auto` detects the Windows UI language via `GetUserDefaultUILanguage()` with English fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppLanguage {
+    #[default]
+    Auto,
+    Ru,
+    En,
+    Uk,
+    Pl,
+}
+
+/// Current schema version for `config.toml` one-time migrations.
+/// - `0`: legacy configs before v0.5.2 (where `overlay_indicator_enabled` defaulted to `true`)
+/// - `1`: v0.5.2+ (always-on corner REC indicator migrated off once to protect fullscreen DWM FPS)
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+fn legacy_config_version() -> u32 {
+    0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Schema version used for one-time config migrations (missing in old configs -> 0).
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
+    /// UI language (`auto` detects Windows UI language with English fallback).
+    pub language: AppLanguage,
     pub buffer_secs: u32,
     pub fps: u32,
     pub bitrate_mbps: u32,
@@ -383,6 +410,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
+            language: AppLanguage::Auto,
             buffer_secs: 30,
             fps: 60,
             bitrate_mbps: 18,
@@ -492,8 +521,23 @@ impl AppConfig {
             match std::fs::read_to_string(&path) {
                 Ok(text) => match toml::from_str::<Self>(&text) {
                     Ok(mut cfg) => {
+                        let migrated = cfg.apply_migrations();
                         cfg.sanitize();
-                        info!(path = %path.display(), "Loaded configuration from config.toml");
+                        if migrated {
+                            if let Err(err) = cfg.save_to(&path) {
+                                warn!(
+                                    path = %path.display(),
+                                    error = %err,
+                                    "Could not persist migrated config.toml"
+                                );
+                            }
+                        }
+                        info!(
+                            path = %path.display(),
+                            config_version = cfg.config_version,
+                            migrated,
+                            "Loaded configuration from config.toml"
+                        );
                         return (cfg, path);
                     }
                     Err(err) => {
@@ -535,6 +579,24 @@ impl AppConfig {
             .with_context(|| format!("Failed to write config file {}", path.display()))?;
         info!(path = %path.display(), "Saved configuration to config.toml");
         Ok(())
+    }
+
+    /// Runs one-time migrations for older `config.toml` files without overwriting future manual
+    /// user choices. Returns `true` if any field or `config_version` was updated.
+    pub fn apply_migrations(&mut self) -> bool {
+        if self.config_version >= CURRENT_CONFIG_VERSION {
+            return false;
+        }
+        if self.config_version < 1 && self.overlay_indicator_enabled {
+            info!(
+                old_version = self.config_version,
+                new_version = CURRENT_CONFIG_VERSION,
+                "Migrating legacy config.toml: disabling always-on overlay REC indicator to preserve DWM Direct Flip FPS in fullscreen games"
+            );
+            self.overlay_indicator_enabled = false;
+        }
+        self.config_version = CURRENT_CONFIG_VERSION;
+        true
     }
 
     pub fn sanitize(&mut self) {
@@ -760,5 +822,58 @@ mod tests {
             cfg_bool_false.preview_zero_copy,
             PreviewZeroCopyMode::Disabled
         );
+    }
+
+    #[test]
+    fn legacy_config_migration_disables_indicator_once_and_preserves_manual_reenable() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("rust-replay-mig-{unique}"));
+        let cfg_path = base.join("config.toml");
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        // Legacy v0.5.0/v0.5.1 config without `config_version` and with indicator enabled.
+        std::fs::write(&cfg_path, "overlay_indicator_enabled = true\n")
+            .expect("write legacy config");
+
+        let (mut migrated, _) = AppConfig::load_or_default_at(cfg_path.clone());
+        assert_eq!(migrated.config_version, CURRENT_CONFIG_VERSION);
+        assert!(
+            !migrated.overlay_indicator_enabled,
+            "legacy config must disable always-on REC indicator once"
+        );
+
+        // User manually turns the indicator back on after migration: must stay enabled on reload.
+        migrated.overlay_indicator_enabled = true;
+        migrated.save_to(&cfg_path).expect("save re-enabled config");
+
+        let (reloaded, _) = AppConfig::load_or_default_at(cfg_path);
+        assert_eq!(reloaded.config_version, CURRENT_CONFIG_VERSION);
+        assert!(
+            reloaded.overlay_indicator_enabled,
+            "manual re-enable after migration must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn language_toml_roundtrip_and_auto_default() {
+        let default_cfg: AppConfig = toml::from_str("").expect("empty config");
+        assert_eq!(default_cfg.language, AppLanguage::Auto);
+
+        for (raw, expected) in [
+            ("auto", AppLanguage::Auto),
+            ("ru", AppLanguage::Ru),
+            ("en", AppLanguage::En),
+            ("uk", AppLanguage::Uk),
+            ("pl", AppLanguage::Pl),
+        ] {
+            let parsed: AppConfig =
+                toml::from_str(&format!("language = \"{raw}\"\n")).expect("parse language");
+            assert_eq!(parsed.language, expected);
+        }
     }
 }

@@ -861,6 +861,7 @@ impl PipelineTelemetry {
         converter: &GpuConverter,
         target_fps: u32,
         overlay_visible: &AtomicBool,
+        rnnoise_status: &'static str,
         enc_telemetry: &Mutex<EncoderThreadTelemetry>,
         force: bool,
     ) {
@@ -927,6 +928,7 @@ impl PipelineTelemetry {
             out_res = format_args!("{}x{}", converter.output_width(), converter.output_height()),
             src_fmt = capturer.format_id(),
             overlay_visible = is_overlay_visible,
+            rnnoise = rnnoise_status,
             frame_budget_pct = format_args!("{:.1}", frame_budget_pct),
             avg_capture_ms = format_args!("{:.2}", avg_capture_ms),
             max_capture_ms = format_args!("{:.2}", self.capture_max_ms),
@@ -1150,7 +1152,7 @@ fn spawn_encoder_thread(
                 video_media_type: Arc::clone(&shared_mt),
             }));
 
-            let publish_packets = |packets: Vec<replay_core::EncodedPacket>,
+            let publish_packets = |packets: &mut Vec<replay_core::EncodedPacket>,
                                    encoder: &mut HardwareEncoder,
                                    last_mt_ver: &mut u64| {
                 // Publish refreshed sequence header (av1C / SPS+PPS) as soon as MFT finalizes it.
@@ -1180,7 +1182,7 @@ fn spawn_encoder_thread(
                         *err_guard = None;
                     }
                 }
-                for pkt in packets {
+                for pkt in packets.drain(..) {
                     encoded_video_bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
                     let pkt = Arc::new(pkt);
                     live_hub.send_video(&pkt);
@@ -1196,16 +1198,18 @@ fn spawn_encoder_thread(
             let mut wd_window_frames: u64 = 0;
             let mut wd_window_input_sum_ms: f64 = 0.0;
             let mut wd_prev_dropped: u64 = dropped_encode_frames.load(Ordering::Relaxed);
+            let mut pkt_buf: Vec<replay_core::EncodedPacket> = Vec::with_capacity(4);
 
             let mut is_async = encoder.is_async();
             loop {
-                // Non-blocking event drain for Async MFTs: consume METransformHaveOutput and
-                // accumulate METransformNeedInput tokens continuously between captured frames so
-                // ProcessInput never stalls behind queued outputs.
-                if is_async {
-                    match encoder.poll_events() {
-                        Ok((ready_pkts, out_ms)) => {
-                            let count = publish_packets(ready_pkts, &mut encoder, &mut last_mt_ver);
+                // Non-blocking event drain for Async MFTs ONLY when frames are still in flight or
+                // awaiting an input slot — avoids ~180 idle wakeups/s + COM GetEvent polls when
+                // the previous frame already emitted its packet and freed its input token.
+                let in_flight = is_async && encoder.has_in_flight_work();
+                if in_flight {
+                    match encoder.poll_events_into(&mut pkt_buf) {
+                        Ok(out_ms) => {
+                            let count = publish_packets(&mut pkt_buf, &mut encoder, &mut last_mt_ver);
                             if count > 0 || out_ms > 0.0 {
                                 enc_telemetry
                                     .lock()
@@ -1223,7 +1227,12 @@ fn spawn_encoder_thread(
                 }
 
                 let job = if is_async {
-                    match frame_rx.recv_timeout(Duration::from_millis(4)) {
+                    let wait = if encoder.has_in_flight_work() {
+                        Duration::from_millis(4)
+                    } else {
+                        Duration::from_millis(25)
+                    };
+                    match frame_rx.recv_timeout(wait) {
                         Ok(j) => j,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -1235,12 +1244,16 @@ fn spawn_encoder_thread(
                     }
                 };
 
-                let enc_res =
-                    encoder.encode_frame_timed(&job.texture.0, job.pts_100ns, job.duration_100ns);
+                let enc_res = encoder.encode_frame_timed_into(
+                    &job.texture.0,
+                    job.pts_100ns,
+                    job.duration_100ns,
+                    &mut pkt_buf,
+                );
 
                 match enc_res {
-                    Ok((packets, timings)) => {
-                        let count = publish_packets(packets, &mut encoder, &mut last_mt_ver);
+                    Ok(timings) => {
+                        let count = publish_packets(&mut pkt_buf, &mut encoder, &mut last_mt_ver);
                         enc_telemetry
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1335,13 +1348,17 @@ fn spawn_encoder_thread(
                                         freshest_job = Some(pending_job);
                                     }
                                     if let Some(fresh) = freshest_job {
-                                        if let Ok((pkts, timings)) = encoder.encode_frame_timed(
+                                        if let Ok(timings) = encoder.encode_frame_timed_into(
                                             &fresh.texture.0,
                                             fresh.pts_100ns,
                                             fresh.duration_100ns,
+                                            &mut pkt_buf,
                                         ) {
-                                            let count =
-                                                publish_packets(pkts, &mut encoder, &mut last_mt_ver);
+                                            let count = publish_packets(
+                                                &mut pkt_buf,
+                                                &mut encoder,
+                                                &mut last_mt_ver,
+                                            );
                                             enc_telemetry
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner())
@@ -2406,11 +2423,17 @@ fn run_session_inner(
             }
         }
 
+        let rnnoise_status = if config.mic_enabled {
+            mic_controls.rnnoise_status_label()
+        } else {
+            "off"
+        };
         pipeline_telemetry.maybe_log_and_reset(
             &mut capturer,
             &converter,
             target_fps,
             &overlay_visible,
+            rnnoise_status,
             &enc_telemetry,
             false,
         );
@@ -2490,11 +2513,17 @@ fn run_session_inner(
     info!("stop(): joining encoder");
     let _ = encoder_thread.join();
 
+    let final_rnnoise_status = if config.mic_enabled {
+        mic_controls.rnnoise_status_label()
+    } else {
+        "off"
+    };
     pipeline_telemetry.maybe_log_and_reset(
         &mut capturer,
         &converter,
         target_fps,
         &overlay_visible,
+        final_rnnoise_status,
         &enc_telemetry,
         true,
     );

@@ -33,15 +33,18 @@ use windows::core::{HSTRING, PCWSTR};
 
 use replay_core::OverlayCorner;
 
+use crate::i18n::{Language, tr};
+
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_OVERLAY_WAKE: u32 = WM_APP + 10;
 const TIMER_TOAST_ANIM: usize = 1;
+const TOAST_FADE_TICK_MS: u32 = 25;
 
 const TOAST_W: i32 = 316;
 const TOAST_H: i32 = 66;
 const IND_W: i32 = 82;
 const IND_H: i32 = 28;
-const PANEL_W: i32 = 790;
+const PANEL_W: i32 = 840;
 const PANEL_H: i32 = 66;
 const MARGIN: i32 = 20;
 
@@ -68,6 +71,7 @@ enum OverlayCmd {
         title: String,
         subtitle: String,
         kind: ToastKind,
+        force: bool,
     },
     UpdateSettings {
         toasts_enabled: bool,
@@ -79,6 +83,7 @@ enum OverlayCmd {
         is_direct_recording: bool,
         mic_muted: bool,
     },
+    SetLanguage(Language),
     ToggleQuickPanel,
 }
 
@@ -157,11 +162,32 @@ impl OverlayManager {
             title: title.into(),
             subtitle: subtitle.into(),
             kind,
+            force: false,
+        });
+    }
+
+    /// Shows a one-shot preview toast (e.g. "Test" button in Settings) without mutating
+    /// `toasts_enabled` or `indicator_enabled` on the overlay thread.
+    pub fn show_test_toast(
+        &self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        kind: ToastKind,
+    ) {
+        self.send(OverlayCmd::ShowToast {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            kind,
+            force: true,
         });
     }
 
     pub fn toggle_quick_panel(&self) {
         self.send(OverlayCmd::ToggleQuickPanel);
+    }
+
+    pub fn set_language(&self, lang: Language) {
+        self.send(OverlayCmd::SetLanguage(lang));
     }
 
     fn send(&self, cmd: OverlayCmd) {
@@ -202,6 +228,7 @@ struct OverlayRuntime {
     is_recording: bool,
     is_direct_recording: bool,
     mic_muted: bool,
+    lang: Language,
     // Toast animation state
     toast_active: bool,
     toast_visible: bool,
@@ -212,6 +239,7 @@ struct OverlayRuntime {
     toast_subtitle: String,
     toast_kind: ToastKind,
     toast_canvas: Vec<u8>, // cached premultiplied BGRA bitmap for fast alpha fades
+    toast_rendered_key: Option<(String, String, ToastKind)>,
     // Corner indicator state
     indicator_visible: bool,
     indicator_rendered_state: Option<(bool, OverlayCorner)>,
@@ -233,12 +261,12 @@ impl OverlayRuntime {
 }
 
 static PANEL_BUTTON_RECTS: [(i32, i32, i32, i32); 6] = [
-    (12, 13, 158, 53),  // 0: Сохранить откат
-    (168, 13, 296, 53), // 1: Запись / Стоп
-    (306, 13, 452, 53), // 2: Микрофон Вкл/Выкл
-    (462, 13, 568, 53), // 3: Пауза / Старт
-    (578, 13, 682, 53), // 4: Настройки
-    (692, 13, 778, 53), // 5: Закрыть
+    (12, 13, 164, 53),  // 0: Save Replay (152 px)
+    (172, 13, 298, 53), // 1: Record / Stop (126 px)
+    (306, 13, 458, 53), // 2: Mic On/Off (152 px)
+    (466, 13, 592, 53), // 3: Pause / Resume (126 px)
+    (600, 13, 726, 53), // 4: Settings (126 px — fits UK "Налаштування" cleanly)
+    (734, 13, 828, 53), // 5: Close (94 px)
 ];
 
 // Single-threaded pointer storage safe because ONLY the overlay thread reads/writes it.
@@ -273,6 +301,7 @@ fn run_overlay_thread(
         is_recording: true,
         is_direct_recording: false,
         mic_muted: false,
+        lang: Language::Ru,
         toast_active: false,
         toast_visible: false,
         toast_started: Instant::now(),
@@ -282,6 +311,7 @@ fn run_overlay_thread(
         toast_subtitle: String::new(),
         toast_kind: ToastKind::Saved,
         toast_canvas: Vec::new(),
+        toast_rendered_key: None,
         indicator_visible: false,
         indicator_rendered_state: None,
         panel_visible: false,
@@ -526,7 +556,7 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                 st.indicator_enabled = indicator_enabled;
                 st.corner = corner;
                 refresh_indicator(st);
-                if st.toast_active && !st.toasts_enabled {
+                if !st.toasts_enabled && (st.toast_active || st.toast_visible) {
                     hide_toast(st);
                 }
             }
@@ -550,10 +580,15 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                 title,
                 subtitle,
                 kind,
+                force,
             } => {
-                if !st.toasts_enabled {
+                if !st.toasts_enabled && !force {
                     continue;
                 }
+                let need_rebuild = st
+                    .toast_rendered_key
+                    .as_ref()
+                    .is_none_or(|(t, s, k)| *t != title || *s != subtitle || *k != kind);
                 st.toast_title = title;
                 st.toast_subtitle = subtitle;
                 st.toast_kind = kind;
@@ -562,7 +597,15 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                 st.toast_visible = true;
                 st.toast_last_alpha = None;
                 st.toast_hold_timer_set = false;
-                st.toast_canvas = build_toast_bitmap(&st.toast_title, &st.toast_subtitle, st.toast_kind);
+                if need_rebuild || st.toast_canvas.is_empty() {
+                    st.toast_canvas =
+                        build_toast_bitmap(&st.toast_title, &st.toast_subtitle, st.toast_kind);
+                    st.toast_rendered_key = Some((
+                        st.toast_title.clone(),
+                        st.toast_subtitle.clone(),
+                        st.toast_kind,
+                    ));
+                }
 
                 let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
                 unsafe {
@@ -576,10 +619,21 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                     let _ = ShowWindow(st.toast_hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, 16, None);
+                    let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, TOAST_FADE_TICK_MS, None);
                 }
                 st.sync_visible_flag();
                 step_toast_animation(st);
+            }
+            OverlayCmd::SetLanguage(lang) => {
+                if st.lang != lang {
+                    st.lang = lang;
+                    // Drop cached toast bitmap so subsequent toasts render in the new language.
+                    st.toast_rendered_key = None;
+                    st.toast_canvas.clear();
+                    if st.panel_visible {
+                        render_quick_panel(st);
+                    }
+                }
             }
             OverlayCmd::ToggleQuickPanel => {
                 if st.panel_visible {
@@ -597,16 +651,17 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
         return;
     }
     let elapsed_ms = st.toast_started.elapsed().as_secs_f32() * 1000.0;
-    let fade_in = 220.0;
-    let hold_end = 2820.0;
-    let total_end = 3200.0;
+    // Short, lightweight fade-in (120 ms) + single-wakeup static hold (2.4 s, 0 redraws)
+    // + short fade-out (180 ms) -> ~12 total UpdateLayeredWindow calls per toast.
+    let fade_in = 120.0;
+    let hold_end = 2520.0;
+    let total_end = 2700.0;
 
     let alpha_f = if elapsed_ms < fade_in {
         (elapsed_ms / fade_in).clamp(0.0, 1.0)
     } else if elapsed_ms < hold_end {
-        // Sleep the timer across the static 2.6 s hold window instead of firing 160x @ 60 Hz.
         if !st.toast_hold_timer_set {
-            let wait_ms = ((hold_end - elapsed_ms).ceil() as u32).max(16);
+            let wait_ms = ((hold_end - elapsed_ms).ceil() as u32).max(TOAST_FADE_TICK_MS);
             unsafe {
                 let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, wait_ms, None);
             }
@@ -616,7 +671,7 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
     } else if elapsed_ms < total_end {
         if st.toast_hold_timer_set {
             unsafe {
-                let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, 16, None);
+                let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, TOAST_FADE_TICK_MS, None);
             }
             st.toast_hold_timer_set = false;
         }
@@ -697,6 +752,7 @@ fn hide_quick_panel(st: &mut OverlayRuntime) {
 
 fn render_quick_panel(st: &OverlayRuntime) {
     let pixels = build_quick_panel_bitmap(
+        st.lang,
         st.is_recording,
         st.is_direct_recording,
         st.mic_muted,
@@ -875,6 +931,7 @@ fn build_indicator_bitmap(is_direct_recording: bool) -> Vec<u8> {
 }
 
 fn build_quick_panel_bitmap(
+    lang: Language,
     is_recording: bool,
     is_direct_recording: bool,
     mic_muted: bool,
@@ -894,25 +951,26 @@ fn build_quick_panel_bitmap(
         Some([60, 70, 92, 225]),
     );
 
+    let t = tr(lang);
     let labels = [
-        "Сохранить откат",
+        t.overlay_save,
         if is_direct_recording {
-            "Стоп запись"
+            t.overlay_stop_rec
         } else {
-            "Запись"
+            t.overlay_rec
         },
         if mic_muted {
-            "Микрофон: Выкл"
+            t.overlay_mic_off
         } else {
-            "Микрофон: Вкл"
+            t.overlay_mic_on
         },
         if is_recording {
-            "Пауза"
+            t.overlay_pause
         } else {
-            "Возобновить"
+            t.overlay_resume
         },
-        "Настройки",
-        "Закрыть",
+        t.overlay_settings,
+        t.overlay_close,
     ];
 
     for (idx, &(l, t, r, b)) in PANEL_BUTTON_RECTS.iter().enumerate() {
@@ -962,7 +1020,7 @@ fn build_quick_panel_bitmap(
             t,
             r,
             b,
-            15,
+            14,
             if idx == 0 { 700 } else { 600 },
             [244, 247, 252, 255],
             true,

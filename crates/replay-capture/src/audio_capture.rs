@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PWSTR, Ref, implement};
 
 use replay_core::{
-    AAC_FRAME_SAMPLES, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTrack, RingBuffer,
+    AAC_FRAME_SAMPLES, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioTrack, RingBuffer, RnnoiseMode,
 };
 use replay_media::{AacEncoder, LivePacketHub, SendMediaType};
 
@@ -144,6 +144,7 @@ pub struct MicRuntimeControls {
     noise_suppression: AtomicBool,
     noise_suppression_strength_bits: AtomicU32,
     muted: AtomicBool,
+    rnnoise_mode: AtomicU8,
 }
 
 impl MicRuntimeControls {
@@ -153,6 +154,12 @@ impl MicRuntimeControls {
         initial_noise_suppression: bool,
         initial_noise_suppression_strength: f32,
     ) -> Self {
+        let initial_mode = if initial_noise_suppression && initial_noise_suppression_strength > 0.01
+        {
+            RnnoiseMode::IdleSkip
+        } else {
+            RnnoiseMode::Off
+        };
         Self {
             peak_bits: AtomicU32::new(0.0f32.to_bits()),
             session_max_peak_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -163,6 +170,7 @@ impl MicRuntimeControls {
                 initial_noise_suppression_strength.clamp(0.0, 1.0).to_bits(),
             ),
             muted: AtomicBool::new(false),
+            rnnoise_mode: AtomicU8::new(initial_mode.as_u8()),
         }
     }
 
@@ -240,7 +248,27 @@ impl MicRuntimeControls {
         self.muted.store(muted, Ordering::Relaxed);
         if muted {
             self.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            self.rnnoise_mode
+                .store(RnnoiseMode::Muted.as_u8(), Ordering::Relaxed);
         }
+    }
+
+    pub fn set_rnnoise_mode(&self, mode: RnnoiseMode) {
+        self.rnnoise_mode.store(mode.as_u8(), Ordering::Relaxed);
+    }
+
+    pub fn rnnoise_mode(&self) -> RnnoiseMode {
+        if self.is_muted() {
+            return RnnoiseMode::Muted;
+        }
+        if !self.noise_suppression() || self.noise_suppression_strength() <= 0.01 {
+            return RnnoiseMode::Off;
+        }
+        RnnoiseMode::from_u8(self.rnnoise_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn rnnoise_status_label(&self) -> &'static str {
+        self.rnnoise_mode().as_str()
     }
 }
 
@@ -248,6 +276,9 @@ impl MicRuntimeControls {
 /// after `RNNOISE_SILENCE_HOLD_FRAMES` (150 ms) of continuous silence so idle mics burn 0% CPU.
 const RNNOISE_SILENCE_PEAK: f32 = 60.0;
 const RNNOISE_SILENCE_HOLD_FRAMES: u32 = 15; // 15 * 10 ms = 150 ms tail for smooth GRU settle
+/// 64-sample (~1.33 ms at 48 kHz) linear crossfade applied on the first active frame when waking
+/// from silence-skip so silence -> speech transitions are completely click-free.
+const RNNOISE_WAKE_XFADE_SAMPLES: usize = 64;
 
 /// Lightweight neural RNNoise microphone denoiser (`nnnoiseless`) operating on 48 kHz mono blocks
 /// of 480 samples (10 ms) with Wet/Dry mixing to suppress keyboard clicks & hum while preserving
@@ -255,20 +286,23 @@ const RNNOISE_SILENCE_HOLD_FRAMES: u32 = 15; // 15 * 10 ms = 150 ms tail for smo
 /// or during sustained near-digital silence (< -55 dBFS).
 struct MicDenoiser {
     state: Box<DenoiseState<'static>>,
-    mono_fifo: VecDeque<f32>,
-    in_buf: [f32; DenoiseState::FRAME_SIZE],
+    /// Contiguous mono f32 accumulation buffer (avoids per-sample `VecDeque` wraparound checks).
+    mono_buf: Vec<f32>,
+    mono_read_pos: usize,
     out_buf: [f32; DenoiseState::FRAME_SIZE],
     silent_frames_streak: u32,
+    was_in_silence_skip: bool,
 }
 
 impl MicDenoiser {
     fn new() -> Self {
         Self {
             state: DenoiseState::new(),
-            mono_fifo: VecDeque::with_capacity(DenoiseState::FRAME_SIZE * 4),
-            in_buf: [0.0; DenoiseState::FRAME_SIZE],
+            mono_buf: Vec::with_capacity(DenoiseState::FRAME_SIZE * 4),
+            mono_read_pos: 0,
             out_buf: [0.0; DenoiseState::FRAME_SIZE],
             silent_frames_streak: 0,
+            was_in_silence_skip: false,
         }
     }
 
@@ -279,45 +313,75 @@ impl MicDenoiser {
         strength: f32,
         muted: bool,
         stereo_out: &mut Vec<i16>,
-    ) {
+    ) -> RnnoiseMode {
         stereo_out.clear();
         if stereo_in.is_empty() {
-            return;
+            return if muted {
+                RnnoiseMode::Muted
+            } else if !enabled || strength <= 0.01 {
+                RnnoiseMode::Off
+            } else if self.was_in_silence_skip {
+                RnnoiseMode::IdleSkip
+            } else {
+                RnnoiseMode::Active
+            };
         }
 
         let strength = strength.clamp(0.0, 1.0);
-        if !enabled || muted || strength <= 0.01 {
+        if muted || !enabled || strength <= 0.01 {
             // Complete zero-CPU bypass when disabled, muted, or Wet/Dry <= 1%.
-            self.mono_fifo.clear();
+            self.mono_buf.clear();
+            self.mono_read_pos = 0;
             self.silent_frames_streak = 0;
+            self.was_in_silence_skip = false;
             stereo_out.extend_from_slice(stereo_in);
-            return;
+            return if muted {
+                RnnoiseMode::Muted
+            } else {
+                RnnoiseMode::Off
+            };
         }
 
-        // Convert 48 kHz stereo i16 frames into mono f32 in [-32768.0, 32767.0] for RNNoise.
+        // Convert 48 kHz stereo i16 frames into contiguous mono f32 in [-32768.0, 32767.0].
+        let incoming_frames = stereo_in.len() / 2;
+        self.mono_buf.reserve(incoming_frames);
         for pair in stereo_in.chunks_exact(2) {
-            let mono = (pair[0] as f32 + pair[1] as f32) * 0.5;
-            self.mono_fifo.push_back(mono);
+            self.mono_buf.push((pair[0] as f32 + pair[1] as f32) * 0.5);
         }
 
         let dry_weight = 1.0 - strength;
-        while self.mono_fifo.len() >= DenoiseState::FRAME_SIZE {
+        // Preserve current IdleSkip state when a sub-frame (< 480 samples) chunk arrives so
+        // 44.1 kHz / Bluetooth mics don't flicker back to `Active` between full frames.
+        let mut last_mode = if self.was_in_silence_skip {
+            RnnoiseMode::IdleSkip
+        } else {
+            RnnoiseMode::Active
+        };
+        let available_frames = (self.mono_buf.len() - self.mono_read_pos) / DenoiseState::FRAME_SIZE;
+        if available_frames > 0 {
+            stereo_out.reserve(available_frames * DenoiseState::FRAME_SIZE * 2);
+        }
+
+        while self.mono_buf.len() - self.mono_read_pos >= DenoiseState::FRAME_SIZE {
+            let start = self.mono_read_pos;
+            let frame_slice = &self.mono_buf[start..start + DenoiseState::FRAME_SIZE];
+            self.mono_read_pos += DenoiseState::FRAME_SIZE;
+
             let mut frame_peak = 0.0f32;
-            for dst in &mut self.in_buf {
-                let s = self.mono_fifo.pop_front().unwrap_or(0.0);
+            for &s in frame_slice {
                 let a = s.abs();
                 if a > frame_peak {
                     frame_peak = a;
                 }
-                *dst = s;
             }
 
             if frame_peak < RNNOISE_SILENCE_PEAK {
                 self.silent_frames_streak = self.silent_frames_streak.saturating_add(1);
                 if self.silent_frames_streak > RNNOISE_SILENCE_HOLD_FRAMES {
                     // Sustained silence (< -55 dBFS for > 150 ms): skip neural network completely.
-                    stereo_out.reserve(DenoiseState::FRAME_SIZE * 2);
-                    for &s in &self.in_buf {
+                    self.was_in_silence_skip = true;
+                    last_mode = RnnoiseMode::IdleSkip;
+                    for &s in frame_slice {
                         let s16 = s.clamp(-32768.0, 32767.0).round() as i16;
                         stereo_out.push(s16);
                         stereo_out.push(s16);
@@ -328,18 +392,41 @@ impl MicDenoiser {
                 self.silent_frames_streak = 0;
             }
 
-            self.state.process_frame(&mut self.out_buf, &self.in_buf);
+            self.state.process_frame(&mut self.out_buf, frame_slice);
+            let wake_xfade = self.was_in_silence_skip;
+            self.was_in_silence_skip = false;
+            last_mode = RnnoiseMode::Active;
 
-            stereo_out.reserve(DenoiseState::FRAME_SIZE * 2);
-            for i in 0..DenoiseState::FRAME_SIZE {
-                let raw = (self.in_buf[i] / 32768.0).clamp(-1.0, 1.0);
-                let denoised = (self.out_buf[i] / 32768.0).clamp(-1.0, 1.0);
-                let mixed = (raw * dry_weight + denoised * strength).clamp(-1.0, 1.0);
-                let s16 = (mixed * 32767.0).round() as i16;
+            for (i, (&raw_s, &den_s)) in frame_slice.iter().zip(self.out_buf.iter()).enumerate() {
+                let raw = (raw_s / 32768.0).clamp(-1.0, 1.0);
+                let denoised = (den_s / 32768.0).clamp(-1.0, 1.0);
+                let target_mix = raw * dry_weight + denoised * strength;
+                // Click-free 1.33 ms ramp from raw -> denoised on the very first frame after
+                // exiting silence-skip.
+                let mixed = if wake_xfade && i < RNNOISE_WAKE_XFADE_SAMPLES {
+                    let t = (i as f32) / (RNNOISE_WAKE_XFADE_SAMPLES as f32);
+                    raw * (1.0 - t) + target_mix * t
+                } else {
+                    target_mix
+                };
+                let s16 = (mixed.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                 stereo_out.push(s16);
                 stereo_out.push(s16);
             }
         }
+
+        // Compact consumed prefix without reallocating.
+        if self.mono_read_pos == self.mono_buf.len() {
+            self.mono_buf.clear();
+            self.mono_read_pos = 0;
+        } else if self.mono_read_pos >= DenoiseState::FRAME_SIZE * 2 {
+            let remaining = self.mono_buf.len() - self.mono_read_pos;
+            self.mono_buf.copy_within(self.mono_read_pos.., 0);
+            self.mono_buf.truncate(remaining);
+            self.mono_read_pos = 0;
+        }
+
+        last_mode
     }
 }
 
@@ -1352,6 +1439,11 @@ impl StereoCubicResampler {
             + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
     }
 
+    #[inline]
+    fn is_passthrough(&self) -> bool {
+        self.src_rate == AUDIO_SAMPLE_RATE || self.src_rate == 0
+    }
+
     fn push_stereo_frames(&mut self, src_interleaved: &[i16], dst_48k: &mut Vec<i16>) {
         if src_interleaved.is_empty() {
             return;
@@ -1623,7 +1715,7 @@ fn run_extra_app_loopback_thread(
     let mut peak_max: f32 = 0.0;
 
     while !stop_flag.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(Duration::from_millis(10));
 
         loop {
             let next_frames = match unsafe { capture_client.GetNextPacketSize() } {
@@ -2228,7 +2320,9 @@ fn run_mic_mixer_thread(
             continue;
         }
 
-        thread::sleep(Duration::from_millis(6));
+        // WASAPI shared-mode mic capture delivers ~10 ms packets into a 100 ms buffer;
+        // polling at 10 ms cuts thread wakeups by ~40% vs 6 ms with 10x buffer headroom.
+        thread::sleep(Duration::from_millis(10));
 
         // 1. If a specific microphone was configured in config.toml but we started on a temporary
         //    fallback device during cold boot, automatically upgrade once the preferred mic is ready!
@@ -2378,14 +2472,21 @@ fn run_mic_mixer_thread(
                     }
 
                     // Pipeline order: WASAPI 48 kHz -> RNNoise (Wet/Dry) -> mic_gain -> Noise Gate -> VU & mix.
-                    resampler.push_stereo_frames(&temp_stereo_src, &mut temp_48k);
-                    denoiser.process_stereo_48k(
-                        &temp_48k,
+                    // Avoid extra buffer copy when the microphone is already native 48 kHz.
+                    let mic_in_48k: &[i16] = if resampler.is_passthrough() {
+                        &temp_stereo_src
+                    } else {
+                        resampler.push_stereo_frames(&temp_stereo_src, &mut temp_48k);
+                        &temp_48k
+                    };
+                    let rnnoise_mode = denoiser.process_stereo_48k(
+                        mic_in_48k,
                         mic_controls.noise_suppression(),
                         mic_controls.noise_suppression_strength(),
                         mic_controls.is_muted(),
                         &mut denoised_48k,
                     );
+                    mic_controls.set_rnnoise_mode(rnnoise_mode);
                     if !denoised_48k.is_empty() {
                         let peak = apply_gain_gate_and_measure(
                             &mut denoised_48k,
@@ -2639,6 +2740,8 @@ fn run_audio_thread(
     let mut temp_mic_48k: Vec<i16> = Vec::with_capacity(4096);
     let mut denoised_mic_48k: Vec<i16> = Vec::with_capacity(4096);
     let mut pcm_48k_fifo: Vec<i16> = Vec::with_capacity(8192);
+    let mut pcm_48k_read_pos: usize = 0;
+    let mut aac_pkt_buf: Vec<replay_core::EncodedAudioPacket> = Vec::with_capacity(4);
 
     let initial_elapsed_ns = session_start.elapsed().as_nanos();
     let mut samples_emitted_48k: u64 =
@@ -2652,7 +2755,7 @@ fn run_audio_thread(
     let mut stream_peak_max: f32 = 0.0;
 
     while !stop_flag.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(Duration::from_millis(10));
 
         let mut wasapi_packets_this_tick: u32 = 0;
         let mut wasapi_non_silent_this_tick = false;
@@ -2880,19 +2983,26 @@ fn run_audio_thread(
                     // If this thread IS a standalone microphone track:
                     // WASAPI 48 kHz -> RNNoise (Wet/Dry) -> mic_gain -> Noise Gate -> VU-meter & AAC.
                     if let Some(ref ctrl) = mic_controls {
-                        temp_mic_48k.clear();
-                        resampler.push_stereo_frames(&temp_stereo_src, &mut temp_mic_48k);
+                        let mic_in_48k: &[i16] = if resampler.is_passthrough() {
+                            &temp_stereo_src
+                        } else {
+                            temp_mic_48k.clear();
+                            resampler.push_stereo_frames(&temp_stereo_src, &mut temp_mic_48k);
+                            &temp_mic_48k
+                        };
                         if let Some(ref mut denoiser) = mic_denoiser {
-                            denoiser.process_stereo_48k(
-                                &temp_mic_48k,
+                            let rnnoise_mode = denoiser.process_stereo_48k(
+                                mic_in_48k,
                                 ctrl.noise_suppression(),
                                 ctrl.noise_suppression_strength(),
                                 ctrl.is_muted(),
                                 &mut denoised_mic_48k,
                             );
+                            ctrl.set_rnnoise_mode(rnnoise_mode);
                         } else {
                             denoised_mic_48k.clear();
-                            denoised_mic_48k.extend_from_slice(&temp_mic_48k);
+                            denoised_mic_48k.extend_from_slice(mic_in_48k);
+                            ctrl.set_rnnoise_mode(RnnoiseMode::Off);
                         }
                         if !denoised_mic_48k.is_empty() {
                             let peak = apply_gain_gate_and_measure(
@@ -3031,16 +3141,18 @@ fn run_audio_thread(
         // Also cap runaway FIFO bursts (e.g. after Windows Sleep/Resume) to keep long 180s+ buffers
         // strictly A/V synchronized.
         let max_fifo_i16 = AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize; // 1.0 s cap
-        if pcm_48k_fifo.len() > max_fifo_i16 {
-            let excess = (pcm_48k_fifo.len() - max_fifo_i16) & !1;
-            pcm_48k_fifo.drain(0..excess);
+        let unread_i16 = pcm_48k_fifo.len().saturating_sub(pcm_48k_read_pos);
+        if unread_i16 > max_fifo_i16 {
+            let excess = (unread_i16 - max_fifo_i16) & !1;
+            pcm_48k_read_pos += excess;
             samples_emitted_48k += (excess / 2) as u64;
         }
 
         let elapsed_ns = session_start.elapsed().as_nanos();
         let target_samples_48k =
             ((elapsed_ns * AUDIO_SAMPLE_RATE as u128) / 1_000_000_000) as u64;
-        let produced_so_far = samples_emitted_48k + (pcm_48k_fifo.len() / 2) as u64;
+        let unread_after_cap = pcm_48k_fifo.len().saturating_sub(pcm_48k_read_pos);
+        let produced_so_far = samples_emitted_48k + (unread_after_cap / 2) as u64;
 
         let lag = target_samples_48k.saturating_sub(produced_so_far);
         let silence_threshold = if wasapi_packets_this_tick > 0 { 1920 } else { 720 };
@@ -3050,8 +3162,8 @@ fn run_audio_thread(
             pcm_48k_fifo.resize(pcm_48k_fifo.len() + fill * 2, 0);
             silent_fill_frames += fill as u64;
             if lag > AUDIO_SAMPLE_RATE as u64 {
-                samples_emitted_48k =
-                    target_samples_48k.saturating_sub((pcm_48k_fifo.len() / 2) as u64);
+                let unread_now = pcm_48k_fifo.len().saturating_sub(pcm_48k_read_pos);
+                samples_emitted_48k = target_samples_48k.saturating_sub((unread_now / 2) as u64);
             }
         }
 
@@ -3062,7 +3174,8 @@ fn run_audio_thread(
             .map(|c| c.offset_100ns())
             .unwrap_or(0);
         let sys_vol = system_controls.as_ref().map(|c| c.volume()).unwrap_or(1.0);
-        while pcm_48k_fifo.len() >= chunk_i16_len {
+        while pcm_48k_fifo.len().saturating_sub(pcm_48k_read_pos) >= chunk_i16_len {
+            let chunk = &mut pcm_48k_fifo[pcm_48k_read_pos..pcm_48k_read_pos + chunk_i16_len];
             let base_pts_hns = ((samples_emitted_48k as i128 * 10_000_000)
                 / AUDIO_SAMPLE_RATE as i128) as i64;
             let pts_hns = base_pts_hns.saturating_add(offset_hns).max(0);
@@ -3070,28 +3183,28 @@ fn run_audio_thread(
             // Mix selected extra applications (Discord, Spotify, etc.) into the game audio track
             // with soft clipping before updating the system VU-meter and mixing the microphone.
             if let Some(ref extra) = extra_apps_mixer {
-                extra.mix_into(&mut pcm_48k_fifo[..chunk_i16_len], sys_vol);
+                extra.mix_into(chunk, sys_vol);
             }
 
             // Update the system/game VU-meter on the combined (game + extra_audio_apps) chunk
             // BEFORE mixing microphone voice, so both active game AND Spotify/Discord move the bar!
             if mic_controls.is_none() {
                 if let Some(ref sys_ctrl) = system_controls {
-                    let combined_peak = measure_pcm_peak(&pcm_48k_fifo[..chunk_i16_len]);
+                    let combined_peak = measure_pcm_peak(chunk);
                     sys_ctrl.update_peak(combined_peak);
                 }
             }
 
             // Mix microphone PCM into Track 1 right before AAC encoding when single-track mix is enabled!
             if let Some(ref mixer) = mic_mixer {
-                mixer.mix_into(&mut pcm_48k_fifo[..chunk_i16_len]);
+                mixer.mix_into(chunk);
             }
 
             // Never abort the entire Track 1 / microphone audio thread on a transient AAC MFT
             // error: recreate the AAC encoder cleanly so game + mic keep recording seamlessly.
-            match encoder.encode_pcm(&pcm_48k_fifo[..chunk_i16_len], pts_hns) {
-                Ok(encoded) => {
-                    for pkt in encoded {
+            match encoder.encode_pcm_into(chunk, pts_hns, &mut aac_pkt_buf) {
+                Ok(()) => {
+                    for pkt in aac_pkt_buf.drain(..) {
                         packets_encoded += 1;
                         let pkt = Arc::new(pkt);
                         live_hub.send_audio(track, &pkt);
@@ -3114,13 +3227,29 @@ fn run_audio_thread(
                     }
                 }
             }
-            pcm_48k_fifo.drain(0..chunk_i16_len);
+            pcm_48k_read_pos += chunk_i16_len;
             samples_emitted_48k += AAC_FRAME_SAMPLES as u64;
+        }
+
+        // Compact consumed FIFO prefix lazily (amortized zero memmove on most ticks).
+        if pcm_48k_read_pos >= pcm_48k_fifo.len() {
+            pcm_48k_fifo.clear();
+            pcm_48k_read_pos = 0;
+        } else if pcm_48k_read_pos >= chunk_i16_len * 4 {
+            let rem = pcm_48k_fifo.len() - pcm_48k_read_pos;
+            pcm_48k_fifo.copy_within(pcm_48k_read_pos.., 0);
+            pcm_48k_fifo.truncate(rem);
+            pcm_48k_read_pos = 0;
         }
     }
 
-    if !pcm_48k_fifo.is_empty() {
+    if pcm_48k_read_pos < pcm_48k_fifo.len() {
         let chunk_i16_len = AAC_FRAME_SAMPLES * AUDIO_CHANNELS as usize;
+        if pcm_48k_read_pos > 0 {
+            let rem = pcm_48k_fifo.len() - pcm_48k_read_pos;
+            pcm_48k_fifo.copy_within(pcm_48k_read_pos.., 0);
+            pcm_48k_fifo.truncate(rem);
+        }
         if pcm_48k_fifo.len() < chunk_i16_len {
             pcm_48k_fifo.resize(chunk_i16_len, 0);
         }
@@ -3138,8 +3267,11 @@ fn run_audio_thread(
         let base_pts_hns =
             ((samples_emitted_48k as i128 * 10_000_000) / AUDIO_SAMPLE_RATE as i128) as i64;
         let pts_hns = base_pts_hns.saturating_add(offset_hns).max(0);
-        if let Ok(encoded) = encoder.encode_pcm(&pcm_48k_fifo[..chunk_i16_len], pts_hns) {
-            for pkt in encoded {
+        if encoder
+            .encode_pcm_into(&pcm_48k_fifo[..chunk_i16_len], pts_hns, &mut aac_pkt_buf)
+            .is_ok()
+        {
+            for pkt in aac_pkt_buf.drain(..) {
                 packets_encoded += 1;
                 let pkt = Arc::new(pkt);
                 live_hub.send_audio(track, &pkt);
@@ -3802,22 +3934,53 @@ mod tests {
         let mut out = Vec::new();
         let frame_stereo = vec![20i16; DenoiseState::FRAME_SIZE * 2];
 
+        // Disabled -> OFF mode and direct pass-through.
+        let mode_off = denoiser.process_stereo_48k(&frame_stereo, false, 0.7, false, &mut out);
+        assert_eq!(mode_off, RnnoiseMode::Off);
+        assert_eq!(out, frame_stereo);
+
         // Muted -> immediate pass-through (zero RNNoise work, streak reset).
-        denoiser.process_stereo_48k(&frame_stereo, true, 0.7, true, &mut out);
+        let mode_muted = denoiser.process_stereo_48k(&frame_stereo, true, 0.7, true, &mut out);
+        assert_eq!(mode_muted, RnnoiseMode::Muted);
         assert_eq!(out.len(), frame_stereo.len());
         assert_eq!(denoiser.silent_frames_streak, 0);
 
         // Sustained silence (< RNNOISE_SILENCE_PEAK) enters silence-skip after holdover frames.
+        let mut last_mode = RnnoiseMode::Active;
         for _ in 0..=RNNOISE_SILENCE_HOLD_FRAMES + 2 {
-            denoiser.process_stereo_48k(&frame_stereo, true, 0.7, false, &mut out);
+            last_mode = denoiser.process_stereo_48k(&frame_stereo, true, 0.7, false, &mut out);
         }
+        assert_eq!(last_mode, RnnoiseMode::IdleSkip);
         assert!(denoiser.silent_frames_streak > RNNOISE_SILENCE_HOLD_FRAMES);
+        assert!(denoiser.was_in_silence_skip);
         assert_eq!(out, frame_stereo);
 
-        // Active voice frame immediately resets silence streak and engages RNNoise.
+        // Active voice frame immediately resets silence streak, applies smooth wake crossfade on
+        // sample 0 (starting cleanly at raw level instead of jumping), and engages RNNoise.
         let loud = vec![4000i16; DenoiseState::FRAME_SIZE * 2];
-        denoiser.process_stereo_48k(&loud, true, 0.7, false, &mut out);
+        let mode_active = denoiser.process_stereo_48k(&loud, true, 0.7, false, &mut out);
+        assert_eq!(mode_active, RnnoiseMode::Active);
         assert_eq!(denoiser.silent_frames_streak, 0);
+        assert!(!denoiser.was_in_silence_skip);
         assert_eq!(out.len(), loud.len());
+        // Sample 0 of wake crossfade starts smoothly at raw input (t = 0.0 -> no click).
+        assert!((out[0] as i32 - 4000).abs() <= 2);
+    }
+
+    #[test]
+    fn mic_denoiser_preserves_idle_skip_on_subframe_chunks() {
+        let mut denoiser = MicDenoiser::new();
+        let mut out = Vec::new();
+        let silent_full = vec![10i16; DenoiseState::FRAME_SIZE * 2];
+        for _ in 0..=RNNOISE_SILENCE_HOLD_FRAMES + 2 {
+            let _ = denoiser.process_stereo_48k(&silent_full, true, 0.7, false, &mut out);
+        }
+        assert!(denoiser.was_in_silence_skip);
+
+        // Feed a sub-frame (< 480 stereo frames) chunk: must stay in IdleSkip (not flicker to Active).
+        let sub_frame = vec![10i16; 200 * 2];
+        let mode = denoiser.process_stereo_48k(&sub_frame, true, 0.7, false, &mut out);
+        assert_eq!(mode, RnnoiseMode::IdleSkip);
+        assert!(out.is_empty());
     }
 }

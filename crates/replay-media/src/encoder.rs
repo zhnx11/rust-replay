@@ -149,7 +149,9 @@ pub fn select_initial_quality_vs_speed(
 ) -> u32 {
     let vendor = GpuVendor::detect(vendor_id, adapter_name, mft_name);
     if latency_mode == EncoderLatencyMode::LowLatency {
-        return if vendor == GpuVendor::Nvidia { 25 } else { 50 };
+        // 50 keeps crisp text and motion detail in 1080p/1440p on NVENC (P3/P4) as well as AMD/Intel
+        // while still running on the dedicated hardware encoder block with minimal game FPS impact.
+        return 50;
     }
     match vendor {
         GpuVendor::Amd => 70,
@@ -451,6 +453,12 @@ impl HardwareEncoder {
         !self.is_async || self.pending_input_requests > 0
     }
 
+    /// Returns `true` when the hardware MFT either still has frames in flight awaiting output
+    /// packets or has not yet signaled the next `METransformNeedInput` slot.
+    pub fn has_in_flight_work(&self) -> bool {
+        self.frames_submitted > self.packets_produced || !self.has_pending_input_slot()
+    }
+
     pub fn packets_produced(&self) -> u64 {
         self.packets_produced
     }
@@ -604,16 +612,23 @@ impl HardwareEncoder {
     /// `METransformHaveOutput`). Safe to call while waiting for the next captured frame so output
     /// packets are emitted immediately and input slots are already ready when the next frame arrives.
     pub fn poll_events(&mut self) -> Result<(Vec<EncodedPacket>, f64)> {
-        if !self.is_async || self.device_lost || self.mft.is_none() {
-            return Ok((Vec::new(), 0.0));
-        }
         let mut packets = Vec::new();
+        let output_ms = self.poll_events_into(&mut packets)?;
+        Ok((packets, output_ms))
+    }
+
+    /// Allocation-reusing variant of [`Self::poll_events`] that appends ready packets into `packets`.
+    pub fn poll_events_into(&mut self, packets: &mut Vec<EncodedPacket>) -> Result<f64> {
+        packets.clear();
+        if !self.is_async || self.device_lost || self.mft.is_none() {
+            return Ok(0.0);
+        }
         let mut output_ms = 0.0;
-        if let Err(err) = self.poll_async_events_nonblocking(&mut packets, &mut output_ms) {
+        if let Err(err) = self.poll_async_events_nonblocking(packets, &mut output_ms) {
             self.check_and_handle_device_loss(&err);
             return Err(err);
         }
-        Ok((packets, output_ms))
+        Ok(output_ms)
     }
 
     /// Submits a VRAM-resident NV12 `ID3D11Texture2D` to the hardware MFT via
@@ -636,6 +651,22 @@ impl HardwareEncoder {
         pts_hns: i64,
         duration_hns: i64,
     ) -> Result<(Vec<EncodedPacket>, EncodeFrameTimings)> {
+        let mut packets = Vec::new();
+        let timings =
+            self.encode_frame_timed_into(nv12_texture, pts_hns, duration_hns, &mut packets)?;
+        Ok((packets, timings))
+    }
+
+    /// Allocation-reusing variant of [`Self::encode_frame_timed`] that writes encoded packets into
+    /// a caller-owned reusable `Vec<EncodedPacket>`.
+    pub fn encode_frame_timed_into(
+        &mut self,
+        nv12_texture: &ID3D11Texture2D,
+        pts_hns: i64,
+        duration_hns: i64,
+        packets: &mut Vec<EncodedPacket>,
+    ) -> Result<EncodeFrameTimings> {
+        packets.clear();
         if self.device_lost || self.mft.is_none() {
             bail!("Hardware MFT is unavailable after GPU device removal/reset");
         }
@@ -650,13 +681,12 @@ impl HardwareEncoder {
             );
         }
 
-        let mut packets = Vec::new();
         let mut timings = EncodeFrameTimings::default();
 
         // 1. Drain any pending MFT events before feeding the next surface.
         if self.is_async {
             if let Err(err) =
-                self.poll_async_events_nonblocking(&mut packets, &mut timings.process_output_ms)
+                self.poll_async_events_nonblocking(packets, &mut timings.process_output_ms)
             {
                 self.check_and_handle_device_loss(&err);
                 return Err(err);
@@ -666,7 +696,7 @@ impl HardwareEncoder {
             // that arrive in the meantime).
             while self.pending_input_requests == 0 {
                 if let Err(err) = self.wait_next_async_event(
-                    &mut packets,
+                    packets,
                     &mut timings.wait_event_ms,
                     &mut timings.process_output_ms,
                 ) {
@@ -732,10 +762,10 @@ impl HardwareEncoder {
 
         // 4. Collect any output packets ready right away (non-blocking).
         let pull_res = if self.is_async {
-            self.poll_async_events_nonblocking(&mut packets, &mut timings.process_output_ms)
+            self.poll_async_events_nonblocking(packets, &mut timings.process_output_ms)
         } else {
             let t_out = Instant::now();
-            let r = self.pull_sync_outputs(&mut packets);
+            let r = self.pull_sync_outputs(packets);
             timings.process_output_ms += t_out.elapsed().as_secs_f64() * 1000.0;
             r
         };
@@ -744,7 +774,7 @@ impl HardwareEncoder {
             return Err(err);
         }
 
-        Ok((packets, timings))
+        Ok(timings)
     }
 
     fn check_and_handle_device_loss(&mut self, err: &anyhow::Error) {
@@ -1383,6 +1413,16 @@ impl HardwareEncoder {
                     "BufferSize(2sVBV)",
                     stage,
                 );
+                if stage == "post-type" {
+                    info!(
+                        codec = codec.short_name(),
+                        target_mbps = format_args!("{:.1}", target_bitrate as f64 / 1_000_000.0),
+                        peak_mbps = format_args!("{:.1}", peak_bitrate as f64 / 1_000_000.0),
+                        vbv_bytes = vbv_buffer_bytes,
+                        gop = config.gop_size,
+                        "Rate control active: CBR"
+                    );
+                }
             }
             RateControlMode::Vbr => {
                 let vbr_peak = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
@@ -1418,6 +1458,16 @@ impl HardwareEncoder {
                     "BufferSize(2sVBV)",
                     stage,
                 );
+                if stage == "post-type" {
+                    info!(
+                        codec = codec.short_name(),
+                        target_mbps = format_args!("{:.1}", target_bitrate as f64 / 1_000_000.0),
+                        peak_mbps = format_args!("{:.1}", peak_bitrate as f64 / 1_000_000.0),
+                        vbv_bytes = vbv_buffer_bytes,
+                        gop = config.gop_size,
+                        "Rate control active: CBR"
+                    );
+                }
             }
         }
 
@@ -1784,22 +1834,20 @@ mod tests {
             65
         );
 
-        // LowLatency mode uses 25 on NVIDIA (low GPU/NVENC contention for CS2) and 50 on AMD/Intel/Other.
-        assert_eq!(
-            select_initial_quality_vs_speed(
-                0x10DE,
-                "NVIDIA GeForce RTX 4060",
-                "NVIDIA AV1 Encoder MFT",
-                EncoderLatencyMode::LowLatency,
-            ),
-            25
-        );
-        for vid in [0x1002, 0x8086, 0] {
+        // LowLatency mode uses 50 across NVIDIA/AMD/Intel/Other for crisp 1080p/1440p motion
+        // without NVENC P1/P2 blocking artifacts.
+        for (vid, adapter, mft) in [
+            (0x10DE, "NVIDIA GeForce RTX 3060 Ti", "NVIDIA H.264 Encoder MFT"),
+            (0x10DE, "NVIDIA GeForce RTX 4060", "NVIDIA AV1 Encoder MFT"),
+            (0x1002, "AMD Radeon RX 9070 XT", "AMDav1Encoder"),
+            (0x8086, "Intel Arc", "Intel Encoder"),
+            (0, "GPU", "Encoder"),
+        ] {
             assert_eq!(
                 select_initial_quality_vs_speed(
                     vid,
-                    "GPU",
-                    "Encoder",
+                    adapter,
+                    mft,
                     EncoderLatencyMode::LowLatency,
                 ),
                 50

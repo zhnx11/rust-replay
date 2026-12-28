@@ -157,8 +157,21 @@ impl AacEncoder {
         pcm_interleaved_i16: &[i16],
         pts_100ns: i64,
     ) -> Result<Vec<EncodedAudioPacket>> {
+        let mut packets = Vec::new();
+        self.encode_pcm_into(pcm_interleaved_i16, pts_100ns, &mut packets)?;
+        Ok(packets)
+    }
+
+    /// Allocation-reusing variant of [`Self::encode_pcm`] that appends AAC packets into `packets`.
+    pub fn encode_pcm_into(
+        &mut self,
+        pcm_interleaved_i16: &[i16],
+        pts_100ns: i64,
+        packets: &mut Vec<EncodedAudioPacket>,
+    ) -> Result<()> {
+        packets.clear();
         if pcm_interleaved_i16.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let frames = pcm_interleaved_i16.len() / AUDIO_CHANNELS as usize;
@@ -196,9 +209,7 @@ impl AacEncoder {
                 .context("AAC MFT ProcessInput failed")?;
         }
 
-        let mut packets = Vec::new();
-        self.pull_outputs(&mut packets)?;
-        Ok(packets)
+        self.pull_outputs(packets)
     }
 
     /// Drains any remaining AAC packets buffered inside the MFT at stream end.
