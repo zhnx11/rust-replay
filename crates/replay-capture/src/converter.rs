@@ -240,15 +240,21 @@ impl GpuConverter {
         if src_w != self.input_width || src_h != self.input_height || desc.Format != self.input_format
         {
             info!(
-                old_src_w = self.input_width,
-                old_src_h = self.input_height,
+                reason = "converter_input_change",
+                src_res = format_args!(
+                    "{}x{} -> {}x{}",
+                    self.input_width, self.input_height, src_w, src_h
+                ),
                 old_format = self.input_format.0,
-                new_src_w = src_w,
-                new_src_h = src_h,
                 new_format = desc.Format.0,
                 fixed_out_w = self.output_width,
                 fixed_out_h = self.output_height,
-                "Input resolution/format changed — reconfiguring GPU VideoProcessor scaler (encoder & RingBuffer preserved)"
+                hresult = "0x00000000",
+                "Reinitializing capture/encoder: reason=converter_input_change, src_res={}x{} -> {}x{}, hresult=0x00000000",
+                self.input_width,
+                self.input_height,
+                src_w,
+                src_h
             );
             self.reconfigure_for_input_size(src_w, src_h, desc.Format)?;
         }
@@ -363,11 +369,11 @@ impl GpuConverter {
             return Err(removed_err).context("D3D11 device removed during VideoProcessor reconfigure");
         }
 
-        // Unbind all pipeline state and flush pending GPU commands BEFORE dropping old views,
-        // processor, or enumerator so the driver never dereferences an in-flight COM surface
-        // during fullscreen resolution/format transitions (e.g. CS2 4:3 launch).
+        // Flush pending VideoProcessor commands WITHOUT calling ClearState() on the shared
+        // D3D11 immediate context: `replay-encoder` (NVIDIA NVENC MFT / nvwgf2umx.dll) shares
+        // this exact ID3D11DeviceContext concurrently, and ClearState() wipes its pipeline state
+        // mid-frame during CS2 1920x1080 <-> 1280x960 Alt-Tab transitions!
         unsafe {
-            self.d3d_context.ClearState();
             self.d3d_context.Flush();
         }
 

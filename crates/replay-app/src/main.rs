@@ -355,14 +355,158 @@ static CRASH_LOG_PATHS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 static CRASH_LOG_WIDE_PATHS: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
 static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_ROTATED_LOG_ARCHIVES: usize = 2; // Active `rust-replay.log` + `.1.log` + `.2.log` = 3 files max
+
+struct RotatingLogFile {
+    path: PathBuf,
+    file: File,
+    written_bytes: u64,
+}
+
+impl RotatingLogFile {
+    fn open(path: PathBuf) -> Option<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        purge_excess_rotated_logs(&path);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() >= MAX_LOG_BYTES {
+                rotate_log_files(&path, MAX_ROTATED_LOG_ARCHIVES);
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        let written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Some(Self {
+            path,
+            file,
+            written_bytes,
+        })
+    }
+
+    fn write_and_maybe_rotate(&mut self, buf: &[u8], urgent: bool) {
+        if self.written_bytes.saturating_add(buf.len() as u64) >= MAX_LOG_BYTES
+            && self.written_bytes > 0
+        {
+            let _ = self.file.flush();
+            // Replace handle with a temporary dummy or reopen after shifting on Windows:
+            // on Windows a file cannot be renamed while an open handle exists, so open the
+            // rotated path cleanly after dropping the old File handle via Option swap.
+            if let Ok(tmp_null) = OpenOptions::new().write(true).open("NUL") {
+                let old_file = std::mem::replace(&mut self.file, tmp_null);
+                drop(old_file);
+                rotate_log_files(&self.path, MAX_ROTATED_LOG_ARCHIVES);
+                if let Ok(fresh) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                {
+                    self.file = fresh;
+                    self.written_bytes = 0;
+                }
+            }
+        }
+        if self.file.write_all(buf).is_ok() {
+            self.written_bytes = self.written_bytes.saturating_add(buf.len() as u64);
+        }
+        if urgent {
+            let _ = self.file.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        let _ = self.file.flush();
+    }
+}
+
+/// Returns the rotated sibling path for generation `index` (`1` -> `rust-replay.1.log`, `2` -> `rust-replay.2.log`).
+fn rotated_log_path(base: &std::path::Path, index: usize) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rust-replay");
+    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("log");
+    base.with_file_name(format!("{stem}.{index}.{ext}"))
+}
+
+/// Deletes legacy `rust-replay.old.log` and any numbered archive older than `MAX_ROTATED_LOG_ARCHIVES`
+/// (e.g. `.3.log`, `.4.log`, ...) so `%LOCALAPPDATA%\rust-replay\` never grows unbounded.
+fn purge_excess_rotated_logs(base: &std::path::Path) {
+    let legacy_old = base.with_file_name("rust-replay.old.log");
+    if legacy_old.exists() {
+        let _ = std::fs::remove_file(&legacy_old);
+    }
+    let Some(parent) = base.parent() else {
+        return;
+    };
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rust-replay");
+    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("log");
+    let prefix = format!("{stem}.");
+    let suffix = format!(".{ext}");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(middle) = name_str
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(&suffix))
+            {
+                if let Ok(idx) = middle.parse::<usize>() {
+                    if idx == 0 || idx > MAX_ROTATED_LOG_ARCHIVES {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shifts `rust-replay.1.log -> .2.log` and `rust-replay.log -> .1.log`, removing anything older
+/// than `max_archives` (keeping at most `1 + max_archives = 3` files total).
+fn rotate_log_files(base: &std::path::Path, max_archives: usize) {
+    purge_excess_rotated_logs(base);
+    if max_archives == 0 {
+        let _ = std::fs::remove_file(base);
+        return;
+    }
+    let oldest = rotated_log_path(base, max_archives);
+    if oldest.exists() {
+        let _ = std::fs::remove_file(&oldest);
+    }
+    for idx in (1..max_archives).rev() {
+        let src = rotated_log_path(base, idx);
+        let dst = rotated_log_path(base, idx + 1);
+        if src.exists() {
+            let _ = std::fs::remove_file(&dst);
+            let _ = std::fs::rename(&src, &dst);
+        }
+    }
+    if base.exists() {
+        let first = rotated_log_path(base, 1);
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::rename(base, &first);
+    }
+}
+
 #[derive(Clone)]
 struct DualLogMakeWriter {
-    files: Vec<Arc<Mutex<File>>>,
+    files: Vec<Arc<Mutex<RotatingLogFile>>>,
     also_stdout: bool,
 }
 
 struct DualLogWriter {
-    files: Vec<Arc<Mutex<File>>>,
+    files: Vec<Arc<Mutex<RotatingLogFile>>>,
     also_stdout: bool,
 }
 
@@ -382,14 +526,12 @@ impl io::Write for DualLogWriter {
         let is_urgent = buf.windows(5).any(|w| w == b"ERROR")
             || buf.windows(4).any(|w| w == b"WARN")
             || buf.windows(8).any(|w| w == b"WGC step")
-            || buf.windows(12).any(|w| w == b"WGC fallback");
+            || buf.windows(12).any(|w| w == b"WGC fallback")
+            || buf.windows(14).any(|w| w == b"Reinitializing");
         for f in &self.files {
             // Recover from a poisoned mutex so logging never stops even after another thread panics.
             let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.write_all(buf);
-            if is_urgent {
-                let _ = guard.flush();
-            }
+            guard.write_and_maybe_rotate(buf, is_urgent);
         }
         if self.also_stdout {
             let _ = io::stdout().write_all(buf);
@@ -403,7 +545,7 @@ impl io::Write for DualLogWriter {
     fn flush(&mut self) -> io::Result<()> {
         for f in &self.files {
             let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.flush();
+            guard.flush();
         }
         if self.also_stdout {
             let _ = io::stdout().flush();
@@ -610,26 +752,8 @@ fn candidate_log_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn open_rotated_log_file(path: &PathBuf) -> Option<Arc<Mutex<File>>> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
-    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() >= MAX_LOG_BYTES {
-            let old_path = path.with_file_name("rust-replay.old.log");
-            let _ = std::fs::remove_file(&old_path);
-            let _ = std::fs::rename(path, &old_path);
-        }
-    }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .ok()
-        .map(|f| Arc::new(Mutex::new(f)))
+fn open_rotated_log_file(path: &PathBuf) -> Option<Arc<Mutex<RotatingLogFile>>> {
+    RotatingLogFile::open(path.clone()).map(|f| Arc::new(Mutex::new(f)))
 }
 
 fn init_logging(headless_test: bool) {
@@ -1526,4 +1650,56 @@ fn summarize_f32_ms(samples: &[f32]) -> (f64, f64, f64) {
         .saturating_sub(1)
         .min(s.len() - 1);
     (avg, s[p95_idx] as f64, *s.last().unwrap_or(&0.0) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_rotation_keeps_at_most_three_files_and_purges_older() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rust-replay-logrot-{unique}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let base = dir.join("rust-replay.log");
+        let r1 = rotated_log_path(&base, 1);
+        let r2 = rotated_log_path(&base, 2);
+        let r3 = rotated_log_path(&base, 3);
+        let legacy = dir.join("rust-replay.old.log");
+
+        // Pre-seed stale legacy/excess files that must be deleted by rotation.
+        std::fs::write(&r3, b"stale-3").expect("write .3");
+        std::fs::write(&legacy, b"stale-old").expect("write .old");
+
+        // Simulate 4 rotations -> only `.log`, `.1.log`, `.2.log` may remain!
+        for rev in 1..=4u32 {
+            std::fs::write(&base, format!("gen-{rev}")).expect("write active log");
+            if rev < 4 {
+                rotate_log_files(&base, MAX_ROTATED_LOG_ARCHIVES);
+            }
+        }
+
+        assert_eq!(std::fs::read_to_string(&base).expect("read active"), "gen-4");
+        assert_eq!(std::fs::read_to_string(&r1).expect("read .1"), "gen-3");
+        assert_eq!(std::fs::read_to_string(&r2).expect("read .2"), "gen-2");
+        assert!(!r3.exists(), "logs older than .2.log must be deleted");
+        assert!(!legacy.exists(), "legacy rust-replay.old.log must be purged");
+
+        let remaining_logs: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("log"))
+            .collect();
+        assert_eq!(
+            remaining_logs.len(),
+            3,
+            "at most 3 log files (.log, .1.log, .2.log) may exist"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

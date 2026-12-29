@@ -20,7 +20,7 @@ pub use clip_ops::{
 #[cfg(target_os = "windows")]
 pub use encoder::{
     EncodeFrameTimings, EncoderConfig, GpuVendor, HardwareEncoder, QUALITY_VS_SPEED_FLOOR,
-    SendMediaType, VideoCodec, select_initial_quality_vs_speed,
+    SendMediaType, VideoCodec, extract_hresult, select_initial_quality_vs_speed,
 };
 #[cfg(target_os = "windows")]
 pub use muxer::{

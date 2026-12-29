@@ -36,6 +36,7 @@ use replay_core::OverlayCorner;
 use crate::i18n::{Language, tr};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_OVERLAY_WAKE: u32 = WM_APP + 10;
 const TIMER_TOAST_ANIM: usize = 1;
 const TOAST_FADE_TICK_MS: u32 = 25;
@@ -451,7 +452,13 @@ unsafe extern "system" fn overlay_wnd_proc(
     // them directly avoids creating an aliasing `&mut OverlayRuntime` while an outer handler holds it.
     let handled = matches!(
         msg,
-        WM_OVERLAY_WAKE | WM_TIMER | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_KEYDOWN
+        WM_OVERLAY_WAKE
+            | WM_TIMER
+            | WM_DISPLAYCHANGE
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_LBUTTONDOWN
+            | WM_KEYDOWN
     );
     if !handled {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -474,6 +481,33 @@ unsafe extern "system" fn overlay_wnd_proc(
             WM_TIMER if wparam.0 == TIMER_TOAST_ANIM => {
                 step_toast_animation(st);
                 LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                // Fullscreen resolution switch / Alt-Tab (e.g. CS2 1920x1080 <-> 1280x960):
+                // hide transient quick panel and re-anchor visible layered windows to the new
+                // work area so overlay HWNDs never stay stranded at stale screen coordinates.
+                if st.panel_visible {
+                    hide_quick_panel(st);
+                }
+                if st.indicator_visible {
+                    st.indicator_rendered_state = None;
+                    refresh_indicator(st);
+                }
+                if st.toast_visible && st.toast_active {
+                    let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
+                    unsafe {
+                        let _ = SetWindowPos(
+                            st.toast_hwnd,
+                            None,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_MOUSEMOVE if hwnd == st.panel_hwnd => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;

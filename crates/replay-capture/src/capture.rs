@@ -52,8 +52,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, IInspectable, Interface, PWSTR};
 
 /// Standard backoff interval between DXGI Desktop Duplication reinitialization retries during
-/// isolated fullscreen / resolution mode switches.
-const REINIT_BACKOFF: Duration = Duration::from_millis(65);
+/// fullscreen / resolution mode switches & Alt-Tab (gives DWM & NVIDIA drivers a 200 ms settle
+/// window instead of hammering `DuplicateOutput` on every 16 ms tick).
+const REINIT_BACKOFF: Duration = Duration::from_millis(200);
+/// Longer backoff when `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` / `DEVICE_HUNG` is reported.
+const DEVICE_LOST_REINIT_BACKOFF: Duration = Duration::from_millis(300);
 /// Sliding window duration used to detect sustained `DXGI_ERROR_ACCESS_LOST` storms.
 const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(5);
 /// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` required to enter
@@ -1058,10 +1061,14 @@ impl WgcWindowCapturer {
                     new_w = copy_w,
                     new_h = copy_h,
                     format = src_desc.Format.0,
-                    "WGC window ContentSize changed dynamically — resizing VRAM texture"
+                    "Reinitializing capture/encoder: reason=wgc_window_resize, src_res={}x{} -> {}x{}, hresult=0x00000000",
+                    self.width,
+                    self.height,
+                    copy_w,
+                    copy_h
                 );
+                // Flush without ClearState() — the shared D3D11 context is used concurrently by NVENC/AMF.
                 unsafe {
-                    self.context.ClearState();
                     self.context.Flush();
                 }
                 self.frame_texture =
@@ -1491,10 +1498,14 @@ impl WgcCapturer {
                     new_w = copy_w,
                     new_h = copy_h,
                     format = src_desc.Format.0,
-                    "WGC frame ContentSize changed dynamically — resizing VRAM texture"
+                    "Reinitializing capture/encoder: reason=wgc_monitor_resize, src_res={}x{} -> {}x{}, hresult=0x00000000",
+                    self.width,
+                    self.height,
+                    copy_w,
+                    copy_h
                 );
+                // Flush without ClearState() — the shared D3D11 context is used concurrently by NVENC/AMF.
                 unsafe {
-                    self.context.ClearState();
                     self.context.Flush();
                 }
                 self.frame_texture =
@@ -1877,10 +1888,15 @@ impl DxgiCapturer {
                                 new_w = desc.Width,
                                 new_h = desc.Height,
                                 format = desc.Format.0,
-                                "Captured surface dimensions/format changed dynamically — resizing VRAM texture"
+                                "Reinitializing capture/encoder: reason=dxgi_surface_resize, src_res={}x{} -> {}x{}, hresult=0x00000000",
+                                self.width,
+                                self.height,
+                                desc.Width,
+                                desc.Height
                             );
+                            // Flush without ClearState() — calling ClearState() on the shared D3D11
+                            // immediate context wipes active NVIDIA NVENC MFT pipeline state!
                             unsafe {
-                                self.context.ClearState();
                                 self.context.Flush();
                             }
                             self.frame_texture = create_frame_texture(
@@ -2026,33 +2042,69 @@ impl DxgiCapturer {
                 let next_ms = (self.storm_backoff.as_millis() as u64 + 50).min(500);
                 self.storm_backoff = Duration::from_millis(next_ms);
             }
+        }
+
+        let is_device_lost = code == DXGI_ERROR_DEVICE_REMOVED
+            || code == DXGI_ERROR_DEVICE_RESET
+            || code == DXGI_ERROR_DEVICE_HUNG;
+        if is_device_lost {
+            self.storm_backoff = self.storm_backoff.max(DEVICE_LOST_REINIT_BACKOFF);
+            warn!(
+                code = format_args!("0x{:08X}", code.0 as u32),
+                prev_width = self.width,
+                prev_height = self.height,
+                reason = context_msg,
+                "Reinitializing capture/encoder: reason=dxgi_device_lost, src_res={}x{} -> pending, hresult=0x{:08X}",
+                self.width,
+                self.height,
+                code.0 as u32
+            );
         } else if !self.in_access_lost_storm {
             warn!(
-                code = format_args!("0x{:08x}", code.0 as u32),
+                code = format_args!("0x{:08X}", code.0 as u32),
                 prev_width = self.width,
                 prev_height = self.height,
                 prev_format = self.format.0,
                 reason = context_msg,
-                "DXGI_ERROR_ACCESS_LOST — dropping stale duplication for safe reinitialization"
+                "Reinitializing capture/encoder: reason=dxgi_access_lost, src_res={}x{} -> pending, hresult=0x{:08X}",
+                self.width,
+                self.height,
+                code.0 as u32
             );
         } else {
             self.storm_suppressed_events = self.storm_suppressed_events.saturating_add(1);
         }
 
+        // Drop stale duplication cleanly and flush queued CopyResource commands (without ClearState)
+        // before applying the settle backoff (200-300 ms) so we never tight-loop mid-Alt-Tab.
         self.duplication = None;
+        unsafe {
+            self.context.Flush();
+        }
         self.has_frame = false;
         self.reinit_attempts = 0;
         self.awaiting_first_frame_after_reinit = true;
-        self.last_reinit_attempt = if self.in_access_lost_storm || rapid_repeat {
-            Some(now)
-        } else {
-            None
-        };
+        let _ = rapid_repeat;
+        self.last_reinit_attempt = Some(now);
     }
 
     fn try_reinitialize_nonblocking(&mut self) -> bool {
         self.reinit_attempts = self.reinit_attempts.saturating_add(1);
         self.last_reinit_attempt = Some(Instant::now());
+
+        if let Err(removed_err) = unsafe { self.device.GetDeviceRemovedReason() } {
+            if self.reinit_attempts == 1 || self.reinit_attempts.is_multiple_of(10) {
+                warn!(
+                    attempt = self.reinit_attempts,
+                    hresult = format_args!("0x{:08X}", removed_err.code().0 as u32),
+                    "Reinitializing capture/encoder: reason=d3d11_device_removed_reason, src_res={}x{} -> pending, hresult=0x{:08X}",
+                    self.width,
+                    self.height,
+                    removed_err.code().0 as u32
+                );
+            }
+            return false;
+        }
 
         // Strictly stay on the original monitor (`\\.\DISPLAY1`) during fullscreen mode switches
         // (`reinit_attempts < 15`); only allow switching to another monitor if the original display
@@ -2073,8 +2125,21 @@ impl DxgiCapturer {
                     return false;
                 }
                 if new_w != self.width || new_h != self.height || new_fmt != self.format {
+                    info!(
+                        backend = "DXGI",
+                        old_w = self.width,
+                        old_h = self.height,
+                        new_w,
+                        new_h,
+                        new_format = new_fmt.0,
+                        "Reinitializing capture/encoder: reason=dxgi_reinit_resize, src_res={}x{} -> {}x{}, hresult=0x00000000",
+                        self.width,
+                        self.height,
+                        new_w,
+                        new_h
+                    );
+                    // Flush without ClearState() — concurrent NVENC MFT shares this D3D11 context.
                     unsafe {
-                        self.context.ClearState();
                         self.context.Flush();
                     }
                     match create_frame_texture(&self.device, new_w, new_h, new_fmt) {

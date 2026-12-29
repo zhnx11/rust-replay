@@ -7218,37 +7218,22 @@ impl ReplayApp {
                 }
 
                 if ui
-                    .button("Скопировать лог")
-                    .on_hover_text("Копировать rust-replay.log в буфер (Ctrl+V в Discord / Telegram)")
+                    .button(t.settings_open_logs_folder)
+                    .on_hover_text(t.settings_open_logs_folder_tip)
                     .clicked()
                 {
-                    let log_path = current_log_path();
-                    if log_path.exists() {
-                        match copy_file_to_clipboard(&log_path) {
-                            Ok(()) => self.set_feedback(
-                                "rust-replay.log скопирован! Нажмите Ctrl+V в Discord или Telegram",
-                                false,
-                            ),
-                            Err(err) => {
-                                self.set_feedback(format!("Ошибка копирования лога: {err}"), true);
-                            }
-                        }
-                    } else {
-                        self.set_feedback("Файл rust-replay.log не найден", true);
-                    }
+                    open_folder_in_explorer(&local_logs_dir());
                 }
 
                 if ui
-                    .button("Папка лога")
-                    .on_hover_text("Показать rust-replay.log в проводнике")
+                    .button(t.settings_copy_log_path)
+                    .on_hover_text(t.settings_copy_log_path_tip)
                     .clicked()
                 {
                     let log_path = current_log_path();
-                    if log_path.exists() {
-                        reveal_file_in_explorer(&log_path);
-                    } else if let Some(parent) = log_path.parent() {
-                        open_folder_in_explorer(parent);
-                    }
+                    let clean = clean_win_path_string(&log_path);
+                    ui.ctx().copy_text(clean.clone());
+                    self.set_feedback(format!("{}: {clean}", t.fb_log_path_copied), false);
                 }
 
                 if let Some((ref msg, is_err)) = self.update_status {
@@ -7856,15 +7841,17 @@ fn egui_key_to_hotkey_name(key: Key) -> Option<&'static str> {
     })
 }
 
-fn current_log_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let beside = dir.join("rust-replay.log");
-            if beside.exists() {
-                return beside;
-            }
-        }
+fn local_logs_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data).join("rust-replay");
     }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn current_log_path() -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         let local_log = PathBuf::from(local_app_data)
             .join("rust-replay")
@@ -7873,10 +7860,15 @@ fn current_log_path() -> PathBuf {
             return local_log;
         }
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("rust-replay.log")))
-        .unwrap_or_else(|| PathBuf::from("rust-replay.log"))
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("rust-replay.log");
+            if beside.exists() {
+                return beside;
+            }
+        }
+    }
+    local_logs_dir().join("rust-replay.log")
 }
 
 fn configure_fonts_and_theme(ctx: &egui::Context) {

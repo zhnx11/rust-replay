@@ -777,6 +777,11 @@ impl HardwareEncoder {
         Ok(timings)
     }
 
+    /// Returns `true` if the encoder detached its MFT due to a DXGI device-removed/reset error.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost
+    }
+
     fn check_and_handle_device_loss(&mut self, err: &anyhow::Error) {
         let is_lost = err
             .chain()
@@ -785,9 +790,11 @@ impl HardwareEncoder {
         if is_lost && !self.device_lost {
             self.device_lost = true;
             self.drained = true;
+            let hr = extract_hresult(err);
             error!(
                 codec = self.codec.name(),
                 mft = %self.mft_name,
+                hresult = format_args!("0x{hr:08X}"),
                 error = %err,
                 "GPU device removed/reset detected in hardware MFT — detaching stale COM interfaces cleanly to prevent driver crash"
             );
@@ -1717,6 +1724,15 @@ fn set_codec_bool(codec_api: &ICodecAPI, key: &GUID, value: bool, label: &str, s
             }
         }
     }
+}
+
+/// Extracts the underlying Win32/COM/MF/DXGI `HRESULT` hex value from an `anyhow::Error` chain
+/// (returns `0` when the error does not wrap a `windows::core::Error`).
+pub fn extract_hresult(err: &anyhow::Error) -> u32 {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<windows::core::Error>())
+        .map(|we| we.code().0 as u32)
+        .unwrap_or(0)
 }
 
 #[inline]

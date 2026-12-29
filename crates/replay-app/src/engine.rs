@@ -23,7 +23,8 @@ use replay_core::{
 };
 use replay_media::{
     EncodeFrameTimings, EncoderConfig, HardwareEncoder, LiveMp4Recorder, LivePacketHub,
-    MuxMediaTypes, QUALITY_VS_SPEED_FLOOR, SaveOptions, SendMediaType, spawn_save_replay,
+    MuxMediaTypes, QUALITY_VS_SPEED_FLOOR, SaveOptions, SendMediaType, extract_hresult,
+    spawn_save_replay,
 };
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -1199,6 +1200,8 @@ fn spawn_encoder_thread(
             let mut wd_window_input_sum_ms: f64 = 0.0;
             let mut wd_prev_dropped: u64 = dropped_encode_frames.load(Ordering::Relaxed);
             let mut pkt_buf: Vec<replay_core::EncodedPacket> = Vec::with_capacity(4);
+            let mut consecutive_enc_errors: u32 = 0;
+            let mut last_enc_reinit_at: Option<Instant> = None;
 
             let mut is_async = encoder.is_async();
             loop {
@@ -1218,10 +1221,17 @@ fn spawn_encoder_thread(
                             }
                         }
                         Err(err) => {
+                            let hr = extract_hresult(&err);
                             let err_msg = format!("{err:#}");
                             *last_encode_error.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(err_msg.clone());
-                            warn!(error = %err_msg, "Hardware MFT transient async poll error");
+                            consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
+                            warn!(
+                                hresult = format_args!("0x{hr:08X}"),
+                                consecutive_errors = consecutive_enc_errors,
+                                error = %err_msg,
+                                "Hardware MFT transient async poll error"
+                            );
                         }
                     }
                 }
@@ -1253,6 +1263,7 @@ fn spawn_encoder_thread(
 
                 match enc_res {
                     Ok(timings) => {
+                        consecutive_enc_errors = 0;
                         let count = publish_packets(&mut pkt_buf, &mut encoder, &mut last_mt_ver);
                         enc_telemetry
                             .lock()
@@ -1262,6 +1273,8 @@ fn spawn_encoder_thread(
                         wd_window_input_sum_ms += timings.wait_event_ms + timings.process_input_ms;
                     }
                     Err(err) => {
+                        let hr = extract_hresult(&err);
+                        consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
                         enc_telemetry
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1269,7 +1282,58 @@ fn spawn_encoder_thread(
                         let err_msg = format!("{err:#}");
                         *last_encode_error.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(err_msg.clone());
-                        warn!(error = %err_msg, "Hardware MFT transient encode error; skipping frame");
+                        warn!(
+                            hresult = format_args!("0x{hr:08X}"),
+                            consecutive_errors = consecutive_enc_errors,
+                            device_lost = encoder.is_device_lost(),
+                            error = %err_msg,
+                            "Hardware MFT transient encode error; skipping frame"
+                        );
+
+                        // Recover NVENC/AMF MFT automatically after repeated MF_E_*/E_FAIL errors
+                        // during fullscreen Alt-Tab without terminating the process.
+                        let should_reinit =
+                            (consecutive_enc_errors >= 5 || encoder.is_device_lost())
+                                && last_enc_reinit_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                        if should_reinit {
+                            last_enc_reinit_at = Some(Instant::now());
+                            let qvs = encoder.current_quality_vs_speed();
+                            warn!(
+                                mft = %encoder.mft_name(),
+                                hresult = format_args!("0x{hr:08X}"),
+                                consecutive_errors = consecutive_enc_errors,
+                                "Reinitializing capture/encoder: reason=encoder_mft_error, src_res={}x{} -> {}x{}, hresult=0x{:08X}",
+                                enc_config.width,
+                                enc_config.height,
+                                enc_config.width,
+                                enc_config.height,
+                                hr
+                            );
+                            // Brief settle window so NVIDIA/DWM finishes fullscreen transition
+                            // before recreating the hardware MFT.
+                            thread::sleep(Duration::from_millis(250));
+                            while frame_rx.try_recv().is_ok() {}
+                            match encoder.reinit_with_quality_vs_speed(&dxgi_manager.0, qvs) {
+                                Ok(_) => {
+                                    is_async = encoder.is_async();
+                                    consecutive_enc_errors = 0;
+                                    info!(
+                                        mft = %encoder.mft_name(),
+                                        qvs,
+                                        "Hardware MFT recovered cleanly after Alt-Tab/transient error"
+                                    );
+                                }
+                                Err(reinit_err) => {
+                                    let reinit_hr = extract_hresult(&reinit_err);
+                                    warn!(
+                                        hresult = format_args!("0x{reinit_hr:08X}"),
+                                        error = %format!("{reinit_err:#}"),
+                                        "Hardware MFT recovery reinit failed; will retry after 3s cooldown"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2283,7 +2347,12 @@ fn run_session_inner(
                 match conv_res {
                     Ok(nv12_tex) => Some(nv12_tex),
                     Err(err) => {
-                        warn!(error = %err, "GPU VideoProcessor transient conversion error; skipping frame");
+                        let hr = extract_hresult(&err);
+                        warn!(
+                            hresult = format_args!("0x{hr:08X}"),
+                            error = %err,
+                            "GPU VideoProcessor transient conversion error; skipping frame"
+                        );
                         None
                     }
                 }
@@ -2360,7 +2429,13 @@ fn run_session_inner(
                 backend_to = %new_backend,
                 src_res = format_args!("{}x{}", capturer.width(), capturer.height()),
                 out_res = format_args!("{}x{}", converter.output_width(), converter.output_height()),
-                "Active capture backend changed"
+                "Reinitializing capture/encoder: reason=backend_switch_{}_to_{}, src_res={}x{} -> {}x{}, hresult=0x00000000",
+                prev_backend_name,
+                new_backend,
+                capturer.width(),
+                capturer.height(),
+                converter.output_width(),
+                converter.output_height()
             );
             status_shared.modify(|st| {
                 st.capture_backend = new_backend;
