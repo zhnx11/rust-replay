@@ -346,6 +346,8 @@ pub struct AppConfig {
     pub scale_mode: ScaleMode,
     /// Pro video settings
     pub capture_backend: CaptureBackendChoice,
+    /// Include the mouse cursor in WGC screen/window captures (default `true`).
+    pub capture_cursor: bool,
     /// Built-in clip preview zero-copy WGL interop mode (`auto` / `true` / `false`).
     pub preview_zero_copy: PreviewZeroCopyMode,
     /// Legacy field migrated automatically into `output_resolution` on load.
@@ -420,6 +422,7 @@ impl Default for AppConfig {
             output_resolution: OutputResolution::Native,
             scale_mode: ScaleMode::Stretch,
             capture_backend: CaptureBackendChoice::Dxgi,
+            capture_cursor: true,
             preview_zero_copy: PreviewZeroCopyMode::Auto,
             resolution_preset: ResolutionPreset::Native,
             rate_control: RateControlMode::Quality,

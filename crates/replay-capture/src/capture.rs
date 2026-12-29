@@ -14,15 +14,14 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HWND, LPARAM, POINT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
@@ -33,9 +32,6 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-};
-use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -57,19 +53,18 @@ use windows::core::{BOOL, IInspectable, Interface, PWSTR};
 const REINIT_BACKOFF: Duration = Duration::from_millis(200);
 /// Longer backoff when `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` / `DEVICE_HUNG` is reported.
 const DEVICE_LOST_REINIT_BACKOFF: Duration = Duration::from_millis(300);
-/// Sliding window duration used to detect sustained `DXGI_ERROR_ACCESS_LOST` storms.
+/// Sliding window duration used to detect repeated DXGI mode-switch / `ACCESS_LOST` failures.
 const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(5);
-/// Number of `DXGI_ERROR_ACCESS_LOST` events within `ACCESS_LOST_STORM_WINDOW` required to enter
-/// storm state. Set to 8 so normal exclusive fullscreen mode switches / Alt-Tabs (which routinely
-/// produce 3-5 rapid `ACCESS_LOST` events) stay safely on DXGI without jumping into WGC.
-const ACCESS_LOST_STORM_THRESHOLD: usize = 8;
-/// Minimum sustained storm duration without a valid frame before considering automatic WGC fallback.
-const STORM_WGC_MIN_DURATION: Duration = Duration::from_secs(4);
-/// Quiet settle period after the latest `ACCESS_LOST` event before attempting `WgcCapturer::new`,
-/// preventing WinRT `CreateForMonitor` from colliding with an in-progress fullscreen mode switch.
-const STORM_WGC_SETTLE_DELAY: Duration = Duration::from_millis(1000);
+/// Number of `DXGI_ERROR_ACCESS_LOST` / `E_FAIL` / `DEVICE_RESET` events within
+/// `ACCESS_LOST_STORM_WINDOW` that triggers an automatic safe fallback from DXGI to WGC.
+const ACCESS_LOST_STORM_THRESHOLD: usize = 3;
+/// Number of consecutive `DuplicateOutput` failures before automatically falling back to WGC.
+const REINIT_FAIL_WGC_THRESHOLD: u32 = 3;
+/// Quiet settle period after the latest DXGI error before constructing `WgcCapturer::new`,
+/// preventing WinRT `CreateForMonitor` from colliding with an in-progress fullscreen transition.
+const STORM_WGC_SETTLE_DELAY: Duration = Duration::from_millis(250);
 /// Cooldown before retrying an automatic DXGI -> WGC fallback if WGC creation failed once.
-const WGC_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(20);
+const WGC_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 /// Reconnect polling interval for WGC Window Capture when the target window is minimized or closed.
 const WINDOW_RECONNECT_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -390,6 +385,7 @@ enum CaptureBackend {
 ///   reconnect on minimize/close/reopen and PID tracking for Process Loopback audio.
 pub struct DesktopCapturer {
     backend: CaptureBackend,
+    capture_cursor: bool,
     last_wgc_fallback_attempt: Option<Instant>,
 }
 
@@ -399,11 +395,14 @@ impl DesktopCapturer {
         context: ID3D11DeviceContext,
         source: &CaptureSource,
         preferred: CaptureBackendChoice,
+        capture_cursor: bool,
     ) -> Result<Self> {
         if let CaptureSource::Window { title_or_exe } = source {
-            let win_cap = WgcWindowCapturer::new(device, context, title_or_exe.clone())?;
+            let win_cap =
+                WgcWindowCapturer::new(device, context, title_or_exe.clone(), capture_cursor)?;
             return Ok(Self {
                 backend: CaptureBackend::WgcWindow(win_cap),
+                capture_cursor,
                 last_wgc_fallback_attempt: None,
             });
         }
@@ -419,6 +418,7 @@ impl DesktopCapturer {
                         Ok(dxgi) => {
                             return Ok(Self {
                                 backend: CaptureBackend::Dxgi(dxgi),
+                                capture_cursor,
                                 last_wgc_fallback_attempt: None,
                             });
                         }
@@ -445,6 +445,7 @@ impl DesktopCapturer {
                     let dxgi = DxgiCapturer::new_deferred(device, context)?;
                     return Ok(Self {
                         backend: CaptureBackend::Dxgi(dxgi),
+                        capture_cursor,
                         last_wgc_fallback_attempt: None,
                     });
                 }
@@ -452,29 +453,34 @@ impl DesktopCapturer {
                     error = %err,
                     "DXGI Desktop Duplication unsupported on this adapter; falling back to Windows.Graphics.Capture"
                 );
-                let wgc = WgcCapturer::new(device, context)?;
+                let wgc = WgcCapturer::new(device, context, capture_cursor)?;
                 Ok(Self {
                     backend: CaptureBackend::Wgc(wgc),
+                    capture_cursor,
                     last_wgc_fallback_attempt: None,
                 })
             }
-            CaptureBackendChoice::Wgc => match WgcCapturer::new(device.clone(), context.clone()) {
-                Ok(wgc) => Ok(Self {
-                    backend: CaptureBackend::Wgc(wgc),
-                    last_wgc_fallback_attempt: None,
-                }),
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "Windows.Graphics.Capture unavailable; falling back to DXGI Desktop Duplication"
-                    );
-                    let dxgi = DxgiCapturer::new(device, context)?;
-                    Ok(Self {
-                        backend: CaptureBackend::Dxgi(dxgi),
+            CaptureBackendChoice::Wgc => {
+                match WgcCapturer::new(device.clone(), context.clone(), capture_cursor) {
+                    Ok(wgc) => Ok(Self {
+                        backend: CaptureBackend::Wgc(wgc),
+                        capture_cursor,
                         last_wgc_fallback_attempt: None,
-                    })
+                    }),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "Windows.Graphics.Capture unavailable; falling back to DXGI Desktop Duplication"
+                        );
+                        let dxgi = DxgiCapturer::new(device, context)?;
+                        Ok(Self {
+                            backend: CaptureBackend::Dxgi(dxgi),
+                            capture_cursor,
+                            last_wgc_fallback_attempt: None,
+                        })
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -552,41 +558,43 @@ impl DesktopCapturer {
     }
 
     pub fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
-        // Automatic DXGI -> WGC failover ONLY on a sustained DXGI_ERROR_ACCESS_LOST storm
-        // (>= 8 events in 5 s, >= 4 s sustained, >= 1 s quiet settle) so normal CS2 4:3 fullscreen
-        // switches stay on zero-copy DXGI without triggering WGC overhead.
+        // Automatic safe DXGI -> WGC failover when DXGI hits repeated `DXGI_ERROR_ACCESS_LOST` /
+        // `E_FAIL` / `DEVICE_RESET` events during fullscreen mode switches (e.g. CS2 4:3 Alt-Tab
+        // on NVIDIA) or repeated `DuplicateOutput` failures.
         // Switching in-place preserves HardwareEncoder and RingBuffer with zero audio/video reset!
-        let should_switch_to_wgc = match &self.backend {
+        let fallback_trigger = match &self.backend {
             CaptureBackend::Dxgi(d) => {
-                d.should_fallback_to_wgc()
-                    && self
-                        .last_wgc_fallback_attempt
-                        .is_none_or(|t| t.elapsed() >= WGC_FALLBACK_RETRY_COOLDOWN)
+                if self
+                    .last_wgc_fallback_attempt
+                    .is_none_or(|t| t.elapsed() >= WGC_FALLBACK_RETRY_COOLDOWN)
+                {
+                    d.wgc_fallback_trigger()
+                } else {
+                    None
+                }
             }
-            _ => false,
+            _ => None,
         };
-        if should_switch_to_wgc {
+        if let Some((reason, hr_code)) = fallback_trigger {
             self.last_wgc_fallback_attempt = Some(Instant::now());
             if let CaptureBackend::Dxgi(ref mut dxgi) = self.backend {
                 let device = dxgi.device.clone();
                 let context = dxgi.context.clone();
                 let events = dxgi.recent_access_lost.len();
-                let storm_duration_secs = dxgi
-                    .storm_started_at
-                    .map(|t| t.elapsed().as_secs_f64())
-                    .unwrap_or(0.0);
+                let reinit_fails = dxgi.consecutive_reinit_failures;
                 let prev_w = dxgi.width;
                 let prev_h = dxgi.height;
                 let prev_fmt = dxgi.format.0;
                 warn!(
                     backend_from = "DXGI",
                     backend_to = "WGC",
-                    reason = "sustained_dxgi_access_lost_storm",
+                    reason,
+                    hresult = format_args!("0x{hr_code:08X}"),
                     events_in_5s = events,
-                    storm_duration_secs = format_args!("{:.2}", storm_duration_secs),
+                    reinit_failures = reinit_fails,
                     prev_res = format_args!("{prev_w}x{prev_h}"),
                     prev_format = prev_fmt,
-                    "WGC fallback step 0: releasing stale DXGI duplication and flushing D3D11 context (no ClearState on shared NVENC device)"
+                    "Falling back from DXGI to WGC: reason={reason}, hresult=0x{hr_code:08X}"
                 );
                 // Release DXGI duplication and flush pending GPU work WITHOUT calling ClearState()
                 // on the shared D3D11 context (concurrent hardware encoder & VideoProcessor share it).
@@ -596,23 +604,23 @@ impl DesktopCapturer {
                 }
                 if let Err(removed_err) = unsafe { device.GetDeviceRemovedReason() } {
                     warn!(
+                        hresult = format_args!("0x{:08X}", removed_err.code().0 as u32),
                         error = %removed_err,
                         "WGC fallback aborted: D3D11 device reported DEVICE_REMOVED/RESET"
                     );
                 } else {
+                    let capture_cursor = self.capture_cursor;
                     let wgc_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        WgcCapturer::new(device, context)
+                        WgcCapturer::new(device, context, capture_cursor)
                     }));
                     match wgc_res {
                         Ok(Ok(wgc)) => {
-                            warn!(
+                            info!(
                                 backend_from = "DXGI",
                                 backend_to = "WGC",
-                                reason = "sustained_dxgi_access_lost_storm",
-                                events_in_5s = events,
-                                storm_duration_secs = format_args!("{:.2}", storm_duration_secs),
+                                reason,
+                                hresult = format_args!("0x{hr_code:08X}"),
                                 prev_res = format_args!("{prev_w}x{prev_h}"),
-                                prev_format = prev_fmt,
                                 wgc_res = format_args!("{}x{}", wgc.width, wgc.height),
                                 "WGC fallback succeeded: switched capture backend from DXGI to WGC (preserving encoder & RingBuffer)"
                             );
@@ -620,14 +628,15 @@ impl DesktopCapturer {
                         }
                         Ok(Err(err)) => {
                             warn!(
-                                events_in_5s = events,
+                                reason,
+                                hresult = format_args!("0x{hr_code:08X}"),
                                 error = %format!("{err:#}"),
-                                "WGC fallback failed cleanly; staying on DXGI with storm backoff"
+                                "WGC fallback failed cleanly; staying on DXGI with backoff"
                             );
                         }
                         Err(_) => {
                             warn!(
-                                events_in_5s = events,
+                                reason,
                                 "WGC fallback panicked inside WinRT initialization; caught safely, staying on DXGI"
                             );
                         }
@@ -703,6 +712,7 @@ struct WgcWindowCapturer {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    capture_cursor: bool,
     last_reconnect_attempt: Option<Instant>,
     waiting_logged: bool,
 }
@@ -712,6 +722,7 @@ impl WgcWindowCapturer {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         target_query: String,
+        capture_cursor: bool,
     ) -> Result<Self> {
         let supported = GraphicsCaptureSession::IsSupported()
             .context("GraphicsCaptureSession::IsSupported failed")?;
@@ -742,8 +753,8 @@ impl WgcWindowCapturer {
             let hwnd = HWND(win.hwnd as *mut _);
             last_known_window = Some((hwnd, win.pid, win.exe_name.clone(), win.exe_stem()));
             if !unsafe { IsIconic(hwnd) }.as_bool() {
-                match Self::attach_to_window(&winrt_device, &win) {
-                    Ok(attached) => {
+                match Self::attach_to_window(&winrt_device, &win, capture_cursor) {
+                    Ok((attached, cursor_actual)) => {
                         width = (attached.pool_size.Width.max(2) as u32) & !1;
                         height = (attached.pool_size.Height.max(2) as u32) & !1;
                         info!(
@@ -752,6 +763,7 @@ impl WgcWindowCapturer {
                             pid = attached.pid,
                             src_width = width,
                             src_height = height,
+                            cursor_capture = cursor_actual,
                             "WGC Window Capture initialized via CreateForWindow"
                         );
                         active = Some(attached);
@@ -796,6 +808,7 @@ impl WgcWindowCapturer {
             width,
             height,
             format,
+            capture_cursor,
             last_reconnect_attempt,
             waiting_logged,
         })
@@ -804,7 +817,8 @@ impl WgcWindowCapturer {
     fn attach_to_window(
         winrt_device: &IDirect3DDevice,
         win: &WindowInfo,
-    ) -> Result<ActiveWindowCapture> {
+        capture_cursor: bool,
+    ) -> Result<(ActiveWindowCapture, bool)> {
         let hwnd = HWND(win.hwnd as *mut _);
         let interop: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -843,28 +857,33 @@ impl WgcWindowCapturer {
         if let Err(err) = session.SetIsBorderRequired(false) {
             debug!(?err, "WGC Window SetIsBorderRequired(false) unsupported on this OS build");
         }
-        let _ = session.SetIsCursorCaptureEnabled(true);
+        let _ = apply_wgc_cursor_capture(&session, capture_cursor, "WGC-Window (pre-start)");
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
         session
             .StartCapture()
             .context("GraphicsCaptureSession::StartCapture (window) failed")?;
+        let cursor_actual =
+            apply_wgc_cursor_capture(&session, capture_cursor, "WGC-Window (post-start)");
 
-        Ok(ActiveWindowCapture {
-            hwnd,
-            pid: win.pid,
-            exe_name: win.exe_name.clone(),
-            exe_stem: win.exe_stem(),
-            label: win.display_label(),
-            item,
-            item_closed,
-            item_closed_token,
-            frame_pool,
-            session,
-            pool_size: initial_size,
-            latest_frame,
-            frame_arrived_token,
-        })
+        Ok((
+            ActiveWindowCapture {
+                hwnd,
+                pid: win.pid,
+                exe_name: win.exe_name.clone(),
+                exe_stem: win.exe_stem(),
+                label: win.display_label(),
+                item,
+                item_closed,
+                item_closed_token,
+                frame_pool,
+                session,
+                pool_size: initial_size,
+                latest_frame,
+                frame_arrived_token,
+            },
+            cursor_actual,
+        ))
     }
 
     fn target_pid(&mut self) -> Option<u32> {
@@ -969,14 +988,16 @@ impl WgcWindowCapturer {
                     if !unsafe { IsIconic(hwnd) }.as_bool()
                         && unsafe { IsWindowVisible(hwnd) }.as_bool()
                     {
-                        match Self::attach_to_window(&self.winrt_device, &win) {
-                            Ok(attached) => {
+                        match Self::attach_to_window(&self.winrt_device, &win, self.capture_cursor)
+                        {
+                            Ok((attached, cursor_actual)) => {
                                 info!(
                                     backend = "WGC-Window",
                                     window = %attached.label,
                                     pid = attached.pid,
                                     width = attached.pool_size.Width,
                                     height = attached.pool_size.Height,
+                                    cursor_capture = cursor_actual,
                                     "WGC Window Capture reconnected to target window"
                                 );
                                 self.active = Some(attached);
@@ -1173,12 +1194,42 @@ fn clear_texture_black(
     }
 }
 
+/// Applies `SetIsCursorCaptureEnabled` on a WGC `GraphicsCaptureSession` (safely handling older
+/// Windows builds where `IGraphicsCaptureSession2` returns `Err`) and reads back the actual value.
+fn apply_wgc_cursor_capture(
+    session: &GraphicsCaptureSession,
+    requested: bool,
+    stage: &str,
+) -> bool {
+    if let Err(err) = session.SetIsCursorCaptureEnabled(requested) {
+        warn!(
+            stage,
+            requested,
+            hresult = format_args!("0x{:08X}", err.code().0 as u32),
+            error = %err,
+            "WGC GraphicsCaptureSession::SetIsCursorCaptureEnabled failed or unsupported on this OS build"
+        );
+    }
+    match session.IsCursorCaptureEnabled() {
+        Ok(actual) => actual,
+        Err(err) => {
+            debug!(
+                stage,
+                hresult = format_args!("0x{:08X}", err.code().0 as u32),
+                "WGC GraphicsCaptureSession::IsCursorCaptureEnabled query unsupported"
+            );
+            requested
+        }
+    }
+}
+
 // ── Primary Backend: Windows.Graphics.Capture (WGC) ──────────────────────────────────────────────
 
 struct WgcCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
+    capture_cursor: bool,
     item: GraphicsCaptureItem,
     item_closed: Arc<AtomicBool>,
     item_closed_token: i64,
@@ -1201,6 +1252,7 @@ struct WgcCapturer {
 impl WgcCapturer {
     fn create_monitor_session(
         winrt_device: &IDirect3DDevice,
+        capture_cursor: bool,
     ) -> Result<(
         GraphicsCaptureItem,
         Arc<AtomicBool>,
@@ -1210,6 +1262,7 @@ impl WgcCapturer {
         SizeInt32,
         Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
         i64,
+        bool,
     )> {
         info!("WGC step 3: resolving primary HMONITOR via MonitorFromPoint + GetMonitorInfoW");
         let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
@@ -1277,7 +1330,7 @@ impl WgcCapturer {
         if let Err(err) = session.SetIsBorderRequired(false) {
             debug!(?err, "WGC SetIsBorderRequired(false) not supported on this OS build");
         }
-        let _ = session.SetIsCursorCaptureEnabled(true);
+        let _ = apply_wgc_cursor_capture(&session, capture_cursor, "WGC (pre-start)");
         // Request unthrottled frame arrival on Windows 11 22H2+ so 60/120 Hz pacing always has fresh frames.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
@@ -1285,6 +1338,8 @@ impl WgcCapturer {
         session
             .StartCapture()
             .context("GraphicsCaptureSession::StartCapture failed")?;
+        // Re-apply and read back after StartCapture() so cursor capture stays active on all Windows builds.
+        let cursor_actual = apply_wgc_cursor_capture(&session, capture_cursor, "WGC (post-start)");
 
         Ok((
             item,
@@ -1295,10 +1350,15 @@ impl WgcCapturer {
             initial_size,
             latest_frame,
             frame_arrived_token,
+            cursor_actual,
         ))
     }
 
-    fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+    fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        capture_cursor: bool,
+    ) -> Result<Self> {
         info!("WGC step 1: checking GraphicsCaptureSession::IsSupported");
         let supported = GraphicsCaptureSession::IsSupported()
             .context("GraphicsCaptureSession::IsSupported failed")?;
@@ -1327,7 +1387,8 @@ impl WgcCapturer {
             initial_size,
             latest_frame,
             frame_arrived_token,
-        ) = Self::create_monitor_session(&winrt_device)?;
+            cursor_actual,
+        ) = Self::create_monitor_session(&winrt_device, capture_cursor)?;
 
         let width = initial_size.Width as u32;
         let height = initial_size.Height as u32;
@@ -1340,6 +1401,7 @@ impl WgcCapturer {
             src_height = height,
             pool_buffers = WGC_FRAME_POOL_BUFFERS,
             format = format.0,
+            cursor_capture = cursor_actual,
             "Windows.Graphics.Capture initialized on primary monitor (zero-copy FreeThreaded + FrameArrived)"
         );
 
@@ -1347,6 +1409,7 @@ impl WgcCapturer {
             device,
             context,
             winrt_device,
+            capture_cursor,
             item,
             item_closed,
             item_closed_token,
@@ -1399,7 +1462,7 @@ impl WgcCapturer {
             }
             self.last_reinit_attempt = Some(Instant::now());
             self.close();
-            match Self::create_monitor_session(&self.winrt_device) {
+            match Self::create_monitor_session(&self.winrt_device, self.capture_cursor) {
                 Ok((
                     item,
                     item_closed,
@@ -1409,6 +1472,7 @@ impl WgcCapturer {
                     pool_size,
                     latest_frame,
                     frame_arrived_token,
+                    cursor_actual,
                 )) => {
                     self.item = item;
                     self.item_closed = item_closed;
@@ -1424,6 +1488,7 @@ impl WgcCapturer {
                         backend = "WGC",
                         src_width = pool_size.Width,
                         src_height = pool_size.Height,
+                        cursor_capture = cursor_actual,
                         "WGC monitor capture recovered cleanly after display/sleep transition"
                     );
                 }
@@ -1564,12 +1629,18 @@ impl WgcCapturer {
                 new_size,
             ) {
                 Ok(()) => {
+                    let cursor_actual = apply_wgc_cursor_capture(
+                        &self.session,
+                        self.capture_cursor,
+                        "WGC (pool-recreate)",
+                    );
                     info!(
                         backend = "WGC",
                         old_w = self.pool_size.Width,
                         old_h = self.pool_size.Height,
                         new_w = new_size.Width,
                         new_h = new_size.Height,
+                        cursor_capture = cursor_actual,
                         "Recreated WGC Direct3D11CaptureFramePool for new ContentSize"
                     );
                     self.pool_size = new_size;
@@ -1695,6 +1766,10 @@ struct DxgiCapturer {
     storm_suppressed_events: u64,
     storm_backoff: Duration,
     reinit_attempts: u32,
+    consecutive_reinit_failures: u32,
+    last_error_code: u32,
+    last_error_reason: &'static str,
+    immediate_wgc_fallback: bool,
     access_lost_events: u64,
     awaiting_first_frame_after_reinit: bool,
 }
@@ -1732,6 +1807,10 @@ impl DxgiCapturer {
             storm_suppressed_events: 0,
             storm_backoff: Duration::from_millis(250),
             reinit_attempts: 0,
+            consecutive_reinit_failures: 0,
+            last_error_code: 0,
+            last_error_reason: "",
+            immediate_wgc_fallback: false,
             access_lost_events: 0,
             awaiting_first_frame_after_reinit: false,
         })
@@ -1759,6 +1838,10 @@ impl DxgiCapturer {
             storm_suppressed_events: 0,
             storm_backoff: Duration::from_millis(250),
             reinit_attempts: 0,
+            consecutive_reinit_failures: 0,
+            last_error_code: 0,
+            last_error_reason: "",
+            immediate_wgc_fallback: false,
             access_lost_events: 0,
             awaiting_first_frame_after_reinit: true,
         })
@@ -1770,13 +1853,26 @@ impl DxgiCapturer {
         count
     }
 
-    fn should_fallback_to_wgc(&self) -> bool {
-        is_storm_ready_for_wgc_fallback(
-            self.in_access_lost_storm,
+    fn wgc_fallback_trigger(&self) -> Option<(&'static str, u32)> {
+        if is_dxgi_ready_for_wgc_fallback(
             self.recent_access_lost.len(),
-            self.storm_started_at.map(|t| t.elapsed()),
-            self.last_access_lost.map(|t| t.elapsed()),
-        )
+            self.consecutive_reinit_failures,
+            self.immediate_wgc_fallback,
+            self.last_access_lost
+                .or(self.last_reinit_attempt)
+                .map(|t| t.elapsed()),
+        ) {
+            let reason = if !self.last_error_reason.is_empty() {
+                self.last_error_reason
+            } else if self.consecutive_reinit_failures >= REINIT_FAIL_WGC_THRESHOLD {
+                "repeated_duplicate_output_failure"
+            } else {
+                "repeated_dxgi_access_lost"
+            };
+            Some((reason, self.last_error_code))
+        } else {
+            None
+        }
     }
 
     fn maybe_exit_storm(&mut self) {
@@ -1838,7 +1934,11 @@ impl DxgiCapturer {
 
             match acquire_res {
                 Ok(()) => {
-                    if frame_info.LastPresentTime == 0 && self.has_frame {
+                    // Per DXGI Desktop Duplication spec: `LastPresentTime == 0` means no new
+                    // desktop image was presented (cursor-only / metadata update or unpresented
+                    // first frame right after mode switch). Never CopyResource an unpresented
+                    // surface — release the COM resource first, then ReleaseFrame().
+                    if frame_info.LastPresentTime == 0 {
                         drop(resource);
                         let release_res = {
                             let Some(dup) = self.duplication.as_ref() else {
@@ -1847,19 +1947,18 @@ impl DxgiCapturer {
                             unsafe { dup.ReleaseFrame() }
                         };
                         if let Err(release_err) = release_res {
-                            if is_access_lost_error(release_err.code()) {
-                                self.invalidate_duplication(
-                                    release_err.code(),
-                                    "ReleaseFrame after cursor-only update",
-                                );
-                                return Ok(CaptureOutcome::Reinitializing);
-                            }
-                            return Err(release_err)
-                                .context("IDXGIOutputDuplication::ReleaseFrame failed");
+                            self.invalidate_duplication(
+                                release_err.code(),
+                                "release_frame_after_cursor_only",
+                            );
+                            return Ok(CaptureOutcome::Reinitializing);
                         }
 
-                        cursor_only_skipped += 1;
-                        continue;
+                        if self.has_frame {
+                            cursor_only_skipped += 1;
+                            continue;
+                        }
+                        return Ok(CaptureOutcome::Timeout { cached: None });
                     }
 
                     let copy_result = (|| -> Result<bool> {
@@ -1912,6 +2011,10 @@ impl DxgiCapturer {
 
                         unsafe {
                             self.context.CopyResource(&self.frame_texture, &desktop_tex);
+                            // CRITICAL: Submit CopyResource to WDDM BEFORE dropping `desktop_tex`
+                            // and calling `dup.ReleaseFrame()`, so DWM / NVIDIA never reclaims or
+                            // destroys the acquired desktop surface mid-copy during a mode switch!
+                            self.context.Flush();
                         }
                         self.has_frame = true;
 
@@ -1939,6 +2042,9 @@ impl DxgiCapturer {
                         Ok(true)
                     })();
 
+                    // `desktop_tex` and `resource` have now been dropped; always release the
+                    // acquired DXGI frame, and invalidate duplication on ANY ReleaseFrame error
+                    // so we never call AcquireNextFrame on a stuck duplication.
                     let release_res = {
                         let Some(dup) = self.duplication.as_ref() else {
                             return Ok(CaptureOutcome::Reinitializing);
@@ -1946,27 +2052,36 @@ impl DxgiCapturer {
                         unsafe { dup.ReleaseFrame() }
                     };
                     if let Err(release_err) = release_res {
-                        if is_access_lost_error(release_err.code()) {
-                            self.invalidate_duplication(
-                                release_err.code(),
-                                "ReleaseFrame (mode switch / fullscreen transition)",
-                            );
-                            return Ok(CaptureOutcome::Reinitializing);
-                        }
-                        return Err(release_err)
-                            .context("IDXGIOutputDuplication::ReleaseFrame failed");
+                        self.invalidate_duplication(
+                            release_err.code(),
+                            "release_frame_error",
+                        );
+                        return Ok(CaptureOutcome::Reinitializing);
                     }
 
-                    if copy_result? {
-                        self.maybe_exit_storm();
-                        return Ok(CaptureOutcome::NewFrame {
-                            texture: &self.frame_texture,
-                            cursor_only_skipped,
-                        });
+                    match copy_result {
+                        Ok(true) => {
+                            self.maybe_exit_storm();
+                            return Ok(CaptureOutcome::NewFrame {
+                                texture: &self.frame_texture,
+                                cursor_only_skipped,
+                            });
+                        }
+                        Ok(false) => {
+                            return Ok(CaptureOutcome::Timeout {
+                                cached: self.has_frame.then_some(&self.frame_texture),
+                            });
+                        }
+                        Err(copy_err) => {
+                            let hr = copy_err
+                                .chain()
+                                .find_map(|c| c.downcast_ref::<windows::core::Error>())
+                                .map(|e| e.code())
+                                .unwrap_or(E_FAIL);
+                            self.invalidate_duplication(hr, "dxgi_copy_resource_failed");
+                            return Ok(CaptureOutcome::Reinitializing);
+                        }
                     }
-                    return Ok(CaptureOutcome::Timeout {
-                        cached: self.has_frame.then_some(&self.frame_texture),
-                    });
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     self.maybe_exit_storm();
@@ -1984,14 +2099,14 @@ impl DxgiCapturer {
                 Err(err) if is_access_lost_error(err.code()) => {
                     self.invalidate_duplication(
                         err.code(),
-                        "AcquireNextFrame (DXGI_ERROR_ACCESS_LOST / fullscreen switch)",
+                        "dxgi_access_lost_acquire",
                     );
                     return Ok(CaptureOutcome::Reinitializing);
                 }
                 Err(err) => {
                     self.invalidate_duplication(
                         err.code(),
-                        "AcquireNextFrame unexpected DXGI error",
+                        "dxgi_unexpected_acquire_error",
                     );
                     return Ok(CaptureOutcome::Reinitializing);
                 }
@@ -2004,13 +2119,12 @@ impl DxgiCapturer {
         })
     }
 
-    fn invalidate_duplication(&mut self, code: windows::core::HRESULT, context_msg: &str) {
+    fn invalidate_duplication(&mut self, code: windows::core::HRESULT, reason: &'static str) {
         let now = Instant::now();
-        let rapid_repeat = self
-            .last_access_lost
-            .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(500));
         self.last_access_lost = Some(now);
         self.access_lost_events = self.access_lost_events.saturating_add(1);
+        self.last_error_code = code.0 as u32;
+        self.last_error_reason = reason;
 
         while let Some(&front) = self.recent_access_lost.front() {
             if now.duration_since(front) > ACCESS_LOST_STORM_WINDOW {
@@ -2028,17 +2142,17 @@ impl DxgiCapturer {
                 self.storm_suppressed_events = 0;
                 self.storm_backoff = Duration::from_millis(250);
                 warn!(
-                    code = format_args!("0x{:08x}", code.0 as u32),
+                    code = format_args!("0x{:08X}", code.0 as u32),
                     events_in_5s = self.recent_access_lost.len(),
                     backoff_ms = self.storm_backoff.as_millis(),
                     prev_width = self.width,
                     prev_height = self.height,
                     prev_format = self.format.0,
-                    "Entering DXGI_ERROR_ACCESS_LOST storm (>= 8 events in 5s); applying safe DXGI backoff before considering WGC fallback"
+                    "Entering DXGI_ERROR_ACCESS_LOST storm (>= {} events in 5s); scheduling safe WGC fallback",
+                    ACCESS_LOST_STORM_THRESHOLD
                 );
             } else {
                 self.storm_suppressed_events = self.storm_suppressed_events.saturating_add(1);
-                // Escalate storm backoff smoothly: 250 ms -> 350 ms -> 500 ms max.
                 let next_ms = (self.storm_backoff.as_millis() as u64 + 50).min(500);
                 self.storm_backoff = Duration::from_millis(next_ms);
             }
@@ -2047,13 +2161,17 @@ impl DxgiCapturer {
         let is_device_lost = code == DXGI_ERROR_DEVICE_REMOVED
             || code == DXGI_ERROR_DEVICE_RESET
             || code == DXGI_ERROR_DEVICE_HUNG;
+        let is_fatal_dxgi = is_device_lost || code == E_FAIL || code == DXGI_ERROR_UNSUPPORTED;
+        if is_fatal_dxgi {
+            self.immediate_wgc_fallback = true;
+        }
         if is_device_lost {
             self.storm_backoff = self.storm_backoff.max(DEVICE_LOST_REINIT_BACKOFF);
             warn!(
                 code = format_args!("0x{:08X}", code.0 as u32),
                 prev_width = self.width,
                 prev_height = self.height,
-                reason = context_msg,
+                reason,
                 "Reinitializing capture/encoder: reason=dxgi_device_lost, src_res={}x{} -> pending, hresult=0x{:08X}",
                 self.width,
                 self.height,
@@ -2065,8 +2183,8 @@ impl DxgiCapturer {
                 prev_width = self.width,
                 prev_height = self.height,
                 prev_format = self.format.0,
-                reason = context_msg,
-                "Reinitializing capture/encoder: reason=dxgi_access_lost, src_res={}x{} -> pending, hresult=0x{:08X}",
+                reason,
+                "Reinitializing capture/encoder: reason={reason}, src_res={}x{} -> pending, hresult=0x{:08X}",
                 self.width,
                 self.height,
                 code.0 as u32
@@ -2084,7 +2202,6 @@ impl DxgiCapturer {
         self.has_frame = false;
         self.reinit_attempts = 0;
         self.awaiting_first_frame_after_reinit = true;
-        let _ = rapid_repeat;
         self.last_reinit_attempt = Some(now);
     }
 
@@ -2093,17 +2210,27 @@ impl DxgiCapturer {
         self.last_reinit_attempt = Some(Instant::now());
 
         if let Err(removed_err) = unsafe { self.device.GetDeviceRemovedReason() } {
+            let hr = removed_err.code().0 as u32;
+            self.last_error_code = hr;
+            self.last_error_reason = "d3d11_device_removed_reason";
+            self.consecutive_reinit_failures = self.consecutive_reinit_failures.saturating_add(1);
             if self.reinit_attempts == 1 || self.reinit_attempts.is_multiple_of(10) {
                 warn!(
                     attempt = self.reinit_attempts,
-                    hresult = format_args!("0x{:08X}", removed_err.code().0 as u32),
-                    "Reinitializing capture/encoder: reason=d3d11_device_removed_reason, src_res={}x{} -> pending, hresult=0x{:08X}",
+                    hresult = format_args!("0x{hr:08X}"),
+                    "Reinitializing capture/encoder: reason=d3d11_device_removed_reason, src_res={}x{} -> pending, hresult=0x{hr:08X}",
                     self.width,
                     self.height,
-                    removed_err.code().0 as u32
                 );
             }
             return false;
+        }
+
+        // Release any leftover duplication and flush pending D3D11 work BEFORE DuplicateOutput.
+        if self.duplication.take().is_some() {
+            unsafe {
+                self.context.Flush();
+            }
         }
 
         // Strictly stay on the original monitor (`\\.\DISPLAY1`) during fullscreen mode switches
@@ -2158,6 +2285,8 @@ impl DxgiCapturer {
                 self.duplication = Some(duplication);
                 self.has_frame = false;
                 self.awaiting_first_frame_after_reinit = true;
+                self.consecutive_reinit_failures = 0;
+                self.immediate_wgc_fallback = false;
                 if self.in_access_lost_storm {
                     debug!(
                         backend = "DXGI",
@@ -2181,13 +2310,30 @@ impl DxgiCapturer {
                 true
             }
             Err(err) => {
+                let hr = err
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<windows::core::Error>())
+                    .map(|e| e.code())
+                    .unwrap_or(E_FAIL);
+                self.last_error_code = hr.0 as u32;
+                self.last_error_reason = "duplicate_output_failed";
+                self.consecutive_reinit_failures =
+                    self.consecutive_reinit_failures.saturating_add(1);
+                if hr == DXGI_ERROR_UNSUPPORTED
+                    || hr == E_FAIL
+                    || hr == DXGI_ERROR_DEVICE_RESET
+                    || hr == DXGI_ERROR_DEVICE_REMOVED
+                {
+                    self.immediate_wgc_fallback = true;
+                }
                 // Log once when display becomes unavailable (e.g. Win+L lock screen, Sleep, UAC);
                 // stay quiet during extended lockouts and log again upon recovery.
                 if !self.in_access_lost_storm && self.reinit_attempts == 1 {
                     warn!(
                         attempt = self.reinit_attempts,
+                        hresult = format_args!("0x{:08X}", hr.0 as u32),
                         error = %err,
-                        "DXGI Desktop Duplication unavailable (display sleep / lock screen / UAC / mode switch); retrying with 500ms backoff"
+                        "DXGI Desktop Duplication unavailable (display sleep / lock screen / UAC / mode switch); retrying with backoff"
                     );
                 }
                 false
@@ -2201,7 +2347,10 @@ impl DxgiCapturer {
         allow_fallback_to_other: bool,
         quiet_log: bool,
     ) -> Result<(IDXGIOutputDuplication, u32, u32, DXGI_FORMAT, String)> {
-        Self::attach_to_input_desktop();
+        // NOTE: Do NOT call `OpenInputDesktop` + `SetThreadDesktop` here! Calling
+        // `SetThreadDesktop` on a thread that owns WinRT (`RoInitialize`) / COM MTA / D3D11
+        // interfaces violates Win32 thread-desktop affinity during fullscreen mode switches and
+        // can trigger system hard errors on NVIDIA drivers.
 
         let dxgi_device: IDXGIDevice = device
             .cast()
@@ -2259,37 +2408,27 @@ impl DxgiCapturer {
 
         let (output, coord_w, coord_h, name, _) = candidates.swap_remove(chosen_idx);
 
-        let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-            let formats = [
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_FORMAT_R10G10B10A2_UNORM,
-            ];
-            match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
-                Ok(dup) => dup,
-                Err(err) => {
-                    debug!(
-                        ?err,
-                        "IDXGIOutput5::DuplicateOutput1 failed; falling back to IDXGIOutput1::DuplicateOutput"
-                    );
-                    let output1: IDXGIOutput1 = output
-                        .cast()
-                        .context("Failed to cast IDXGIOutput to IDXGIOutput1")?;
-                    unsafe {
-                        output1
-                            .DuplicateOutput(device)
-                            .context("IDXGIOutput1::DuplicateOutput failed")?
+        // Prefer standard `IDXGIOutput1::DuplicateOutput` (strictly stable `B8G8R8A8_UNORM`,
+        // avoiding NVIDIA `DuplicateOutput1` format-flip instability on R8G8B8A8/R10G10B10A2
+        // during CS2 4:3 exclusive fullscreen transitions). Only fall back to `DuplicateOutput1`
+        // locked strictly to `B8G8R8A8_UNORM` if `DuplicateOutput` fails.
+        let output1: IDXGIOutput1 = output
+            .cast()
+            .context("Failed to cast IDXGIOutput to IDXGIOutput1")?;
+        let duplication = match unsafe { output1.DuplicateOutput(device) } {
+            Ok(dup) => dup,
+            Err(dup_err) => {
+                if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                    let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+                    match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
+                        Ok(dup) => dup,
+                        Err(_) => {
+                            return Err(dup_err).context("IDXGIOutput1::DuplicateOutput failed");
+                        }
                     }
+                } else {
+                    return Err(dup_err).context("IDXGIOutput1::DuplicateOutput failed");
                 }
-            }
-        } else {
-            let output1: IDXGIOutput1 = output
-                .cast()
-                .context("Failed to cast IDXGIOutput to IDXGIOutput1")?;
-            unsafe {
-                output1
-                    .DuplicateOutput(device)
-                    .context("IDXGIOutput1::DuplicateOutput failed")?
             }
         };
 
@@ -2330,23 +2469,6 @@ impl DxgiCapturer {
         }
 
         Ok((duplication, width, height, format, name))
-    }
-
-    fn attach_to_input_desktop() {
-        let access = DESKTOP_ACCESS_FLAGS(0x8000_0000);
-        match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access) } {
-            Ok(hdesk) => {
-                if let Err(err) = unsafe { SetThreadDesktop(hdesk) } {
-                    debug!(?err, "SetThreadDesktop returned error (often benign if already attached)");
-                }
-                unsafe {
-                    let _ = CloseDesktop(hdesk);
-                }
-            }
-            Err(err) => {
-                debug!(?err, "OpenInputDesktop deferred (secure desktop / mode transition)");
-            }
-        }
     }
 }
 
@@ -2406,18 +2528,19 @@ fn select_dxgi_output_index(
         .or_else(|| (!outputs.is_empty()).then_some(0))
 }
 
-fn is_storm_ready_for_wgc_fallback(
-    in_storm: bool,
+fn is_dxgi_ready_for_wgc_fallback(
     recent_events: usize,
-    storm_elapsed: Option<Duration>,
-    since_last_event: Option<Duration>,
+    consecutive_reinit_failures: u32,
+    immediate_fatal: bool,
+    since_last_error: Option<Duration>,
 ) -> bool {
-    if !in_storm || recent_events < ACCESS_LOST_STORM_THRESHOLD {
+    let triggered = immediate_fatal
+        || recent_events >= ACCESS_LOST_STORM_THRESHOLD
+        || consecutive_reinit_failures >= REINIT_FAIL_WGC_THRESHOLD;
+    if !triggered {
         return false;
     }
-    let sustained = storm_elapsed.is_some_and(|d| d >= STORM_WGC_MIN_DURATION);
-    let settled = since_last_event.is_some_and(|d| d >= STORM_WGC_SETTLE_DELAY);
-    sustained && settled
+    since_last_error.is_some_and(|d| d >= STORM_WGC_SETTLE_DELAY)
 }
 
 fn is_access_lost_error(code: windows::core::HRESULT) -> bool {
@@ -2427,6 +2550,7 @@ fn is_access_lost_error(code: windows::core::HRESULT) -> bool {
         || code == DXGI_ERROR_DEVICE_HUNG
         || code == DXGI_ERROR_INVALID_CALL
         || code == E_ACCESSDENIED
+        || code == E_FAIL
         || code == DXGI_ERROR_UNSUPPORTED
         || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
         || code == DXGI_ERROR_SESSION_DISCONNECTED
@@ -2438,33 +2562,46 @@ mod tests {
 
     #[test]
     fn dxgi_storm_does_not_trigger_wgc_on_normal_fullscreen_mode_switch() {
-        // Normal CS2 1920x1080 <-> 1280x960 launch produces 3-5 ACCESS_LOST events in 2-3s:
-        // must NOT aggressively jump into WGC!
-        assert!(!is_storm_ready_for_wgc_fallback(
-            true,
+        // 1-2 isolated ACCESS_LOST events stay on DXGI without unnecessary fallback.
+        assert!(!is_dxgi_ready_for_wgc_fallback(
+            1,
+            0,
+            false,
+            Some(Duration::from_secs(1)),
+        ));
+        assert!(!is_dxgi_ready_for_wgc_fallback(
+            2,
+            2,
+            false,
+            Some(Duration::from_secs(1)),
+        ));
+        // Even with >= 3 events, wait for the 250 ms settle window so DWM finishes the flip.
+        assert!(!is_dxgi_ready_for_wgc_fallback(
             3,
-            Some(Duration::from_secs(2)),
-            Some(Duration::from_millis(200)),
+            0,
+            false,
+            Some(Duration::from_millis(80)),
         ));
-        assert!(!is_storm_ready_for_wgc_fallback(
-            true,
-            7,
-            Some(Duration::from_secs(5)),
-            Some(Duration::from_secs(2)),
-        ));
-        // Even with >= 8 events, do not jump while mode switch is still actively firing (< 1s settle).
-        assert!(!is_storm_ready_for_wgc_fallback(
-            true,
-            8,
-            Some(Duration::from_secs(5)),
+        // >= 3 ACCESS_LOST events in 5s after 250 ms settle triggers safe WGC fallback.
+        assert!(is_dxgi_ready_for_wgc_fallback(
+            3,
+            0,
+            false,
             Some(Duration::from_millis(300)),
         ));
-        // Sustained >= 8 events over >= 4s with >= 1s settle DOES permit safe WGC fallback.
-        assert!(is_storm_ready_for_wgc_fallback(
+        // >= 3 consecutive DuplicateOutput failures triggers safe WGC fallback.
+        assert!(is_dxgi_ready_for_wgc_fallback(
+            0,
+            3,
+            false,
+            Some(Duration::from_millis(300)),
+        ));
+        // Fatal E_FAIL / DEVICE_RESET triggers WGC fallback once settled.
+        assert!(is_dxgi_ready_for_wgc_fallback(
+            1,
+            0,
             true,
-            8,
-            Some(Duration::from_secs(4)),
-            Some(Duration::from_millis(1000)),
+            Some(Duration::from_millis(300)),
         ));
     }
 

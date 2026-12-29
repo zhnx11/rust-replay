@@ -1712,6 +1712,7 @@ impl ReplayApp {
             output_resolution,
             scale_mode,
             capture_backend,
+            capture_cursor,
             preview_zero_copy,
             resolution_preset,
             rate_control,
@@ -1760,6 +1761,7 @@ impl ReplayApp {
             || *output_resolution != act.output_resolution
             || *scale_mode != act.scale_mode
             || *capture_backend != act.capture_backend
+            || *capture_cursor != act.capture_cursor
             || *preview_zero_copy != act.preview_zero_copy
             || *resolution_preset != act.resolution_preset
             || *rate_control != act.rate_control
@@ -2354,6 +2356,7 @@ impl ReplayApp {
             || new_cfg.output_resolution != self.active_config.output_resolution
             || new_cfg.scale_mode != self.active_config.scale_mode
             || new_cfg.capture_backend != self.active_config.capture_backend
+            || new_cfg.capture_cursor != self.active_config.capture_cursor
             || new_cfg.rate_control != self.active_config.rate_control
             || new_cfg.quality_qp != self.active_config.quality_qp
             || new_cfg.gop_secs != self.active_config.gop_secs

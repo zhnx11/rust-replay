@@ -1577,6 +1577,7 @@ fn run_session_inner(
             gfx.context.clone(),
             &config.capture_source,
             config.capture_backend,
+            config.capture_cursor,
         )?;
         let (out_w, out_h) = config
             .output_resolution
