@@ -756,6 +756,17 @@ fn open_rotated_log_file(path: &PathBuf) -> Option<Arc<Mutex<RotatingLogFile>>> 
     RotatingLogFile::open(path.clone()).map(|f| Arc::new(Mutex::new(f)))
 }
 
+struct LocalLogTimer;
+
+impl tracing_subscriber::fmt::time::FormatTime for LocalLogTimer {
+    fn format_time(
+        &self,
+        w: &mut tracing_subscriber::fmt::format::Writer<'_>,
+    ) -> std::fmt::Result {
+        write!(w, "{}", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"))
+    }
+}
+
 fn init_logging(headless_test: bool) {
     let also_stdout = cfg!(debug_assertions) || headless_test;
     if headless_test && !cfg!(debug_assertions) {
@@ -801,6 +812,7 @@ fn init_logging(headless_test: bool) {
     let writer = DualLogMakeWriter { files, also_stdout };
 
     tracing_subscriber::fmt()
+        .with_timer(LocalLogTimer)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )

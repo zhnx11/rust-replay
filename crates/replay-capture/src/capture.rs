@@ -14,24 +14,30 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput,
-    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_MORE_DATA,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+    IDXGIAdapter, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+    IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HGDIOBJ,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -41,30 +47,41 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN,
+    CURSOR_SHOWING, CURSORINFO, EnumWindows, GWL_EXSTYLE, GetCursorInfo, GetCursorPos,
+    GetIconInfo, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HCURSOR, ICONINFO, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN,
     SM_CYSCREEN, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, IInspectable, Interface, PWSTR};
 
-/// Standard backoff interval between DXGI Desktop Duplication reinitialization retries during
-/// fullscreen / resolution mode switches & Alt-Tab (gives DWM & NVIDIA drivers a 200 ms settle
-/// window instead of hammering `DuplicateOutput` on every 16 ms tick).
-const REINIT_BACKOFF: Duration = Duration::from_millis(200);
+/// Standard backoff between DXGI Desktop Duplication retries during isolated mode switches.
+const REINIT_BACKOFF: Duration = Duration::from_millis(65);
 /// Longer backoff when `DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET` / `DEVICE_HUNG` is reported.
 const DEVICE_LOST_REINIT_BACKOFF: Duration = Duration::from_millis(300);
-/// Sliding window duration used to detect repeated DXGI mode-switch / `ACCESS_LOST` failures.
+/// Sliding window duration used to detect sustained `DXGI_ERROR_ACCESS_LOST` storms.
 const ACCESS_LOST_STORM_WINDOW: Duration = Duration::from_secs(5);
-/// Number of `DXGI_ERROR_ACCESS_LOST` / `E_FAIL` / `DEVICE_RESET` events within
-/// `ACCESS_LOST_STORM_WINDOW` that triggers an automatic safe fallback from DXGI to WGC.
-const ACCESS_LOST_STORM_THRESHOLD: usize = 3;
-/// Number of consecutive `DuplicateOutput` failures before automatically falling back to WGC.
-const REINIT_FAIL_WGC_THRESHOLD: u32 = 3;
-/// Quiet settle period after the latest DXGI error before constructing `WgcCapturer::new`,
-/// preventing WinRT `CreateForMonitor` from colliding with an in-progress fullscreen transition.
-const STORM_WGC_SETTLE_DELAY: Duration = Duration::from_millis(250);
+/// Unified storm threshold for all GPUs (AMD, NVIDIA, Intel): normal exclusive-fullscreen
+/// launches & Alt-Tabs (3-5 rapid `ACCESS_LOST` events) stay on DXGI without jumping into WGC.
+const ACCESS_LOST_STORM_THRESHOLD: usize = 8;
+/// Minimum sustained storm duration before considering automatic WGC fallback.
+const STORM_WGC_MIN_DURATION: Duration = Duration::from_secs(4);
+/// Quiet settle period after the latest `ACCESS_LOST` before trying `WgcCapturer::new`.
+const STORM_WGC_SETTLE_DELAY: Duration = Duration::from_millis(1000);
+/// Maximum age of the latest `ACCESS_LOST` for WGC fallback: if no error occurred for longer
+/// than this window, DXGI has already recovered and must NOT jump into WGC on the desktop.
+const STORM_WGC_MAX_ERROR_AGE: Duration = Duration::from_millis(2500);
+/// Consecutive clean DXGI frames (NewFrame / WAIT_TIMEOUT) without `ACCESS_LOST` that immediately
+/// exit storm state (~200 ms at 60 FPS).
+const STORM_EXIT_CLEAN_FRAMES: u32 = 12;
+/// Quiet period without `ACCESS_LOST` that exits storm state (1.5 s).
+const STORM_EXIT_QUIET_DURATION: Duration = Duration::from_millis(1500);
 /// Cooldown before retrying an automatic DXGI -> WGC fallback if WGC creation failed once.
-const WGC_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+const WGC_FALLBACK_RETRY_COOLDOWN: Duration = Duration::from_secs(20);
+/// Watchdog threshold for WGC stall detection: if no new WGC frame arrives for >= 5 s,
+/// attempt to recreate the WGC session or return to DXGI.
+const WGC_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum cooldown between WGC stall recovery attempts (prevents loops and log spam).
+const WGC_STALL_RECOVERY_COOLDOWN: Duration = Duration::from_secs(15);
 /// Reconnect polling interval for WGC Window Capture when the target window is minimized or closed.
 const WINDOW_RECONNECT_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -349,11 +366,28 @@ fn is_excluded_system_window(exe_name: &str, title: &str) -> bool {
     )
 }
 
+/// Hardware mouse cursor overlay extracted from DXGI Desktop Duplication (`PointerPosition` +
+/// `GetFramePointerShape`) and uploaded to a tiny VRAM `BGRA8` texture for zero-readback GPU
+/// compositing in `GpuConverter`.
+#[derive(Clone, Copy)]
+pub struct CursorOverlay<'a> {
+    pub texture: &'a ID3D11Texture2D,
+    /// Top-left cursor X coordinate in source desktop pixels (already hotspot-adjusted by DXGI).
+    pub x: i32,
+    /// Top-left cursor Y coordinate in source desktop pixels (already hotspot-adjusted by DXGI).
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub src_width: u32,
+    pub src_height: u32,
+}
+
 /// Outcome of a single capture attempt.
 pub enum CaptureOutcome<'a> {
-    /// A fresh desktop/game frame was copied into the GPU-resident VRAM texture.
+    /// A fresh desktop/game frame (or DXGI cursor update) was copied into the GPU-resident VRAM texture.
     NewFrame {
         texture: &'a ID3D11Texture2D,
+        cursor: Option<CursorOverlay<'a>>,
         cursor_only_skipped: u32,
     },
     /// No new visual image arrived since the last tick (sample-and-hold).
@@ -385,6 +419,7 @@ enum CaptureBackend {
 ///   reconnect on minimize/close/reopen and PID tracking for Process Loopback audio.
 pub struct DesktopCapturer {
     backend: CaptureBackend,
+    preferred_backend: CaptureBackendChoice,
     capture_cursor: bool,
     last_wgc_fallback_attempt: Option<Instant>,
 }
@@ -402,6 +437,7 @@ impl DesktopCapturer {
                 WgcWindowCapturer::new(device, context, title_or_exe.clone(), capture_cursor)?;
             return Ok(Self {
                 backend: CaptureBackend::WgcWindow(win_cap),
+                preferred_backend: preferred,
                 capture_cursor,
                 last_wgc_fallback_attempt: None,
             });
@@ -414,10 +450,11 @@ impl DesktopCapturer {
                 // on WGC (which cannot capture exclusive Fullscreen CS2 4:3).
                 let mut last_err: Option<anyhow::Error> = None;
                 for attempt in 0..3u32 {
-                    match DxgiCapturer::new(device.clone(), context.clone()) {
+                    match DxgiCapturer::new(device.clone(), context.clone(), capture_cursor) {
                         Ok(dxgi) => {
                             return Ok(Self {
                                 backend: CaptureBackend::Dxgi(dxgi),
+                                preferred_backend: preferred,
                                 capture_cursor,
                                 last_wgc_fallback_attempt: None,
                             });
@@ -442,9 +479,10 @@ impl DesktopCapturer {
                         error = %err,
                         "DXGI Desktop Duplication temporarily blocked (Windows logon / UAC / Lock screen); keeping DXGI active in deferred auto-reinit mode"
                     );
-                    let dxgi = DxgiCapturer::new_deferred(device, context)?;
+                    let dxgi = DxgiCapturer::new_deferred(device, context, capture_cursor)?;
                     return Ok(Self {
                         backend: CaptureBackend::Dxgi(dxgi),
+                        preferred_backend: preferred,
                         capture_cursor,
                         last_wgc_fallback_attempt: None,
                     });
@@ -456,6 +494,7 @@ impl DesktopCapturer {
                 let wgc = WgcCapturer::new(device, context, capture_cursor)?;
                 Ok(Self {
                     backend: CaptureBackend::Wgc(wgc),
+                    preferred_backend: preferred,
                     capture_cursor,
                     last_wgc_fallback_attempt: None,
                 })
@@ -464,6 +503,7 @@ impl DesktopCapturer {
                 match WgcCapturer::new(device.clone(), context.clone(), capture_cursor) {
                     Ok(wgc) => Ok(Self {
                         backend: CaptureBackend::Wgc(wgc),
+                        preferred_backend: preferred,
                         capture_cursor,
                         last_wgc_fallback_attempt: None,
                     }),
@@ -472,9 +512,10 @@ impl DesktopCapturer {
                             error = %err,
                             "Windows.Graphics.Capture unavailable; falling back to DXGI Desktop Duplication"
                         );
-                        let dxgi = DxgiCapturer::new(device, context)?;
+                        let dxgi = DxgiCapturer::new(device, context, capture_cursor)?;
                         Ok(Self {
                             backend: CaptureBackend::Dxgi(dxgi),
+                            preferred_backend: preferred,
                             capture_cursor,
                             last_wgc_fallback_attempt: None,
                         })
@@ -554,6 +595,34 @@ impl DesktopCapturer {
         match &mut self.backend {
             CaptureBackend::Wgc(_) | CaptureBackend::WgcWindow(_) => 0,
             CaptureBackend::Dxgi(d) => d.take_access_lost_events(),
+        }
+    }
+
+    /// Returns `(capture_cursor_enabled, cursor_drawn_frames_since_last_call, has_pointer_shape, cursor_src)`
+    /// for periodic `Pipeline telemetry` diagnostics (`cursor_src` is `"dxgi"`, `"win32"`, `"wgc"`, or `"none"`).
+    pub fn take_cursor_diagnostics(&mut self) -> (bool, u64, bool, &'static str) {
+        match &mut self.backend {
+            CaptureBackend::Dxgi(d) => {
+                let drawn = d.pointer.take_drawn_frames();
+                (
+                    d.pointer.capture_cursor,
+                    drawn,
+                    d.pointer.has_shape(),
+                    d.pointer.active_source_label(),
+                )
+            }
+            CaptureBackend::Wgc(w) => (
+                w.capture_cursor,
+                0,
+                w.capture_cursor,
+                if w.capture_cursor { "wgc" } else { "none" },
+            ),
+            CaptureBackend::WgcWindow(w) => (
+                w.capture_cursor,
+                0,
+                w.capture_cursor,
+                if w.capture_cursor { "wgc" } else { "none" },
+            ),
         }
     }
 
@@ -645,6 +714,102 @@ impl DesktopCapturer {
             }
         }
 
+        // WGC stall watchdog (all GPUs): if WGC delivers 0 new frames for >= 5 s while the screen
+        // actually has activity (no initial frame yet, cursor moved, display resolution changed,
+        // or a single automatic return attempt from fallback-WGC back to preferred DXGI), recover
+        // safely without churning on a completely static desktop.
+        let wgc_stall_secs = match &mut self.backend {
+            CaptureBackend::Wgc(w) => {
+                w.stall_recovery_due_secs(self.preferred_backend == CaptureBackendChoice::Dxgi)
+            }
+            _ => None,
+        };
+        if let Some(stall_secs) = wgc_stall_secs {
+            let mut switched_to_dxgi: Option<DxgiCapturer> = None;
+            if let CaptureBackend::Wgc(ref mut wgc) = self.backend {
+                let attempt_num = wgc.mark_stall_recovery_attempt();
+                let prefer_return_to_dxgi =
+                    self.preferred_backend == CaptureBackendChoice::Dxgi;
+                if prefer_return_to_dxgi {
+                    let device = wgc.device.clone();
+                    let context = wgc.context.clone();
+                    let capture_cursor = self.capture_cursor;
+                    if attempt_num == 1 {
+                        info!(
+                            backend = "WGC",
+                            stall_secs = format_args!("{:.1}", stall_secs),
+                            "WGC stall watchdog (>5s without new frames); attempting safe return to DXGI"
+                        );
+                    } else {
+                        debug!(
+                            backend = "WGC",
+                            attempt = attempt_num,
+                            stall_secs = format_args!("{:.1}", stall_secs),
+                            "WGC stall watchdog retry; attempting safe return to DXGI"
+                        );
+                    }
+                    // Close WGC and flush pending GPU work WITHOUT calling ClearState().
+                    wgc.close();
+                    unsafe {
+                        wgc.context.Flush();
+                    }
+                    match DxgiCapturer::new(device, context, capture_cursor) {
+                        Ok(dxgi) => {
+                            info!(
+                                backend_from = "WGC",
+                                backend_to = "DXGI",
+                                stall_secs = format_args!("{:.1}", stall_secs),
+                                dxgi_res = format_args!("{}x{}", dxgi.width, dxgi.height),
+                                "WGC stall watchdog: returned cleanly from WGC to DXGI (preserving encoder & RingBuffer)"
+                            );
+                            switched_to_dxgi = Some(dxgi);
+                        }
+                        Err(dxgi_err) => {
+                            if attempt_num == 1 {
+                                warn!(
+                                    error = %dxgi_err,
+                                    "WGC stall watchdog: DXGI return unavailable; recreating WGC session"
+                                );
+                            }
+                            wgc.recreate_monitor_session_in_place(attempt_num);
+                        }
+                    }
+                } else {
+                    if attempt_num == 1 {
+                        info!(
+                            backend = "WGC",
+                            stall_secs = format_args!("{:.1}", stall_secs),
+                            "WGC stall watchdog (>5s without new frames); recreating WGC monitor session"
+                        );
+                    } else {
+                        debug!(
+                            backend = "WGC",
+                            attempt = attempt_num,
+                            stall_secs = format_args!("{:.1}", stall_secs),
+                            "WGC stall watchdog retry; recreating WGC monitor session"
+                        );
+                    }
+                    if !wgc.recreate_monitor_session_in_place(attempt_num) {
+                        let device = wgc.device.clone();
+                        let context = wgc.context.clone();
+                        if let Ok(dxgi) = DxgiCapturer::new(device, context, self.capture_cursor) {
+                            info!(
+                                backend_from = "WGC",
+                                backend_to = "DXGI",
+                                stall_secs = format_args!("{:.1}", stall_secs),
+                                dxgi_res = format_args!("{}x{}", dxgi.width, dxgi.height),
+                                "WGC stall watchdog: WGC recreation failed; switched cleanly to DXGI"
+                            );
+                            switched_to_dxgi = Some(dxgi);
+                        }
+                    }
+                }
+            }
+            if let Some(dxgi) = switched_to_dxgi {
+                self.backend = CaptureBackend::Dxgi(dxgi);
+            }
+        }
+
         match &mut self.backend {
             CaptureBackend::Wgc(w) => w.acquire_frame(timeout_ms),
             CaptureBackend::WgcWindow(w) => w.acquire_frame(timeout_ms),
@@ -665,6 +830,9 @@ impl DesktopCapturer {
             }
             CaptureBackend::Dxgi(d) => {
                 d.duplication = None;
+                unsafe {
+                    d.context.Flush();
+                }
             }
         }
     }
@@ -1164,6 +1332,7 @@ impl WgcWindowCapturer {
 
         Ok(CaptureOutcome::NewFrame {
             texture: &self.frame_texture,
+            cursor: None,
             cursor_only_skipped: 0,
         })
     }
@@ -1241,6 +1410,12 @@ struct WgcCapturer {
     closed: bool,
     last_reinit_attempt: Option<Instant>,
     reinit_logged: bool,
+    last_new_frame_at: Instant,
+    last_stall_recovery_at: Option<Instant>,
+    stall_recoveries_since_frame: u32,
+    last_cursor_pos: Option<(i32, i32)>,
+    cursor_moved_since_frame: bool,
+    last_activity_poll_at: Instant,
     /// Persistent GPU-side VRAM texture holding the most recent acquired frame (zero CPU access).
     frame_texture: ID3D11Texture2D,
     has_frame: bool,
@@ -1421,6 +1596,12 @@ impl WgcCapturer {
             closed: false,
             last_reinit_attempt: None,
             reinit_logged: false,
+            last_new_frame_at: Instant::now(),
+            last_stall_recovery_at: None,
+            stall_recoveries_since_frame: 0,
+            last_cursor_pos: Self::sample_cursor_pos(),
+            cursor_moved_since_frame: false,
+            last_activity_poll_at: Instant::now(),
             frame_texture,
             has_frame: false,
             width,
@@ -1439,6 +1620,122 @@ impl WgcCapturer {
         let _ = self.session.Close();
         clear_latest_wgc_frame(&self.latest_frame);
         let _ = self.frame_pool.Close();
+    }
+
+    fn sample_cursor_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        unsafe { GetCursorPos(&mut pt).ok().map(|()| (pt.x, pt.y)) }
+    }
+
+    fn stall_recovery_due_secs(&mut self, preferred_dxgi: bool) -> Option<f64> {
+        if self.closed || self.item_closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let stalled_for = self.last_new_frame_at.elapsed();
+        if stalled_for < WGC_STALL_TIMEOUT {
+            return None;
+        }
+        // Poll lightweight Win32 cursor/resolution signals at most every 250 ms while stalled
+        // so a completely static desktop triggers 0 unnecessary WGC recreations / micro-stutters.
+        if self.last_activity_poll_at.elapsed() >= Duration::from_millis(250) {
+            self.last_activity_poll_at = Instant::now();
+            if let Some(cur) = Self::sample_cursor_pos() {
+                if self.last_cursor_pos.is_some_and(|prev| prev != cur) {
+                    self.cursor_moved_since_frame = true;
+                }
+                self.last_cursor_pos = Some(cur);
+            }
+        }
+        let display_dims = primary_monitor_dimensions();
+        let display_res_changed = display_dims != (self.width, self.height);
+        let has_stall_evidence = !self.has_frame
+            || self.cursor_moved_since_frame
+            || display_res_changed
+            || (preferred_dxgi && self.stall_recoveries_since_frame == 0);
+        let since_recovery = self.last_stall_recovery_at.map(|t| t.elapsed());
+        is_wgc_stalled_for_recovery(stalled_for, since_recovery, has_stall_evidence)
+            .then(|| stalled_for.as_secs_f64())
+    }
+
+    fn mark_stall_recovery_attempt(&mut self) -> u32 {
+        self.last_stall_recovery_at = Some(Instant::now());
+        self.cursor_moved_since_frame = false;
+        self.last_cursor_pos = Self::sample_cursor_pos();
+        self.stall_recoveries_since_frame =
+            self.stall_recoveries_since_frame.saturating_add(1);
+        self.stall_recoveries_since_frame
+    }
+
+    fn recreate_monitor_session_in_place(&mut self, attempt_num: u32) -> bool {
+        self.close();
+        unsafe {
+            self.context.Flush();
+        }
+        let recreate_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::create_monitor_session(&self.winrt_device, self.capture_cursor)
+        }));
+        match recreate_res {
+            Ok(Ok((
+                item,
+                item_closed,
+                item_closed_token,
+                frame_pool,
+                session,
+                pool_size,
+                latest_frame,
+                frame_arrived_token,
+                cursor_actual,
+            ))) => {
+                self.item = item;
+                self.item_closed = item_closed;
+                self.item_closed_token = item_closed_token;
+                self.frame_pool = frame_pool;
+                self.session = session;
+                self.pool_size = pool_size;
+                self.latest_frame = latest_frame;
+                self.frame_arrived_token = frame_arrived_token;
+                self.closed = false;
+                self.reinit_logged = false;
+                if attempt_num == 1 {
+                    info!(
+                        backend = "WGC",
+                        src_width = pool_size.Width,
+                        src_height = pool_size.Height,
+                        cursor_capture = cursor_actual,
+                        "WGC stall watchdog: monitor session recreated cleanly"
+                    );
+                } else {
+                    debug!(
+                        backend = "WGC",
+                        attempt = attempt_num,
+                        src_width = pool_size.Width,
+                        src_height = pool_size.Height,
+                        cursor_capture = cursor_actual,
+                        "WGC stall watchdog: monitor session recreated cleanly"
+                    );
+                }
+                true
+            }
+            Ok(Err(err)) => {
+                // Ensure the normal `item_closed` reconnect path retries cleanly every 1 s
+                // instead of leaving `self.closed == true` permanently stuck.
+                self.item_closed.store(true, Ordering::Release);
+                if attempt_num == 1 {
+                    warn!(
+                        error = %format!("{err:#}"),
+                        "WGC stall watchdog: session recreation failed; scheduling reconnect"
+                    );
+                }
+                false
+            }
+            Err(_) => {
+                self.item_closed.store(true, Ordering::Release);
+                if attempt_num == 1 {
+                    warn!("WGC stall watchdog: panic caught inside WinRT session recreation; scheduling reconnect");
+                }
+                false
+            }
+        }
     }
 
     /// Takes the freshest frame deposited by the asynchronous `FrameArrived` callback (preventing
@@ -1484,6 +1781,10 @@ impl WgcCapturer {
                     self.frame_arrived_token = frame_arrived_token;
                     self.closed = false;
                     self.reinit_logged = false;
+                    self.last_new_frame_at = Instant::now();
+                    self.stall_recoveries_since_frame = 0;
+                    self.cursor_moved_since_frame = false;
+                    self.last_cursor_pos = Self::sample_cursor_pos();
                     info!(
                         backend = "WGC",
                         src_width = pool_size.Width,
@@ -1607,6 +1908,10 @@ impl WgcCapturer {
                 }
             }
             self.has_frame = true;
+            self.last_new_frame_at = Instant::now();
+            self.stall_recoveries_since_frame = 0;
+            self.cursor_moved_since_frame = false;
+            self.last_cursor_pos = Self::sample_cursor_pos();
 
             let need_recreate = content_size.Width > 0
                 && content_size.Height > 0
@@ -1659,6 +1964,7 @@ impl WgcCapturer {
         if self.has_frame {
             Ok(CaptureOutcome::NewFrame {
                 texture: &self.frame_texture,
+                cursor: None,
                 cursor_only_skipped: 0,
             })
         } else {
@@ -1743,6 +2049,807 @@ fn clear_latest_wgc_frame(slot: &Mutex<Option<Direct3D11CaptureFrame>>) {
     }
 }
 
+/// Decodes a DXGI Desktop Duplication cursor buffer (`MONOCHROME`, `COLOR`, or `MASKED_COLOR`)
+/// into a top-down 32-bit `BGRA8` pixel buffer suitable for GPU `VideoProcessorBlt` alpha blending.
+/// Returns `Some((decoded_width, decoded_height))` on success, or `None` for invalid/empty inputs.
+fn decode_dxgi_pointer_shape_to_bgra(
+    shape_type: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    raw: &[u8],
+    out_bgra: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || pitch == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let p = pitch as usize;
+
+    if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+        let h = (height / 2) as usize;
+        if h == 0 || w > 512 || h > 512 {
+            return None;
+        }
+        let min_row_bytes = w.div_ceil(8);
+        if p < min_row_bytes || raw.len() < p.saturating_mul(h.saturating_mul(2)) {
+            return None;
+        }
+        out_bgra.resize(w * h * 4, 0);
+        for y in 0..h {
+            let and_row = &raw[y * p..y * p + min_row_bytes];
+            let xor_row = &raw[(y + h) * p..(y + h) * p + min_row_bytes];
+            for x in 0..w {
+                let mask = 0x80u8 >> (x & 7);
+                let and_bit = (and_row[x >> 3] & mask) != 0;
+                let xor_bit = (xor_row[x >> 3] & mask) != 0;
+                let dst = (y * w + x) * 4;
+                let px: [u8; 4] = match (and_bit, xor_bit) {
+                    (false, false) => [0, 0, 0, 255],
+                    (false, true) => [255, 255, 255, 255],
+                    (true, false) => [0, 0, 0, 0],
+                    (true, true) => [255, 255, 255, 255],
+                };
+                out_bgra[dst..dst + 4].copy_from_slice(&px);
+            }
+        }
+        return Some((w as u32, h as u32));
+    }
+
+    let h = height as usize;
+    if w > 512 || h > 512 || p < w.saturating_mul(4) || raw.len() < p.saturating_mul(h) {
+        return None;
+    }
+
+    if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+        out_bgra.resize(w * h * 4, 0);
+        for y in 0..h {
+            let src_row = &raw[y * p..y * p + w * 4];
+            let dst_row = &mut out_bgra[y * w * 4..(y + 1) * w * 4];
+            dst_row.copy_from_slice(src_row);
+        }
+        return Some((w as u32, h as u32));
+    }
+
+    if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+        out_bgra.resize(w * h * 4, 0);
+        for y in 0..h {
+            let src_row = &raw[y * p..y * p + w * 4];
+            let dst_row = &mut out_bgra[y * w * 4..(y + 1) * w * 4];
+            for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                if sp[3] == 0 {
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                    dp[3] = 255;
+                } else if sp[0] == 0 && sp[1] == 0 && sp[2] == 0 {
+                    dp.copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                    dp[3] = 255;
+                }
+            }
+        }
+        return Some((w as u32, h as u32));
+    }
+
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveCursorSource {
+    None,
+    Dxgi,
+    Win32,
+}
+
+impl ActiveCursorSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Dxgi => "dxgi",
+            Self::Win32 => "win32",
+        }
+    }
+}
+
+fn pointer_shape_type_name(shape_type: u32) -> &'static str {
+    if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+        "MONOCHROME"
+    } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+        "COLOR"
+    } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+        "MASKED_COLOR"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+/// Maps a Win32 screen-space cursor hotspot `(pt_x, pt_y)` into source capture coordinates
+/// (`0..src_w, 0..src_h`) relative to `output_rect`, subtracting `(hotspot_x, hotspot_y)` so the
+/// returned `(x, y)` is the top-left corner of the cursor bitmap.
+/// Returns `None` if the cursor lies outside `output_rect`.
+fn map_win32_cursor_pos(
+    pt_x: i32,
+    pt_y: i32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    output_rect: RECT,
+    src_w: u32,
+    src_h: u32,
+) -> Option<(i32, i32)> {
+    let mon_w = output_rect.right - output_rect.left;
+    let mon_h = output_rect.bottom - output_rect.top;
+    if mon_w <= 0 || mon_h <= 0 || src_w == 0 || src_h == 0 {
+        return None;
+    }
+    if pt_x < output_rect.left
+        || pt_x >= output_rect.right
+        || pt_y < output_rect.top
+        || pt_y >= output_rect.bottom
+    {
+        return None;
+    }
+    let rel_x = (pt_x - output_rect.left) as f64;
+    let rel_y = (pt_y - output_rect.top) as f64;
+    let mapped_x = if mon_w as u32 == src_w {
+        rel_x as i32
+    } else {
+        (rel_x * (src_w as f64) / (mon_w as f64)).round() as i32
+    };
+    let mapped_y = if mon_h as u32 == src_h {
+        rel_y as i32
+    } else {
+        (rel_y * (src_h as f64) / (mon_h as f64)).round() as i32
+    };
+    Some((mapped_x - hotspot_x, mapped_y - hotspot_y))
+}
+
+/// Extracts a 32-bit top-down `BGRA8` bitmap and `(width, height, hotspot_x, hotspot_y)` from a
+/// Win32 `HCURSOR` using `GetIconInfo` + `GetDIBits` (releasing all GDI handles cleanly).
+fn extract_win32_cursor_bgra(
+    hcursor: HCURSOR,
+    out_bgra: &mut Vec<u8>,
+) -> Option<(u32, u32, i32, i32)> {
+    if hcursor.is_invalid() || hcursor.0.is_null() {
+        return None;
+    }
+    let mut icon_info = ICONINFO::default();
+    if unsafe { GetIconInfo(hcursor.into(), &mut icon_info) }.is_err() {
+        return None;
+    }
+
+    // RAII guard guarantees both GDI bitmaps returned by GetIconInfo are ALWAYS freed.
+    struct IconBitmapsGuard(HBITMAP, HBITMAP);
+    impl Drop for IconBitmapsGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.0.is_invalid() && !self.0.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.0.0));
+                }
+                if !self.1.is_invalid() && !self.1.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.1.0));
+                }
+            }
+        }
+    }
+    let _bmp_guard = IconBitmapsGuard(icon_info.hbmColor, icon_info.hbmMask);
+
+    let hotspot_x = icon_info.xHotspot as i32;
+    let hotspot_y = icon_info.yHotspot as i32;
+
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+    struct DcGuard(windows::Win32::Graphics::Gdi::HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+    let _dc_guard = DcGuard(hdc);
+
+    let has_color = !icon_info.hbmColor.is_invalid() && !icon_info.hbmColor.0.is_null();
+    let has_mask = !icon_info.hbmMask.is_invalid() && !icon_info.hbmMask.0.is_null();
+
+    if has_color {
+        let mut bmp = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                HGDIOBJ(icon_info.hbmColor.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut BITMAP as *mut core::ffi::c_void),
+            )
+        };
+        if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight == 0 {
+            return None;
+        }
+        let w = bmp.bmWidth as u32;
+        let h = bmp.bmHeight.unsigned_abs();
+        if w > 512 || h > 512 {
+            return None;
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        out_bgra.resize((w * h * 4) as usize, 0);
+        let lines = unsafe {
+            GetDIBits(
+                hdc,
+                icon_info.hbmColor,
+                0,
+                h,
+                Some(out_bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines == 0 {
+            return None;
+        }
+
+        // If the cursor has no per-pixel alpha (all alpha bytes are 0), apply the AND mask from
+        // `hbmMask` so background pixels stay transparent and cursor pixels become opaque.
+        let any_alpha = out_bgra.chunks_exact(4).any(|px| px[3] != 0);
+        if !any_alpha && has_mask {
+            let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
+            let mlines = unsafe {
+                GetDIBits(
+                    hdc,
+                    icon_info.hbmMask,
+                    0,
+                    h,
+                    Some(mask_bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if mlines > 0 {
+                for (px, mpx) in out_bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+                    let mask_transparent = mpx[0] > 127;
+                    if mask_transparent {
+                        if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                            px[3] = 0;
+                        } else {
+                            px[3] = 255;
+                        }
+                    } else {
+                        px[3] = 255;
+                    }
+                }
+            } else {
+                for px in out_bgra.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+        return Some((w, h, hotspot_x, hotspot_y));
+    }
+
+    if has_mask {
+        let mut bmp = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                HGDIOBJ(icon_info.hbmMask.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut BITMAP as *mut core::ffi::c_void),
+            )
+        };
+        if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight.unsigned_abs() < 2 {
+            return None;
+        }
+        let w = bmp.bmWidth as u32;
+        let total_h = bmp.bmHeight.unsigned_abs();
+        let h = total_h / 2;
+        if w > 512 || h == 0 || h > 512 {
+            return None;
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(total_h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut full_mask = vec![0u8; (w * total_h * 4) as usize];
+        let lines = unsafe {
+            GetDIBits(
+                hdc,
+                icon_info.hbmMask,
+                0,
+                total_h,
+                Some(full_mask.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines == 0 {
+            return None;
+        }
+        out_bgra.resize((w * h * 4) as usize, 0);
+        let half_bytes = (w * h * 4) as usize;
+        for i in 0..(w * h) as usize {
+            let and_on = full_mask[i * 4] > 127;
+            let xor_on = full_mask[half_bytes + i * 4] > 127;
+            let px: [u8; 4] = match (and_on, xor_on) {
+                (false, false) => [0, 0, 0, 255],
+                (false, true) => [255, 255, 255, 255],
+                (true, false) => [0, 0, 0, 0],
+                (true, true) => [255, 255, 255, 255],
+            };
+            out_bgra[i * 4..i * 4 + 4].copy_from_slice(&px);
+        }
+        return Some((w, h, hotspot_x, hotspot_y));
+    }
+
+    None
+}
+
+/// Persistent DXGI + Win32 fallback hardware pointer state & tiny VRAM texture (reused across
+/// frames with zero per-frame heap allocations).
+struct DxgiPointerState {
+    capture_cursor: bool,
+    // DXGI-reported pointer state
+    dxgi_visible: bool,
+    dxgi_x: i32,
+    dxgi_y: i32,
+    dxgi_width: u32,
+    dxgi_height: u32,
+    dxgi_texture: Option<ID3D11Texture2D>,
+    dxgi_tex_w: u32,
+    dxgi_tex_h: u32,
+    // Win32 GetCursorInfo fallback state (used in fullscreen games where DXGI reports
+    // PointerPosition.Visible == false or empty PointerShapeBufferSize)
+    win32_visible: bool,
+    win32_x: i32,
+    win32_y: i32,
+    win32_width: u32,
+    win32_height: u32,
+    win32_hotspot_x: i32,
+    win32_hotspot_y: i32,
+    win32_cached_hcursor: usize,
+    win32_texture: Option<ID3D11Texture2D>,
+    win32_tex_w: u32,
+    win32_tex_h: u32,
+    // Shared reusable decode buffers + diagnostics
+    raw_buf: Vec<u8>,
+    bgra_buf: Vec<u8>,
+    active_source: ActiveCursorSource,
+    drawn_frames: u64,
+    logged_first_shape: bool,
+    logged_first_shape_err: bool,
+    last_diag_log: Option<Instant>,
+    last_diag_summary: (ActiveCursorSource, bool, bool),
+}
+
+impl DxgiPointerState {
+    fn new(capture_cursor: bool) -> Self {
+        Self {
+            capture_cursor,
+            dxgi_visible: false,
+            dxgi_x: 0,
+            dxgi_y: 0,
+            dxgi_width: 0,
+            dxgi_height: 0,
+            dxgi_texture: None,
+            dxgi_tex_w: 0,
+            dxgi_tex_h: 0,
+            win32_visible: false,
+            win32_x: 0,
+            win32_y: 0,
+            win32_width: 0,
+            win32_height: 0,
+            win32_hotspot_x: 0,
+            win32_hotspot_y: 0,
+            win32_cached_hcursor: 0,
+            win32_texture: None,
+            win32_tex_w: 0,
+            win32_tex_h: 0,
+            raw_buf: Vec::new(),
+            bgra_buf: Vec::new(),
+            active_source: ActiveCursorSource::None,
+            drawn_frames: 0,
+            logged_first_shape: false,
+            logged_first_shape_err: false,
+            last_diag_log: None,
+            last_diag_summary: (ActiveCursorSource::None, false, false),
+        }
+    }
+
+    fn reset_after_duplication_loss(&mut self) {
+        // Preserve already-decoded DXGI & Win32 cursor textures so a fullscreen mode switch
+        // (e.g. CS2 launch / Alt-Tab) never wipes the default arrow shape when DXGI doesn't
+        // re-send `PointerShapeBufferSize > 0`.
+        self.dxgi_visible = false;
+        self.win32_visible = false;
+    }
+
+    fn dxgi_has_shape(&self) -> bool {
+        self.dxgi_texture.is_some() && self.dxgi_width > 0 && self.dxgi_height > 0
+    }
+
+    fn win32_has_shape(&self) -> bool {
+        self.win32_texture.is_some() && self.win32_width > 0 && self.win32_height > 0
+    }
+
+    fn has_shape(&self) -> bool {
+        self.dxgi_has_shape() || self.win32_has_shape()
+    }
+
+    fn active_source_label(&self) -> &'static str {
+        self.active_source.as_str()
+    }
+
+    fn take_drawn_frames(&mut self) -> u64 {
+        let n = self.drawn_frames;
+        self.drawn_frames = 0;
+        n
+    }
+
+    fn update_from_frame(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        dup: &IDXGIOutputDuplication,
+        frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+    ) -> bool {
+        if !self.capture_cursor {
+            return false;
+        }
+        let mut changed = false;
+
+        if frame_info.LastMouseUpdateTime != 0 {
+            let new_vis = frame_info.PointerPosition.Visible.as_bool();
+            let new_x = frame_info.PointerPosition.Position.x;
+            let new_y = frame_info.PointerPosition.Position.y;
+            if new_vis != self.dxgi_visible
+                || (new_vis && (new_x != self.dxgi_x || new_y != self.dxgi_y))
+            {
+                changed = true;
+            }
+            self.dxgi_visible = new_vis;
+            if new_vis {
+                self.dxgi_x = new_x;
+                self.dxgi_y = new_y;
+            }
+        }
+
+        let mut shape_bytes = frame_info.PointerShapeBufferSize as usize;
+        if shape_bytes > 0 && shape_bytes <= 4 * 1024 * 1024 {
+            if self.raw_buf.len() < shape_bytes {
+                self.raw_buf.resize(shape_bytes, 0);
+            }
+            let mut required: u32 = 0;
+            let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+            let mut res = unsafe {
+                dup.GetFramePointerShape(
+                    shape_bytes as u32,
+                    self.raw_buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    &mut required,
+                    &mut shape_info,
+                )
+            };
+            // Retry once if DXGI asks for a larger buffer (`DXGI_ERROR_MORE_DATA`).
+            if let Err(ref err) = res {
+                if err.code() == DXGI_ERROR_MORE_DATA
+                    && required > 0
+                    && (required as usize) <= 4 * 1024 * 1024
+                {
+                    shape_bytes = required as usize;
+                    if self.raw_buf.len() < shape_bytes {
+                        self.raw_buf.resize(shape_bytes, 0);
+                    }
+                    res = unsafe {
+                        dup.GetFramePointerShape(
+                            shape_bytes as u32,
+                            self.raw_buf.as_mut_ptr() as *mut core::ffi::c_void,
+                            &mut required,
+                            &mut shape_info,
+                        )
+                    };
+                }
+            }
+            match res {
+                Ok(()) => {
+                    let actual_len = (required as usize).min(self.raw_buf.len());
+                    if let Some((dw, dh)) = decode_dxgi_pointer_shape_to_bgra(
+                        shape_info.Type,
+                        shape_info.Width,
+                        shape_info.Height,
+                        shape_info.Pitch,
+                        &self.raw_buf[..actual_len],
+                        &mut self.bgra_buf,
+                    ) {
+                        if Self::upload_cursor_texture(
+                            device,
+                            context,
+                            &mut self.dxgi_texture,
+                            &mut self.dxgi_tex_w,
+                            &mut self.dxgi_tex_h,
+                            &self.bgra_buf,
+                            dw,
+                            dh,
+                        ) {
+                            self.dxgi_width = dw;
+                            self.dxgi_height = dh;
+                            changed = true;
+                            if !self.logged_first_shape {
+                                self.logged_first_shape = true;
+                                info!(
+                                    cursor_src = "dxgi",
+                                    pointer_visible = self.dxgi_visible,
+                                    x = self.dxgi_x,
+                                    y = self.dxgi_y,
+                                    shape_bytes,
+                                    shape_type = pointer_shape_type_name(shape_info.Type),
+                                    width = dw,
+                                    height = dh,
+                                    pitch = shape_info.Pitch,
+                                    "DXGI first pointer shape acquired"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if !self.logged_first_shape_err {
+                        self.logged_first_shape_err = true;
+                        warn!(
+                            hresult = format_args!("0x{:08X}", err.code().0 as u32),
+                            shape_bytes,
+                            required,
+                            "DXGI GetFramePointerShape failed (will use Win32 cursor fallback)"
+                        );
+                    }
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Polls Win32 `GetCursorInfo` + `GetCursorPos` whenever DXGI reports `Visible == false` or
+    /// has no shape (common in CS2 fullscreen 4:3). Returns `true` if cursor state changed.
+    fn poll_win32_fallback(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        output_rect: RECT,
+        src_w: u32,
+        src_h: u32,
+    ) -> bool {
+        if !self.capture_cursor {
+            return false;
+        }
+        // When DXGI already reports a visible cursor with a valid bitmap, prefer DXGI directly.
+        if self.dxgi_visible && self.dxgi_has_shape() {
+            self.active_source = ActiveCursorSource::Dxgi;
+            self.maybe_log_cursor_diag();
+            return false;
+        }
+
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { GetCursorInfo(&mut ci) }.is_ok();
+        let showing = ok && (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+        if !showing {
+            let was_vis = self.win32_visible;
+            self.win32_visible = false;
+            self.active_source = ActiveCursorSource::None;
+            self.maybe_log_cursor_diag();
+            return was_vis;
+        }
+
+        let hcursor_raw = ci.hCursor.0 as usize;
+        let mut shape_changed = false;
+        if hcursor_raw != self.win32_cached_hcursor || !self.win32_has_shape() {
+            if let Some((w, h, hx, hy)) = extract_win32_cursor_bgra(ci.hCursor, &mut self.bgra_buf)
+            {
+                if Self::upload_cursor_texture(
+                    device,
+                    context,
+                    &mut self.win32_texture,
+                    &mut self.win32_tex_w,
+                    &mut self.win32_tex_h,
+                    &self.bgra_buf,
+                    w,
+                    h,
+                ) {
+                    self.win32_width = w;
+                    self.win32_height = h;
+                    self.win32_hotspot_x = hx;
+                    self.win32_hotspot_y = hy;
+                    self.win32_cached_hcursor = hcursor_raw;
+                    shape_changed = true;
+                }
+            }
+        }
+
+        if !self.win32_has_shape() {
+            self.win32_visible = false;
+            self.active_source = ActiveCursorSource::None;
+            self.maybe_log_cursor_diag();
+            return false;
+        }
+
+        // Prefer GetCursorPos for latest live screen coordinates, falling back to ci.ptScreenPos.
+        let mut live_pt = ci.ptScreenPos;
+        let _ = unsafe { GetCursorPos(&mut live_pt) };
+
+        let Some((nx, ny)) = map_win32_cursor_pos(
+            live_pt.x,
+            live_pt.y,
+            self.win32_hotspot_x,
+            self.win32_hotspot_y,
+            output_rect,
+            src_w,
+            src_h,
+        ) else {
+            let was_vis = self.win32_visible;
+            self.win32_visible = false;
+            self.active_source = ActiveCursorSource::None;
+            self.maybe_log_cursor_diag();
+            return was_vis;
+        };
+
+        let moved = !self.win32_visible || nx != self.win32_x || ny != self.win32_y;
+        self.win32_visible = true;
+        self.win32_x = nx;
+        self.win32_y = ny;
+        self.active_source = ActiveCursorSource::Win32;
+        self.maybe_log_cursor_diag();
+        shape_changed || moved
+    }
+
+    fn maybe_log_cursor_diag(&mut self) {
+        let summary = (self.active_source, self.dxgi_visible, self.has_shape());
+        let state_changed = summary != self.last_diag_summary;
+        let due = self
+            .last_diag_log
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        if state_changed && due {
+            self.last_diag_log = Some(Instant::now());
+            self.last_diag_summary = summary;
+            let (x, y, w, h) = match self.active_source {
+                ActiveCursorSource::Dxgi => {
+                    (self.dxgi_x, self.dxgi_y, self.dxgi_width, self.dxgi_height)
+                }
+                ActiveCursorSource::Win32 => (
+                    self.win32_x,
+                    self.win32_y,
+                    self.win32_width,
+                    self.win32_height,
+                ),
+                ActiveCursorSource::None => (0, 0, 0, 0),
+            };
+            info!(
+                cursor_src = self.active_source.as_str(),
+                dxgi_visible = self.dxgi_visible,
+                dxgi_shape = self.dxgi_has_shape(),
+                win32_visible = self.win32_visible,
+                win32_shape = self.win32_has_shape(),
+                x,
+                y,
+                w,
+                h,
+                "DXGI cursor diagnostics state changed"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_cursor_texture(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture_slot: &mut Option<ID3D11Texture2D>,
+        tex_w: &mut u32,
+        tex_h: &mut u32,
+        bgra_buf: &[u8],
+        w: u32,
+        h: u32,
+    ) -> bool {
+        let alloc_w = w.max(2);
+        let alloc_h = h.max(2);
+        if texture_slot.is_none() || *tex_w != alloc_w || *tex_h != alloc_h {
+            match create_frame_texture(device, alloc_w, alloc_h, DXGI_FORMAT_B8G8R8A8_UNORM) {
+                Ok(tex) => {
+                    *texture_slot = Some(tex);
+                    *tex_w = alloc_w;
+                    *tex_h = alloc_h;
+                }
+                Err(err) => {
+                    debug!(error = %err, w, h, "Failed to allocate cursor VRAM texture");
+                    return false;
+                }
+            }
+        }
+        let Some(ref tex) = *texture_slot else {
+            return false;
+        };
+        let row_pitch = w * 4;
+        if bgra_buf.len() < (row_pitch as usize) * (h as usize) {
+            return false;
+        }
+        let dst_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        unsafe {
+            context.UpdateSubresource(
+                tex,
+                0,
+                Some(&dst_box),
+                bgra_buf.as_ptr() as *const core::ffi::c_void,
+                row_pitch,
+                0,
+            );
+        }
+        true
+    }
+
+    fn overlay(&mut self, src_width: u32, src_height: u32) -> Option<CursorOverlay<'_>> {
+        if !self.capture_cursor {
+            self.active_source = ActiveCursorSource::None;
+            return None;
+        }
+        if self.dxgi_visible && self.dxgi_has_shape() {
+            let tex = self.dxgi_texture.as_ref()?;
+            self.active_source = ActiveCursorSource::Dxgi;
+            self.drawn_frames = self.drawn_frames.saturating_add(1);
+            return Some(CursorOverlay {
+                texture: tex,
+                x: self.dxgi_x,
+                y: self.dxgi_y,
+                width: self.dxgi_width,
+                height: self.dxgi_height,
+                src_width,
+                src_height,
+            });
+        }
+        if self.win32_visible && self.win32_has_shape() {
+            let tex = self.win32_texture.as_ref()?;
+            self.active_source = ActiveCursorSource::Win32;
+            self.drawn_frames = self.drawn_frames.saturating_add(1);
+            return Some(CursorOverlay {
+                texture: tex,
+                x: self.win32_x,
+                y: self.win32_y,
+                width: self.win32_width,
+                height: self.win32_height,
+                src_width,
+                src_height,
+            });
+        }
+        self.active_source = ActiveCursorSource::None;
+        None
+    }
+}
+
 // ── Fallback Backend: DXGI Desktop Duplication ───────────────────────────────────────────────────
 
 struct DxgiCapturer {
@@ -1752,8 +2859,11 @@ struct DxgiCapturer {
     /// Preserves the originally selected monitor output (e.g. `\\.\DISPLAY1`) across transient
     /// `DXGI_ERROR_ACCESS_LOST` / fullscreen resolution switches so capture never jumps to `DISPLAY2`.
     preferred_output_name: Option<String>,
+    /// Desktop coordinates (`rcMonitor`) of the active DXGI output for Win32 cursor mapping.
+    output_rect: RECT,
     /// Persistent GPU-side VRAM texture holding the most recent acquired frame (zero CPU access).
     frame_texture: ID3D11Texture2D,
+    pointer: DxgiPointerState,
     has_frame: bool,
     width: u32,
     height: u32,
@@ -1765,6 +2875,7 @@ struct DxgiCapturer {
     storm_started_at: Option<Instant>,
     storm_suppressed_events: u64,
     storm_backoff: Duration,
+    consecutive_clean_frames: u32,
     reinit_attempts: u32,
     consecutive_reinit_failures: u32,
     last_error_code: u32,
@@ -1775,8 +2886,8 @@ struct DxgiCapturer {
 }
 
 impl DxgiCapturer {
-    fn new(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
-        let (duplication, width, height, format, output_name) =
+    fn new(device: ID3D11Device, context: ID3D11DeviceContext, capture_cursor: bool) -> Result<Self> {
+        let (duplication, width, height, format, output_name, output_rect) =
             Self::create_duplication(&device, None, true, false)?;
         let frame_texture = create_frame_texture(&device, width, height, format)?;
 
@@ -1786,6 +2897,8 @@ impl DxgiCapturer {
             src_width = width,
             src_height = height,
             format = format.0,
+            capture_cursor,
+            dxgi_policy = "universal-dup1-hold-dxgi",
             "DXGI Desktop Duplication initialized on primary monitor"
         );
 
@@ -1794,7 +2907,9 @@ impl DxgiCapturer {
             context,
             duplication: Some(duplication),
             preferred_output_name: Some(output_name),
+            output_rect,
             frame_texture,
+            pointer: DxgiPointerState::new(capture_cursor),
             has_frame: false,
             width,
             height,
@@ -1806,6 +2921,7 @@ impl DxgiCapturer {
             storm_started_at: None,
             storm_suppressed_events: 0,
             storm_backoff: Duration::from_millis(250),
+            consecutive_clean_frames: 0,
             reinit_attempts: 0,
             consecutive_reinit_failures: 0,
             last_error_code: 0,
@@ -1816,7 +2932,11 @@ impl DxgiCapturer {
         })
     }
 
-    fn new_deferred(device: ID3D11Device, context: ID3D11DeviceContext) -> Result<Self> {
+    fn new_deferred(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        capture_cursor: bool,
+    ) -> Result<Self> {
         let (width, height) = primary_monitor_dimensions();
         let format = DXGI_FORMAT_B8G8R8A8_UNORM;
         let frame_texture = create_frame_texture(&device, width, height, format)?;
@@ -1825,7 +2945,14 @@ impl DxgiCapturer {
             context,
             duplication: None,
             preferred_output_name: None,
+            output_rect: RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            },
             frame_texture,
+            pointer: DxgiPointerState::new(capture_cursor),
             has_frame: false,
             width,
             height,
@@ -1837,6 +2964,7 @@ impl DxgiCapturer {
             storm_started_at: None,
             storm_suppressed_events: 0,
             storm_backoff: Duration::from_millis(250),
+            consecutive_clean_frames: 0,
             reinit_attempts: 0,
             consecutive_reinit_failures: 0,
             last_error_code: 0,
@@ -1855,8 +2983,10 @@ impl DxgiCapturer {
 
     fn wgc_fallback_trigger(&self) -> Option<(&'static str, u32)> {
         if is_dxgi_ready_for_wgc_fallback(
+            self.in_access_lost_storm,
             self.recent_access_lost.len(),
-            self.consecutive_reinit_failures,
+            self.storm_started_at.map(|t| t.elapsed()),
+            self.consecutive_clean_frames,
             self.immediate_wgc_fallback,
             self.last_access_lost
                 .or(self.last_reinit_attempt)
@@ -1864,10 +2994,8 @@ impl DxgiCapturer {
         ) {
             let reason = if !self.last_error_reason.is_empty() {
                 self.last_error_reason
-            } else if self.consecutive_reinit_failures >= REINIT_FAIL_WGC_THRESHOLD {
-                "repeated_duplicate_output_failure"
             } else {
-                "repeated_dxgi_access_lost"
+                "sustained_dxgi_access_lost_storm"
             };
             Some((reason, self.last_error_code))
         } else {
@@ -1876,38 +3004,38 @@ impl DxgiCapturer {
     }
 
     fn maybe_exit_storm(&mut self) {
-        if self.in_access_lost_storm {
-            if let Some(last) = self.last_access_lost {
-                if last.elapsed() >= ACCESS_LOST_STORM_WINDOW {
-                    info!(
-                        backend = "DXGI",
-                        suppressed_events = self.storm_suppressed_events,
-                        src_width = self.width,
-                        src_height = self.height,
-                        format = self.format.0,
-                        "Exited DXGI_ERROR_ACCESS_LOST storm — stable capture restored"
-                    );
-                    self.in_access_lost_storm = false;
-                    self.storm_started_at = None;
-                    self.storm_suppressed_events = 0;
-                    self.storm_backoff = Duration::from_millis(250);
-                    self.recent_access_lost.clear();
-                }
-            }
+        let recovered_by_frames = self.consecutive_clean_frames >= STORM_EXIT_CLEAN_FRAMES;
+        let recovered_by_time = self
+            .last_access_lost
+            .is_some_and(|t| t.elapsed() >= STORM_EXIT_QUIET_DURATION);
+        if self.in_access_lost_storm && (recovered_by_frames || recovered_by_time) {
+            info!(
+                backend = "DXGI",
+                suppressed_events = self.storm_suppressed_events,
+                clean_frames = self.consecutive_clean_frames,
+                src_width = self.width,
+                src_height = self.height,
+                format = self.format.0,
+                "Exited DXGI_ERROR_ACCESS_LOST storm — stable capture restored"
+            );
+            self.in_access_lost_storm = false;
+            self.storm_started_at = None;
+            self.storm_suppressed_events = 0;
+            self.storm_backoff = Duration::from_millis(250);
+            self.immediate_wgc_fallback = false;
+            self.recent_access_lost.clear();
+        } else if recovered_by_frames && recovered_by_time && !self.recent_access_lost.is_empty() {
+            self.recent_access_lost.clear();
         }
     }
 
     fn acquire_frame(&mut self, timeout_ms: u32) -> Result<CaptureOutcome<'_>> {
         if self.duplication.is_none() {
-            // Escalate backoff cleanly to 500 ms during extended screen unavailability
-            // (Windows Lock Screen Win+L, Sleep/Hibernate, UAC secure desktop) to keep CPU & logs quiet.
-            let active_backoff = if self.reinit_attempts >= 5 {
-                Duration::from_millis(500)
-            } else if self.in_access_lost_storm {
-                self.storm_backoff
-            } else {
-                REINIT_BACKOFF
-            };
+            let active_backoff = dxgi_reinit_backoff(
+                self.reinit_attempts,
+                self.in_access_lost_storm,
+                self.storm_backoff,
+            );
             if let Some(last) = self.last_reinit_attempt {
                 if last.elapsed() < active_backoff {
                     return Ok(CaptureOutcome::Reinitializing);
@@ -1919,6 +3047,7 @@ impl DxgiCapturer {
         }
 
         let mut cursor_only_skipped: u32 = 0;
+        let mut cursor_changed_any = false;
 
         for attempt in 0..3u32 {
             let wait_ms = if attempt == 0 { timeout_ms } else { 0 };
@@ -1934,6 +3063,16 @@ impl DxgiCapturer {
 
             match acquire_res {
                 Ok(()) => {
+                    let pointer_changed = if let Some(dup) = self.duplication.as_ref() {
+                        self.pointer
+                            .update_from_frame(&self.device, &self.context, dup, &frame_info)
+                    } else {
+                        false
+                    };
+                    if pointer_changed {
+                        cursor_changed_any = true;
+                    }
+
                     // Per DXGI Desktop Duplication spec: `LastPresentTime == 0` means no new
                     // desktop image was presented (cursor-only / metadata update or unpresented
                     // first frame right after mode switch). Never CopyResource an unpresented
@@ -2010,11 +3149,12 @@ impl DxgiCapturer {
                         }
 
                         unsafe {
+                            // Do NOT call `context.Flush()` on every hot-path frame before
+                            // `ReleaseFrame()` — flushing WDDM 60+ times/sec stalls fullscreen
+                            // game rendering (CS2). `GpuConverter::convert` already issues the
+                            // single cross-thread flush after `VideoProcessorBlt`, and we still
+                            // flush on resize, reinit, backend switch, and stop().
                             self.context.CopyResource(&self.frame_texture, &desktop_tex);
-                            // CRITICAL: Submit CopyResource to WDDM BEFORE dropping `desktop_tex`
-                            // and calling `dup.ReleaseFrame()`, so DWM / NVIDIA never reclaims or
-                            // destroys the acquired desktop surface mid-copy during a mode switch!
-                            self.context.Flush();
                         }
                         self.has_frame = true;
 
@@ -2061,9 +3201,22 @@ impl DxgiCapturer {
 
                     match copy_result {
                         Ok(true) => {
+                            self.consecutive_clean_frames =
+                                self.consecutive_clean_frames.saturating_add(1);
                             self.maybe_exit_storm();
+                            // If DXGI reported Visible==false or no shape (common in CS2 fullscreen),
+                            // poll Win32 GetCursorInfo so the cursor still composites cleanly!
+                            let _ = self.pointer.poll_win32_fallback(
+                                &self.device,
+                                &self.context,
+                                self.output_rect,
+                                self.width,
+                                self.height,
+                            );
+                            let cursor = self.pointer.overlay(self.width, self.height);
                             return Ok(CaptureOutcome::NewFrame {
                                 texture: &self.frame_texture,
+                                cursor,
                                 cursor_only_skipped,
                             });
                         }
@@ -2084,7 +3237,28 @@ impl DxgiCapturer {
                     }
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    self.consecutive_clean_frames =
+                        self.consecutive_clean_frames.saturating_add(1);
                     self.maybe_exit_storm();
+                    if self.has_frame
+                        && self.pointer.poll_win32_fallback(
+                            &self.device,
+                            &self.context,
+                            self.output_rect,
+                            self.width,
+                            self.height,
+                        )
+                    {
+                        cursor_changed_any = true;
+                    }
+                    if cursor_changed_any && self.has_frame {
+                        let cursor = self.pointer.overlay(self.width, self.height);
+                        return Ok(CaptureOutcome::NewFrame {
+                            texture: &self.frame_texture,
+                            cursor,
+                            cursor_only_skipped,
+                        });
+                    }
                     if cursor_only_skipped > 0 {
                         return Ok(CaptureOutcome::CursorOnly {
                             cached: self.has_frame.then_some(&self.frame_texture),
@@ -2113,6 +3287,14 @@ impl DxgiCapturer {
             }
         }
 
+        if cursor_changed_any && self.has_frame {
+            let cursor = self.pointer.overlay(self.width, self.height);
+            return Ok(CaptureOutcome::NewFrame {
+                texture: &self.frame_texture,
+                cursor,
+                cursor_only_skipped,
+            });
+        }
         Ok(CaptureOutcome::CursorOnly {
             cached: self.has_frame.then_some(&self.frame_texture),
             cursor_only_skipped,
@@ -2121,6 +3303,9 @@ impl DxgiCapturer {
 
     fn invalidate_duplication(&mut self, code: windows::core::HRESULT, reason: &'static str) {
         let now = Instant::now();
+        let rapid_repeat = self
+            .last_access_lost
+            .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(500));
         self.last_access_lost = Some(now);
         self.access_lost_events = self.access_lost_events.saturating_add(1);
         self.last_error_code = code.0 as u32;
@@ -2148,7 +3333,7 @@ impl DxgiCapturer {
                     prev_width = self.width,
                     prev_height = self.height,
                     prev_format = self.format.0,
-                    "Entering DXGI_ERROR_ACCESS_LOST storm (>= {} events in 5s); scheduling safe WGC fallback",
+                    "Entering DXGI_ERROR_ACCESS_LOST storm (>= {} events in 5s); applying safe DXGI backoff before considering WGC fallback",
                     ACCESS_LOST_STORM_THRESHOLD
                 );
             } else {
@@ -2193,16 +3378,22 @@ impl DxgiCapturer {
             self.storm_suppressed_events = self.storm_suppressed_events.saturating_add(1);
         }
 
-        // Drop stale duplication cleanly and flush queued CopyResource commands (without ClearState)
-        // before applying the settle backoff (200-300 ms) so we never tight-loop mid-Alt-Tab.
+        // Drop stale duplication cleanly and flush queued CopyResource commands (without ClearState).
+        // Unified across all GPUs: fast retry on isolated mode switches and 65 ms backoff on rapid repeats.
         self.duplication = None;
+        self.pointer.reset_after_duplication_loss();
         unsafe {
             self.context.Flush();
         }
         self.has_frame = false;
+        self.consecutive_clean_frames = 0;
         self.reinit_attempts = 0;
         self.awaiting_first_frame_after_reinit = true;
-        self.last_reinit_attempt = Some(now);
+        self.last_reinit_attempt = if self.in_access_lost_storm || rapid_repeat {
+            Some(now)
+        } else {
+            None
+        };
     }
 
     fn try_reinitialize_nonblocking(&mut self) -> bool {
@@ -2243,10 +3434,11 @@ impl DxgiCapturer {
             allow_monitor_fallback,
             self.in_access_lost_storm,
         ) {
-            Ok((duplication, new_w, new_h, new_fmt, output_name)) => {
+            Ok((duplication, new_w, new_h, new_fmt, output_name, output_rect)) => {
                 if self.preferred_output_name.is_none() || allow_monitor_fallback {
                     self.preferred_output_name = Some(output_name);
                 }
+                self.output_rect = output_rect;
                 if new_w < 2 || new_h < 2 {
                     warn!(new_w, new_h, "DXGI duplication reported invalid 0x0/tiny surface size; deferring reinit");
                     return false;
@@ -2346,7 +3538,7 @@ impl DxgiCapturer {
         preferred_output_name: Option<&str>,
         allow_fallback_to_other: bool,
         quiet_log: bool,
-    ) -> Result<(IDXGIOutputDuplication, u32, u32, DXGI_FORMAT, String)> {
+    ) -> Result<(IDXGIOutputDuplication, u32, u32, DXGI_FORMAT, String, RECT)> {
         // NOTE: Do NOT call `OpenInputDesktop` + `SetThreadDesktop` here! Calling
         // `SetThreadDesktop` on a thread that owns WinRT (`RoInitialize`) / COM MTA / D3D11
         // interfaces violates Win32 thread-desktop affinity during fullscreen mode switches and
@@ -2361,7 +3553,7 @@ impl DxgiCapturer {
                 .context("IDXGIDevice::GetAdapter failed")?
         };
 
-        let mut candidates: Vec<(IDXGIOutput, u32, u32, String, bool)> = Vec::new();
+        let mut candidates: Vec<(IDXGIOutput, u32, u32, String, bool, RECT)> = Vec::new();
 
         for idx in 0.. {
             let output = match unsafe { adapter.EnumOutputs(idx) } {
@@ -2383,13 +3575,13 @@ impl DxgiCapturer {
 
             if attached && width > 0 && height > 0 {
                 let is_primary = rect.left == 0 && rect.top == 0;
-                candidates.push((output, width, height, name, is_primary));
+                candidates.push((output, width, height, name, is_primary, rect));
             }
         }
 
         let summary: Vec<(&str, bool)> = candidates
             .iter()
-            .map(|(_, _, _, name, is_primary)| (name.as_str(), *is_primary))
+            .map(|(_, _, _, name, is_primary, _)| (name.as_str(), *is_primary))
             .collect();
         let chosen_idx = select_dxgi_output_index(
             &summary,
@@ -2406,29 +3598,45 @@ impl DxgiCapturer {
             }
         })?;
 
-        let (output, coord_w, coord_h, name, _) = candidates.swap_remove(chosen_idx);
+        let (output, coord_w, coord_h, name, _, output_rect) = candidates.swap_remove(chosen_idx);
 
-        // Prefer standard `IDXGIOutput1::DuplicateOutput` (strictly stable `B8G8R8A8_UNORM`,
-        // avoiding NVIDIA `DuplicateOutput1` format-flip instability on R8G8B8A8/R10G10B10A2
-        // during CS2 4:3 exclusive fullscreen transitions). Only fall back to `DuplicateOutput1`
-        // locked strictly to `B8G8R8A8_UNORM` if `DuplicateOutput` fails.
+        // Universal DXGI duplication strategy for all GPUs (AMD, NVIDIA, Intel):
+        // Always try `IDXGIOutput5::DuplicateOutput1` with `[BGRA8, RGBA8, R10G10B10A2]` so
+        // exclusive fullscreen games (e.g. CS2 4:3 `mode_format=28`) stay natively on DXGI with
+        // live hardware cursor support. On any error (`DXGI_ERROR_UNSUPPORTED`, `E_ACCESSDENIED`,
+        // etc.), automatically fall back to `IDXGIOutput1::DuplicateOutput` (`BGRA8`).
         let output1: IDXGIOutput1 = output
             .cast()
             .context("Failed to cast IDXGIOutput to IDXGIOutput1")?;
-        let duplication = match unsafe { output1.DuplicateOutput(device) } {
-            Ok(dup) => dup,
-            Err(dup_err) => {
-                if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-                    let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
-                    match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
-                        Ok(dup) => dup,
-                        Err(_) => {
-                            return Err(dup_err).context("IDXGIOutput1::DuplicateOutput failed");
-                        }
-                    }
-                } else {
-                    return Err(dup_err).context("IDXGIOutput1::DuplicateOutput failed");
+        let mut used_dup1_multi_fmt = false;
+        let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+            let formats = [
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+            ];
+            match unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
+                Ok(dup) => {
+                    used_dup1_multi_fmt = true;
+                    dup
                 }
+                Err(dup1_err) => {
+                    debug!(
+                        ?dup1_err,
+                        "IDXGIOutput5::DuplicateOutput1 failed; falling back to IDXGIOutput1::DuplicateOutput"
+                    );
+                    unsafe {
+                        output1
+                            .DuplicateOutput(device)
+                            .context("IDXGIOutput1::DuplicateOutput failed")?
+                    }
+                }
+            }
+        } else {
+            unsafe {
+                output1
+                    .DuplicateOutput(device)
+                    .context("IDXGIOutput1::DuplicateOutput failed")?
             }
         };
 
@@ -2444,8 +3652,9 @@ impl DxgiCapturer {
         } else {
             coord_h
         };
-        let format = if dupl_desc.ModeDesc.Format.0 != 0 {
-            dupl_desc.ModeDesc.Format
+        let mode_format = dupl_desc.ModeDesc.Format;
+        let format = if used_dup1_multi_fmt && mode_format.0 != 0 {
+            mode_format
         } else {
             DXGI_FORMAT_B8G8R8A8_UNORM
         };
@@ -2456,6 +3665,7 @@ impl DxgiCapturer {
                 src_width = width,
                 src_height = height,
                 format = format.0,
+                mode_format = mode_format.0,
                 "Selected primary monitor output for DXGI Desktop Duplication"
             );
         } else {
@@ -2464,11 +3674,12 @@ impl DxgiCapturer {
                 src_width = width,
                 src_height = height,
                 format = format.0,
+                mode_format = mode_format.0,
                 "Selected primary monitor output for DXGI Desktop Duplication"
             );
         }
 
-        Ok((duplication, width, height, format, name))
+        Ok((duplication, width, height, format, name, output_rect))
     }
 }
 
@@ -2528,19 +3739,58 @@ fn select_dxgi_output_index(
         .or_else(|| (!outputs.is_empty()).then_some(0))
 }
 
+fn dxgi_reinit_backoff(
+    failed_attempts: u32,
+    in_storm: bool,
+    storm_backoff: Duration,
+) -> Duration {
+    let attempt_backoff = if failed_attempts >= 5 {
+        Duration::from_millis(500)
+    } else {
+        REINIT_BACKOFF
+    };
+    if in_storm {
+        attempt_backoff.max(storm_backoff)
+    } else {
+        attempt_backoff
+    }
+}
+
 fn is_dxgi_ready_for_wgc_fallback(
+    in_storm: bool,
     recent_events: usize,
-    consecutive_reinit_failures: u32,
+    storm_elapsed: Option<Duration>,
+    consecutive_clean_frames: u32,
     immediate_fatal: bool,
     since_last_error: Option<Duration>,
 ) -> bool {
-    let triggered = immediate_fatal
-        || recent_events >= ACCESS_LOST_STORM_THRESHOLD
-        || consecutive_reinit_failures >= REINIT_FAIL_WGC_THRESHOLD;
-    if !triggered {
+    // Universal DXGI hold policy for all GPUs (AMD, NVIDIA, Intel): stay on DXGI across normal
+    // exclusive-fullscreen mode switches and NEVER jump to WGC after DXGI already recovered
+    // (clean frames flowing or latest ACCESS_LOST is stale > 2.5 s ago).
+    if immediate_fatal {
+        return since_last_error
+            .is_some_and(|d| d >= STORM_WGC_SETTLE_DELAY && d <= STORM_WGC_MAX_ERROR_AGE);
+    }
+    if !in_storm
+        || recent_events < ACCESS_LOST_STORM_THRESHOLD
+        || consecutive_clean_frames >= STORM_EXIT_CLEAN_FRAMES
+    {
         return false;
     }
-    since_last_error.is_some_and(|d| d >= STORM_WGC_SETTLE_DELAY)
+    let sustained = storm_elapsed.is_some_and(|d| d >= STORM_WGC_MIN_DURATION);
+    let settled_and_active = since_last_error
+        .is_some_and(|d| d >= STORM_WGC_SETTLE_DELAY && d <= STORM_WGC_MAX_ERROR_AGE);
+    sustained && settled_and_active
+}
+
+fn is_wgc_stalled_for_recovery(
+    since_last_new_frame: Duration,
+    since_last_recovery: Option<Duration>,
+    has_stall_evidence: bool,
+) -> bool {
+    has_stall_evidence
+        && since_last_new_frame >= WGC_STALL_TIMEOUT
+        && since_last_recovery.is_none_or(|d| d >= WGC_STALL_RECOVERY_COOLDOWN)
 }
 
 fn is_access_lost_error(code: windows::core::HRESULT) -> bool {
@@ -2562,46 +3812,128 @@ mod tests {
 
     #[test]
     fn dxgi_storm_does_not_trigger_wgc_on_normal_fullscreen_mode_switch() {
-        // 1-2 isolated ACCESS_LOST events stay on DXGI without unnecessary fallback.
+        // Universal DXGI hold policy for all GPUs (AMD, NVIDIA, Intel):
+        // Normal CS2 fullscreen launch / Alt-Tab produces 3-7 ACCESS_LOST events -> stay on DXGI!
         assert!(!is_dxgi_ready_for_wgc_fallback(
+            true,
+            3,
+            Some(Duration::from_secs(2)),
+            0,
+            false,
+            Some(Duration::from_millis(200)),
+        ));
+        assert!(!is_dxgi_ready_for_wgc_fallback(
+            true,
+            7,
+            Some(Duration::from_secs(5)),
+            0,
+            false,
+            Some(Duration::from_millis(1200)),
+        ));
+        // Even with >= 8 events, do not jump before >= 4s sustained AND >= 1000ms settle.
+        assert!(!is_dxgi_ready_for_wgc_fallback(
+            true,
+            8,
+            Some(Duration::from_secs(5)),
+            0,
+            false,
+            Some(Duration::from_millis(500)),
+        ));
+        assert!(!is_dxgi_ready_for_wgc_fallback(
+            true,
+            8,
+            Some(Duration::from_secs(3)),
+            0,
+            false,
+            Some(Duration::from_millis(1200)),
+        ));
+        // Sustained >= 8 events over >= 4s with active recent error (1.0s..2.5s) and 0 clean frames
+        // DOES permit safe WGC fallback.
+        assert!(is_dxgi_ready_for_wgc_fallback(
+            true,
+            8,
+            Some(Duration::from_secs(4)),
+            0,
+            false,
+            Some(Duration::from_millis(1200)),
+        ));
+        // Fatal error (DEVICE_REMOVED / E_FAIL / UNSUPPORTED) falls back once settled and active.
+        assert!(is_dxgi_ready_for_wgc_fallback(
+            false,
             1,
-            0,
-            false,
-            Some(Duration::from_secs(1)),
-        ));
-        assert!(!is_dxgi_ready_for_wgc_fallback(
-            2,
-            2,
-            false,
-            Some(Duration::from_secs(1)),
-        ));
-        // Even with >= 3 events, wait for the 250 ms settle window so DWM finishes the flip.
-        assert!(!is_dxgi_ready_for_wgc_fallback(
-            3,
-            0,
-            false,
-            Some(Duration::from_millis(80)),
-        ));
-        // >= 3 ACCESS_LOST events in 5s after 250 ms settle triggers safe WGC fallback.
-        assert!(is_dxgi_ready_for_wgc_fallback(
-            3,
-            0,
-            false,
-            Some(Duration::from_millis(300)),
-        ));
-        // >= 3 consecutive DuplicateOutput failures triggers safe WGC fallback.
-        assert!(is_dxgi_ready_for_wgc_fallback(
-            0,
-            3,
-            false,
-            Some(Duration::from_millis(300)),
-        ));
-        // Fatal E_FAIL / DEVICE_RESET triggers WGC fallback once settled.
-        assert!(is_dxgi_ready_for_wgc_fallback(
-            1,
+            None,
             0,
             true,
-            Some(Duration::from_millis(300)),
+            Some(Duration::from_millis(1200)),
+        ));
+    }
+
+    #[test]
+    fn dxgi_storm_does_not_fallback_to_wgc_after_recovery_clean_window() {
+        // 8 ACCESS_LOST events during fullscreen mode switches, followed by 3.5 s of clean capture
+        // -> MUST NOT fall back to WGC (neither by stale error age nor when clean frames flow).
+        assert!(!is_dxgi_ready_for_wgc_fallback(
+            true,
+            8,
+            Some(Duration::from_millis(4005)),
+            0,
+            false,
+            Some(Duration::from_millis(3500)),
+        ));
+        assert!(!is_dxgi_ready_for_wgc_fallback(
+            true,
+            9,
+            Some(Duration::from_secs(4)),
+            STORM_EXIT_CLEAN_FRAMES,
+            false,
+            Some(Duration::from_millis(1200)),
+        ));
+    }
+
+    #[test]
+    fn dxgi_reinit_backoff_escalates_on_failed_duplicate_output_attempts() {
+        let storm = Duration::from_millis(350);
+        assert_eq!(dxgi_reinit_backoff(0, false, storm), Duration::from_millis(65));
+        assert_eq!(dxgi_reinit_backoff(1, false, storm), Duration::from_millis(65));
+        assert_eq!(dxgi_reinit_backoff(4, false, storm), Duration::from_millis(65));
+        assert_eq!(dxgi_reinit_backoff(5, false, storm), Duration::from_millis(500));
+        // During storm, never retry faster than `storm_backoff`.
+        assert_eq!(dxgi_reinit_backoff(0, true, storm), storm);
+        assert_eq!(dxgi_reinit_backoff(1, true, storm), storm);
+        assert_eq!(dxgi_reinit_backoff(5, true, storm), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn wgc_stall_watchdog_triggers_after_timeout_and_respects_cooldown() {
+        // Below 5 s without a new frame -> never trigger recovery.
+        assert!(!is_wgc_stalled_for_recovery(
+            Duration::from_millis(4999),
+            None,
+            true,
+        ));
+        // Completely static desktop (`has_stall_evidence == false`) -> never churn WGC!
+        assert!(!is_wgc_stalled_for_recovery(
+            Duration::from_secs(60),
+            None,
+            false,
+        ));
+        // At/above 5 s without a new frame with real stall evidence and no recent recovery -> trigger.
+        assert!(is_wgc_stalled_for_recovery(
+            Duration::from_secs(5),
+            None,
+            true,
+        ));
+        // Inside 15 s cooldown after a recovery attempt -> stay quiet (no loop / log spam).
+        assert!(!is_wgc_stalled_for_recovery(
+            Duration::from_secs(12),
+            Some(Duration::from_secs(14)),
+            true,
+        ));
+        // Once 15 s cooldown elapses and still stalled with activity -> allow next recovery.
+        assert!(is_wgc_stalled_for_recovery(
+            Duration::from_secs(20),
+            Some(Duration::from_secs(15)),
+            true,
         ));
     }
 
@@ -2642,5 +3974,84 @@ mod tests {
     fn enum_windows_proc_rejects_null_lparam_without_ub() {
         let res = unsafe { enum_windows_proc(HWND::default(), LPARAM(0)) };
         assert_eq!(res, BOOL(0));
+    }
+
+    #[test]
+    fn dxgi_pointer_shape_decoder_handles_monochrome_color_and_masked_color() {
+        let mut out = Vec::new();
+
+        // 1. MONOCHROME (width=4, height=4 => 4x2 visible cursor; 1 byte/row pitch):
+        let mono_raw = [0b0011_0000u8, 0b1111_0000, 0b0101_0000, 0b0000_0000];
+        let (dw, dh) = decode_dxgi_pointer_shape_to_bgra(
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+            4,
+            4,
+            1,
+            &mono_raw,
+            &mut out,
+        )
+        .expect("monochrome decode");
+        assert_eq!((dw, dh), (4, 2));
+        assert_eq!(&out[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&out[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&out[12..16], &[255, 255, 255, 255]);
+
+        // 2. COLOR (2x1 BGRA with alpha)
+        let color_raw = [10u8, 20, 30, 128, 40, 50, 60, 255];
+        let (dw, dh) = decode_dxgi_pointer_shape_to_bgra(
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+            2,
+            1,
+            8,
+            &color_raw,
+            &mut out,
+        )
+        .expect("color decode");
+        assert_eq!((dw, dh), (2, 1));
+        assert_eq!(out, color_raw);
+
+        // 3. MASKED_COLOR (alpha==0 -> opaque; alpha==0xFF & RGB==0 -> transparent; alpha==0xFF & RGB!=0 -> opaque)
+        let masked_raw = [
+            10u8, 20, 30, 0x00,
+            0, 0, 0, 0xFF,
+            200, 210, 220, 0xFF,
+        ];
+        let (dw, dh) = decode_dxgi_pointer_shape_to_bgra(
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32,
+            3,
+            1,
+            12,
+            &masked_raw,
+            &mut out,
+        )
+        .expect("masked color decode");
+        assert_eq!((dw, dh), (3, 1));
+        assert_eq!(&out[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&out[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&out[8..12], &[200, 210, 220, 255]);
+
+        // 4. Short / invalid buffers must return None safely (no panic)
+        assert!(
+            decode_dxgi_pointer_shape_to_bgra(
+                DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+                32,
+                32,
+                128,
+                &[0u8; 16],
+                &mut out,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn win32_cursor_pos_maps_and_scales_relative_to_monitor_rect() {
+        let mon_1080 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(map_win32_cursor_pos(100, 200, 5, 10, mon_1080, 1920, 1080), Some((95, 190)));
+        // 1920x1080 desktop rect mapped onto 1280x960 capture surface
+        assert_eq!(map_win32_cursor_pos(960, 540, 0, 0, mon_1080, 1280, 960), Some((640, 480)));
+        // Cursor on secondary monitor to the right -> None
+        assert_eq!(map_win32_cursor_pos(2100, 500, 0, 0, mon_1080, 1920, 1080), None);
     }
 }

@@ -20,8 +20,8 @@ pub use audio_capture::{
 };
 #[cfg(target_os = "windows")]
 pub use capture::{
-    CaptureOutcome, DesktopCapturer, WindowInfo, enumerate_windows, extract_exe_from_window_query,
-    find_matching_window, resolve_window_target_pid,
+    CaptureOutcome, CursorOverlay, DesktopCapturer, WindowInfo, enumerate_windows,
+    extract_exe_from_window_query, find_matching_window, resolve_window_target_pid,
 };
 #[cfg(target_os = "windows")]
 pub use converter::{GpuConverter, SendTexture2D};

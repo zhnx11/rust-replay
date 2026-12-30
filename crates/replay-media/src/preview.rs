@@ -2473,12 +2473,26 @@ impl ThumbnailService {
                             on_ready();
                         }
                         Err(err) => {
-                            warn!(
-                                path = %job.path.display(),
-                                error = %err,
-                                elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
-                                "Failed to generate clip thumbnail"
-                            );
+                            let err_text = format!("{err:#}");
+                            let is_unsupported_fmt = err_text.contains("MFVideoFormat_RGB32")
+                                || err_text.contains("0xC00D5212")
+                                || err_text.contains("0xC00D36B4")
+                                || err_text.contains("0xC00D36B9");
+                            if is_unsupported_fmt {
+                                debug!(
+                                    path = %job.path.display(),
+                                    error = %err_text,
+                                    elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+                                    "Skipped clip thumbnail (unsupported Media Foundation decoder / RGB32 format)"
+                                );
+                            } else {
+                                warn!(
+                                    path = %job.path.display(),
+                                    error = %err,
+                                    elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+                                    "Failed to generate clip thumbnail"
+                                );
+                            }
                             let _ = ready_tx.send(ThumbOutcome::Failed(job.path));
                             on_ready();
                         }
@@ -2763,7 +2777,7 @@ enum PreviewCmd {
 
 enum PreviewAudioCmd {
     Pause,
-    Seek { secs: f64, playing: bool },
+    Seek { secs: f64, playing: bool, speed: f32 },
     Stop,
 }
 
@@ -2798,13 +2812,13 @@ impl SharedPreviewState {
         if age > 0.25 {
             return None;
         }
-        Some((self.audio_heard_pts + age).max(0.0))
+        Some((self.audio_heard_pts + age * (self.playback_speed as f64)).max(0.0))
     }
 }
 
 #[inline]
 fn speed_allows_audio(speed: f32) -> bool {
-    (speed - 1.0).abs() < 0.01
+    speed.is_finite() && (0.25..=4.0).contains(&speed)
 }
 
 /// On-demand background video + WASAPI audio preview player backed by native Windows Media
@@ -3509,7 +3523,8 @@ fn read_next_sync_player_frame(
 }
 
 const SEEK_FRAME_TOLERANCE_SECS: f64 = 0.012;
-const MAX_SEEK_SKIP_FRAMES: usize = 240;
+const MAX_SEEK_SKIP_FRAMES: usize = 360;
+const MAX_SEEK_WALL_TIME: Duration = Duration::from_millis(450);
 
 #[inline]
 fn seek_frame_reached_target(sample_pts: f64, target_secs: f64, decoded_count: usize) -> bool {
@@ -3521,7 +3536,8 @@ fn seek_frame_reached_target(sample_pts: f64, target_secs: f64, decoded_count: u
 /// Performs frame-accurate seeking after `IMFSourceReader::SetCurrentPosition` (which jumps to the
 /// nearest preceding keyframe): decodes and drops intermediate raw `IMFSample`s WITHOUT running
 /// GPU/CPU pixel conversion until `sample_pts >= target_secs - SEEK_FRAME_TOLERANCE_SECS` (capped
-/// at `MAX_SEEK_SKIP_FRAMES` so corrupted files can never hang), then converts ONLY the landed frame.
+/// by `MAX_SEEK_SKIP_FRAMES` and `MAX_SEEK_WALL_TIME` so sparse-GOP clips seek accurately while
+/// corrupted files can never hang), then converts ONLY the landed frame.
 #[allow(clippy::too_many_arguments)]
 fn read_accurate_seek_frame(
     opened: &mut OpenedReader,
@@ -3535,7 +3551,7 @@ fn read_accurate_seek_frame(
 ) -> Result<SyncPlayerFrameOutcome> {
     let mut last_sample: Option<(IMFSample, f64)> = None;
     let mut decoded_count = 0usize;
-    let mut first_pts: Option<f64> = None;
+    let seek_started = Instant::now();
 
     while decoded_count < MAX_SEEK_SKIP_FRAMES {
         if decoded_count.is_multiple_of(16) && stop_flag.load(Ordering::Relaxed) {
@@ -3544,9 +3560,8 @@ fn read_accurate_seek_frame(
         match read_next_raw_sample(opened)? {
             RawSampleOutcome::Sample { sample, pts_secs } => {
                 decoded_count += 1;
-                let start_pts = *first_pts.get_or_insert(pts_secs);
                 let reached = seek_frame_reached_target(pts_secs, target_secs, decoded_count)
-                    || (pts_secs - start_pts) >= 4.0;
+                    || seek_started.elapsed() >= MAX_SEEK_WALL_TIME;
                 last_sample = Some((sample, pts_secs));
                 if reached {
                     break;
@@ -3831,6 +3846,7 @@ fn run_preview_thread(
             let _ = audio_tx.send(PreviewAudioCmd::Seek {
                 secs: pts_secs,
                 playing: true,
+                speed: clock.speed,
             });
             enqueue_preview_payload(
                 &shared,
@@ -4001,6 +4017,7 @@ fn run_preview_thread(
                     let _ = audio_tx.send(PreviewAudioCmd::Seek {
                         secs: clamped,
                         playing: true,
+                        speed: clock.speed,
                     });
                 }
             } else if let Ok(SyncPlayerFrameOutcome::Frame {
@@ -4035,6 +4052,7 @@ fn run_preview_thread(
                     let _ = audio_tx.send(PreviewAudioCmd::Seek {
                         secs: pts_secs,
                         playing: true,
+                        speed: clock.speed,
                     });
                 }
                 enqueue_preview_payload(
@@ -4050,6 +4068,7 @@ fn run_preview_thread(
                 let _ = audio_tx.send(PreviewAudioCmd::Seek {
                     secs: clamped,
                     playing: true,
+                    speed: clock.speed,
                 });
             }
             continue;
@@ -4067,10 +4086,11 @@ fn run_preview_thread(
             if !playing || is_scrubbing || !speed_allows_audio(clock.speed) {
                 let _ = audio_tx.send(PreviewAudioCmd::Pause);
             } else {
-                // Always seek audio to exact current video clock on Resume or Speed -> 1.0x!
+                // Seek audio cleanly to exact current video clock on Resume or Speed change.
                 let _ = audio_tx.send(PreviewAudioCmd::Seek {
                     secs: clock.current_pos(true),
                     playing: true,
+                    speed: clock.speed,
                 });
             }
             on_state();
@@ -4216,6 +4236,7 @@ fn run_preview_thread(
                                 let _ = audio_tx.send(PreviewAudioCmd::Seek {
                                     secs: pts_secs,
                                     playing: true,
+                                    speed: clock.speed,
                                 });
                             }
                             enqueue_preview_payload(
@@ -4231,6 +4252,7 @@ fn run_preview_thread(
                             let _ = audio_tx.send(PreviewAudioCmd::Seek {
                                 secs: clamped,
                                 playing: true,
+                                speed: clock.speed,
                             });
                         }
                     } else if playing != prev_p || sc {
@@ -4248,6 +4270,7 @@ fn run_preview_thread(
                             let _ = audio_tx.send(PreviewAudioCmd::Seek {
                                 secs: clock.current_pos(true),
                                 playing: true,
+                                speed: clock.speed,
                             });
                         }
                         on_state();
@@ -4452,6 +4475,12 @@ fn run_preview_thread(
                             clock.sync_to_shared(&shared, true, false);
                             if !speed_allows_audio(clock.speed) {
                                 let _ = audio_tx.send(PreviewAudioCmd::Pause);
+                            } else {
+                                let _ = audio_tx.send(PreviewAudioCmd::Seek {
+                                    secs: clock.current_pos(true),
+                                    playing: true,
+                                    speed: clock.speed,
+                                });
                             }
                             on_state();
                         }
@@ -4511,6 +4540,7 @@ fn run_preview_thread(
                             let _ = audio_tx.send(PreviewAudioCmd::Seek {
                                 secs: pts_secs,
                                 playing: true,
+                                speed: clock.speed,
                             });
                         }
                         enqueue_preview_payload(
@@ -4526,6 +4556,7 @@ fn run_preview_thread(
                         let _ = audio_tx.send(PreviewAudioCmd::Seek {
                             secs: clamped,
                             playing: true,
+                            speed: clock.speed,
                         });
                     }
                     continue;
@@ -4773,6 +4804,332 @@ fn compute_audio_trim_action(
 
 const AUDIO_SEEK_FADE_IN_FRAMES: usize = 192; // 4 ms @ 48 kHz prevents pop/click after seek
 
+// ---------------------------------------------------------------------------
+// Pitch-preserving Stereo WSOLA Time-Stretcher (48 kHz, 50% COLA Hann OLA)
+// ---------------------------------------------------------------------------
+
+const WSOLA_WIN_FRAMES: usize = 1920; // 40 ms @ 48 kHz
+const WSOLA_HOP_FRAMES: usize = WSOLA_WIN_FRAMES / 2; // 20 ms synthesis hop (exact 50% COLA)
+const WSOLA_SEARCH_FRAMES: usize = 480; // ±10 ms pitch-period search tolerance (down to 50 Hz)
+const WSOLA_COARSE_STEP: usize = 4;
+
+struct WsolaStage {
+    tempo: f64,
+    channels: usize,
+    hann: Vec<f32>,
+    in_buf: Vec<f32>,
+    overlap: Vec<f32>,
+    natural_ref: Vec<f32>,
+    in_pos: f64,
+    primed: bool,
+}
+
+impl WsolaStage {
+    fn new(tempo: f64, channels: usize) -> Self {
+        let mut hann = Vec::with_capacity(WSOLA_WIN_FRAMES);
+        let inv_n = (2.0 * std::f64::consts::PI) / (WSOLA_WIN_FRAMES as f64);
+        for i in 0..WSOLA_WIN_FRAMES {
+            // Periodic Hann: w[i] + w[i + N/2] == 1.0 exactly (0 dB COLA ripple).
+            let w = 0.5 * (1.0 - (inv_n * (i as f64)).cos());
+            hann.push(w as f32);
+        }
+        Self {
+            tempo: tempo.clamp(0.5, 2.0),
+            channels,
+            hann,
+            in_buf: Vec::with_capacity((WSOLA_WIN_FRAMES + WSOLA_SEARCH_FRAMES * 2) * channels * 2),
+            overlap: vec![0.0; WSOLA_HOP_FRAMES * channels],
+            natural_ref: vec![0.0; WSOLA_HOP_FRAMES * channels],
+            in_pos: 0.0,
+            primed: false,
+        }
+    }
+
+    fn reset(&mut self, tempo: f64) {
+        self.tempo = tempo.clamp(0.5, 2.0);
+        self.in_buf.clear();
+        self.overlap.fill(0.0);
+        self.natural_ref.fill(0.0);
+        self.in_pos = 0.0;
+        self.primed = false;
+    }
+
+    fn push_and_process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        self.in_buf.extend_from_slice(input);
+        let ch = self.channels;
+        let win = WSOLA_WIN_FRAMES;
+        let hop = WSOLA_HOP_FRAMES;
+        let search = WSOLA_SEARCH_FRAMES;
+
+        loop {
+            let avail_frames = self.in_buf.len() / ch;
+            if !self.primed {
+                if avail_frames < win {
+                    break;
+                }
+                // Prime first half-window directly without pitch-search distortion.
+                out.reserve(hop * ch);
+                for i in 0..hop {
+                    for c in 0..ch {
+                        out.push(self.in_buf[i * ch + c]);
+                    }
+                }
+                for i in 0..hop {
+                    let w_tail = self.hann[hop + i];
+                    for c in 0..ch {
+                        let s = self.in_buf[(hop + i) * ch + c];
+                        self.overlap[i * ch + c] = s * w_tail;
+                        self.natural_ref[i * ch + c] = s;
+                    }
+                }
+                self.in_pos = (hop as f64) * self.tempo;
+                self.primed = true;
+                continue;
+            }
+
+            let nom = self.in_pos.round() as isize;
+            let max_cand = (nom + search as isize).max(0) as usize;
+            if max_cand + win > avail_frames {
+                break;
+            }
+
+            let min_cand = (nom - search as isize).max(0) as usize;
+            let cand_start = self.find_best_alignment(min_cand, max_cand);
+
+            out.reserve(hop * ch);
+            for i in 0..hop {
+                let w_head = self.hann[i];
+                let w_tail = self.hann[hop + i];
+                let src_head = (cand_start + i) * ch;
+                let src_tail = (cand_start + hop + i) * ch;
+                let ov_idx = i * ch;
+                for c in 0..ch {
+                    let blended = self.overlap[ov_idx + c] + self.in_buf[src_head + c] * w_head;
+                    out.push(blended);
+                    let tail_s = self.in_buf[src_tail + c];
+                    self.overlap[ov_idx + c] = tail_s * w_tail;
+                    self.natural_ref[ov_idx + c] = tail_s;
+                }
+            }
+
+            self.in_pos += (hop as f64) * self.tempo;
+
+            // Trim consumed prefix cleanly while keeping `search` frames of lookbehind.
+            let keep_from = (self.in_pos.floor() as isize - search as isize).max(0) as usize;
+            if keep_from >= hop {
+                self.in_buf.drain(0..keep_from * ch);
+                self.in_pos -= keep_from as f64;
+            }
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<f32>) {
+        let ch = self.channels;
+        let hop = WSOLA_HOP_FRAMES;
+        if self.primed {
+            out.extend_from_slice(&self.overlap);
+            self.overlap.fill(0.0);
+        } else if !self.in_buf.is_empty() {
+            // Very short clip shorter than one 40 ms window: emit remaining samples cleanly.
+            let rem_frames = (self.in_buf.len() / ch).min(hop);
+            out.extend_from_slice(&self.in_buf[..rem_frames * ch]);
+        }
+        self.in_buf.clear();
+        self.natural_ref.fill(0.0);
+        self.in_pos = 0.0;
+        self.primed = false;
+    }
+
+    fn find_best_alignment(&self, min_cand: usize, max_cand: usize) -> usize {
+        if min_cand >= max_cand {
+            return min_cand;
+        }
+        let ch = self.channels;
+        let hop = WSOLA_HOP_FRAMES;
+
+        let mut ref_energy = 0.0f32;
+        let mut i = 0usize;
+        while i < hop {
+            let r = self.mono_ref(i, ch);
+            ref_energy += r * r;
+            i += 2;
+        }
+        if ref_energy < 1e-8 {
+            return (min_cand + max_cand) / 2;
+        }
+
+        let score = |cand: usize, stride: usize| -> f32 {
+            let mut dot = 0.0f32;
+            let mut cand_e = 0.0f32;
+            let mut j = 0usize;
+            while j < hop {
+                let r = self.mono_ref(j, ch);
+                let x = self.mono_in(cand + j, ch);
+                dot += r * x;
+                cand_e += x * x;
+                j += stride;
+            }
+            dot / (cand_e * ref_energy + 1e-12).sqrt()
+        };
+
+        // Coarse scan (step 4) followed by fine scan (±4) around the coarse peak.
+        let mut best_pos = min_cand;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut pos = min_cand;
+        while pos <= max_cand {
+            let s = score(pos, 4);
+            if s > best_score {
+                best_score = s;
+                best_pos = pos;
+            }
+            pos = pos.saturating_add(WSOLA_COARSE_STEP);
+        }
+
+        let fine_lo = best_pos.saturating_sub(WSOLA_COARSE_STEP).max(min_cand);
+        let fine_hi = best_pos.saturating_add(WSOLA_COARSE_STEP).min(max_cand);
+        let mut fine_best = best_pos;
+        let mut fine_score = f32::NEG_INFINITY;
+        for cand in fine_lo..=fine_hi {
+            let s = score(cand, 2);
+            if s > fine_score {
+                fine_score = s;
+                fine_best = cand;
+            }
+        }
+        fine_best
+    }
+
+    #[inline]
+    fn mono_ref(&self, frame: usize, ch: usize) -> f32 {
+        let base = frame * ch;
+        if ch >= 2 {
+            self.natural_ref[base] + self.natural_ref[base + 1]
+        } else {
+            self.natural_ref[base]
+        }
+    }
+
+    #[inline]
+    fn mono_in(&self, frame: usize, ch: usize) -> f32 {
+        let base = frame * ch;
+        if ch >= 2 {
+            self.in_buf[base] + self.in_buf[base + 1]
+        } else {
+            self.in_buf[base]
+        }
+    }
+}
+
+/// Pitch-preserving stereo time-stretcher with bit-exact bypass at `1.0x` and automatic 2-stage
+/// chaining (`sqrt(speed)` per stage) for extreme speeds (`< 0.5x` such as `0.25x`, or `> 2.0x`)
+/// so voices stay natural without echo/metallic artifacts.
+struct WsolaTimeStretcher {
+    speed: f32,
+    channels: usize,
+    stages: Vec<WsolaStage>,
+    scratch_a: Vec<f32>,
+    scratch_b: Vec<f32>,
+}
+
+impl WsolaTimeStretcher {
+    fn new(speed: f32, channels: usize) -> Self {
+        let mut this = Self {
+            speed: 1.0,
+            channels,
+            stages: Vec::new(),
+            scratch_a: Vec::with_capacity(WSOLA_WIN_FRAMES * channels * 2),
+            scratch_b: Vec::with_capacity(WSOLA_WIN_FRAMES * channels * 2),
+        };
+        this.reset_speed(speed);
+        this
+    }
+
+    #[inline]
+    fn is_bypass(&self) -> bool {
+        (self.speed - 1.0).abs() < 0.005
+    }
+
+    fn reset_speed(&mut self, speed: f32) {
+        let clamped = speed.clamp(0.25, 4.0);
+        self.speed = clamped;
+        self.scratch_a.clear();
+        self.scratch_b.clear();
+        if self.is_bypass() {
+            self.stages.clear();
+            return;
+        }
+        let s64 = clamped as f64;
+        if !(0.5..=2.0).contains(&s64) {
+            // Two cascaded stages (`sqrt(speed)` each, e.g. 0.5x -> 0.5x for 0.25x or 1.73x -> 1.73x for 3.0x).
+            let per_stage = s64.sqrt();
+            if self.stages.len() == 2 {
+                self.stages[0].reset(per_stage);
+                self.stages[1].reset(per_stage);
+            } else {
+                self.stages = vec![
+                    WsolaStage::new(per_stage, self.channels),
+                    WsolaStage::new(per_stage, self.channels),
+                ];
+            }
+        } else if self.stages.len() == 1 {
+            self.stages[0].reset(s64);
+        } else {
+            self.stages = vec![WsolaStage::new(s64, self.channels)];
+        }
+    }
+
+    fn process_deque(&mut self, raw_in: &mut VecDeque<f32>, out_queue: &mut VecDeque<f32>) {
+        if raw_in.is_empty() {
+            return;
+        }
+        if self.is_bypass() {
+            out_queue.extend(raw_in.drain(..));
+            return;
+        }
+        self.scratch_a.clear();
+        self.scratch_a.extend(raw_in.drain(..));
+        match self.stages.len() {
+            1 => {
+                self.scratch_b.clear();
+                self.stages[0].push_and_process(&self.scratch_a, &mut self.scratch_b);
+                out_queue.extend(self.scratch_b.drain(..));
+            }
+            2 => {
+                self.scratch_b.clear();
+                self.stages[0].push_and_process(&self.scratch_a, &mut self.scratch_b);
+                self.scratch_a.clear();
+                self.stages[1].push_and_process(&self.scratch_b, &mut self.scratch_a);
+                out_queue.extend(self.scratch_a.drain(..));
+            }
+            _ => {
+                out_queue.extend(self.scratch_a.drain(..));
+            }
+        }
+    }
+
+    fn flush_to_deque(&mut self, out_queue: &mut VecDeque<f32>) {
+        if self.is_bypass() {
+            return;
+        }
+        match self.stages.len() {
+            1 => {
+                self.scratch_b.clear();
+                self.stages[0].flush(&mut self.scratch_b);
+                out_queue.extend(self.scratch_b.drain(..));
+            }
+            2 => {
+                self.scratch_b.clear();
+                self.stages[0].flush(&mut self.scratch_b);
+                self.scratch_a.clear();
+                self.stages[1].push_and_process(&self.scratch_b, &mut self.scratch_a);
+                self.stages[1].flush(&mut self.scratch_a);
+                out_queue.extend(self.scratch_a.drain(..));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_preview_audio_thread(
     path: PathBuf,
@@ -4811,13 +5168,20 @@ fn run_preview_audio_thread(
     }
     on_state();
 
-    // Start paused until the video thread decodes frame 0 and sends `Seek { secs: frame0.pts, playing: true }`
+    // Start paused until the video thread decodes frame 0 and sends `Seek { secs: frame0.pts, playing: true, speed }`
     // so both tracks launch from the exact same timestamp with zero initial A/V offset!
     let mut playing = false;
     let mut eof = false;
+    let mut stretcher_flushed = false;
     let mut wasapi_started = false;
+    let mut audio_speed: f32 = 1.0;
+    let channels = PREVIEW_AUDIO_CHANNELS as usize;
+    let sample_rate_f64 = PREVIEW_AUDIO_RATE as f64;
+    let mut raw_pcm_queue: VecDeque<f32> =
+        VecDeque::with_capacity((PREVIEW_AUDIO_RATE as usize) * channels / 2);
     let mut pcm_queue: VecDeque<f32> =
-        VecDeque::with_capacity((PREVIEW_AUDIO_RATE as usize) * (PREVIEW_AUDIO_CHANNELS as usize));
+        VecDeque::with_capacity((PREVIEW_AUDIO_RATE as usize) * channels);
+    let mut stretcher = WsolaTimeStretcher::new(1.0, channels);
     let mut queue_head_pts: Option<f64> = None;
     let mut last_submitted_end_pts: f64 = 0.0;
     let mut seek_trim_target: Option<f64> = None;
@@ -4827,17 +5191,18 @@ fn run_preview_audio_thread(
     let mut smoothed_heard_pts: Option<(f64, Instant)> = None;
     let mut last_underrun_warn: Option<Instant> = None;
 
-    let channels = PREVIEW_AUDIO_CHANNELS as usize;
-    let sample_rate_f64 = PREVIEW_AUDIO_RATE as f64;
-
     while !stop_flag.load(Ordering::SeqCst) {
         let mut stop_now = false;
         let handle = |cmd: PreviewAudioCmd,
                       stop_now: &mut bool,
                       playing: &mut bool,
                       eof: &mut bool,
+                      stretcher_flushed: &mut bool,
                       wasapi_started: &mut bool,
+                      audio_speed: &mut f32,
+                      raw_pcm_queue: &mut VecDeque<f32>,
                       pcm_queue: &mut VecDeque<f32>,
+                      stretcher: &mut WsolaTimeStretcher,
                       queue_head_pts: &mut Option<f64>,
                       last_submitted_end_pts: &mut f64,
                       seek_trim_target: &mut Option<f64>,
@@ -4850,13 +5215,21 @@ fn run_preview_audio_thread(
                 *seek_trim_target = None;
                 *fade_in_remaining = 0;
                 *smoothed_heard_pts = None;
+                *stretcher_flushed = false;
+                raw_pcm_queue.clear();
+                stretcher.reset_speed(*audio_speed);
                 stop_and_reset_wasapi(&audio_client, wasapi_started, pcm_queue, &shared);
             }
             PreviewAudioCmd::Seek {
                 secs,
                 playing: want_play,
+                speed,
             } => {
                 stop_and_reset_wasapi(&audio_client, wasapi_started, pcm_queue, &shared);
+                raw_pcm_queue.clear();
+                let clamped_speed = speed.clamp(0.25, 4.0);
+                *audio_speed = clamped_speed;
+                stretcher.reset_speed(clamped_speed);
                 let _ = seek_reader_secs(&reader, secs);
                 *queue_head_pts = None;
                 *last_submitted_end_pts = secs.max(0.0);
@@ -4864,18 +5237,22 @@ fn run_preview_audio_thread(
                 *fade_in_remaining = AUDIO_SEEK_FADE_IN_FRAMES;
                 *smoothed_heard_pts = None;
                 *eof = false;
+                *stretcher_flushed = false;
                 *playing = want_play && !scrubbing.load(Ordering::SeqCst);
             }
         };
 
         // Hard scrub guard: while user is dragging the timeline, keep WASAPI stopped & flushed.
         if scrubbing.load(Ordering::SeqCst) {
-            if wasapi_started || !pcm_queue.is_empty() || playing {
+            if wasapi_started || !pcm_queue.is_empty() || !raw_pcm_queue.is_empty() || playing {
                 playing = false;
                 queue_head_pts = None;
                 seek_trim_target = None;
                 fade_in_remaining = 0;
                 smoothed_heard_pts = None;
+                stretcher_flushed = false;
+                raw_pcm_queue.clear();
+                stretcher.reset_speed(audio_speed);
                 stop_and_reset_wasapi(&audio_client, &mut wasapi_started, &mut pcm_queue, &shared);
             }
             match cmd_rx.recv_timeout(Duration::from_millis(8)) {
@@ -4884,8 +5261,12 @@ fn run_preview_audio_thread(
                     &mut stop_now,
                     &mut playing,
                     &mut eof,
+                    &mut stretcher_flushed,
                     &mut wasapi_started,
+                    &mut audio_speed,
+                    &mut raw_pcm_queue,
                     &mut pcm_queue,
+                    &mut stretcher,
                     &mut queue_head_pts,
                     &mut last_submitted_end_pts,
                     &mut seek_trim_target,
@@ -4901,15 +5282,19 @@ fn run_preview_audio_thread(
             continue;
         }
 
-        if !playing || eof {
+        if !playing || (eof && pcm_queue.is_empty()) {
             match cmd_rx.recv_timeout(Duration::from_millis(12)) {
                 Ok(cmd) => handle(
                     cmd,
                     &mut stop_now,
                     &mut playing,
                     &mut eof,
+                    &mut stretcher_flushed,
                     &mut wasapi_started,
+                    &mut audio_speed,
+                    &mut raw_pcm_queue,
                     &mut pcm_queue,
+                    &mut stretcher,
                     &mut queue_head_pts,
                     &mut last_submitted_end_pts,
                     &mut seek_trim_target,
@@ -4926,8 +5311,12 @@ fn run_preview_audio_thread(
                 &mut stop_now,
                 &mut playing,
                 &mut eof,
+                &mut stretcher_flushed,
                 &mut wasapi_started,
+                &mut audio_speed,
+                &mut raw_pcm_queue,
                 &mut pcm_queue,
+                &mut stretcher,
                 &mut queue_head_pts,
                 &mut last_submitted_end_pts,
                 &mut seek_trim_target,
@@ -4938,7 +5327,7 @@ fn run_preview_audio_thread(
         if stop_now || stop_flag.load(Ordering::SeqCst) {
             break;
         }
-        if !playing || eof || scrubbing.load(Ordering::SeqCst) {
+        if !playing || (eof && pcm_queue.is_empty()) || scrubbing.load(Ordering::SeqCst) {
             continue;
         }
 
@@ -4949,6 +5338,7 @@ fn run_preview_audio_thread(
                 warn!(
                     buffer_frames,
                     pcm_queue_frames = pcm_queue.len() / channels,
+                    audio_speed,
                     "Preview WASAPI audio buffer underrun detected (padding == 0)"
                 );
             }
@@ -4957,7 +5347,7 @@ fn run_preview_audio_thread(
         let needed_samples = (avail_frames as usize) * channels;
 
         while !eof && pcm_queue.len() < needed_samples {
-            match read_audio_samples_f32(&reader, &mut pcm_queue) {
+            match read_audio_samples_f32(&reader, &mut raw_pcm_queue) {
                 Ok(AudioReadOutcome::Samples { pts_secs, frames }) => {
                     if frames == 0 {
                         continue;
@@ -4966,11 +5356,11 @@ fn run_preview_audio_thread(
                         queue_head_pts = Some(pts_secs);
                     }
                     // Drop all pre-target AAC samples (`pts < target_pts`) strictly once right after
-                    // Start/Seek so audio resumes cleanly aligned with `target_pts` (never mid-stream).
+                    // Start/Seek BEFORE time-stretching so audio resumes cleanly aligned at any speed.
                     if !wasapi_started {
                         if let Some(target) = seek_trim_target {
                             let head = queue_head_pts.unwrap_or(pts_secs);
-                            let queued_frames = pcm_queue.len() / channels;
+                            let queued_frames = raw_pcm_queue.len() / channels;
                             match compute_audio_trim_action(
                                 head,
                                 queued_frames,
@@ -4978,11 +5368,12 @@ fn run_preview_audio_thread(
                                 sample_rate_f64,
                             ) {
                                 AudioSeekTrimAction::DropAll => {
-                                    pcm_queue.clear();
+                                    raw_pcm_queue.clear();
                                     queue_head_pts = None;
+                                    continue;
                                 }
                                 AudioSeekTrimAction::TrimPrefix(drop_f) => {
-                                    pcm_queue.drain(0..drop_f * channels);
+                                    raw_pcm_queue.drain(0..drop_f * channels);
                                     queue_head_pts = Some(head + drop_f as f64 / sample_rate_f64);
                                     seek_trim_target = None;
                                 }
@@ -4991,6 +5382,9 @@ fn run_preview_audio_thread(
                                 }
                             }
                         }
+                    }
+                    if seek_trim_target.is_none() {
+                        stretcher.process_deque(&mut raw_pcm_queue, &mut pcm_queue);
                     }
                 }
                 Ok(AudioReadOutcome::Empty) => {}
@@ -5004,6 +5398,15 @@ fn run_preview_audio_thread(
                 }
             }
         }
+        if eof && !stretcher_flushed {
+            if seek_trim_target.is_none() {
+                stretcher.process_deque(&mut raw_pcm_queue, &mut pcm_queue);
+                stretcher.flush_to_deque(&mut pcm_queue);
+            }
+            stretcher_flushed = true;
+        }
+
+        let speed_f64 = audio_speed as f64;
 
         // Wait for initial audio-start gap (e.g. a lossless-trimmed clip whose video keyframe
         // begins earlier than the first audio sample) STRICTLY ONCE before starting WASAPI!
@@ -5021,17 +5424,22 @@ fn run_preview_audio_thread(
                         g.base_pos
                     }
                 };
-                if head_pts > cur_video_pos + 0.045 {
-                    let wait_ms =
-                        ((head_pts - cur_video_pos - 0.010) * 1000.0).clamp(2.0, 10.0) as u64;
+                if head_pts > cur_video_pos + 0.045 * speed_f64 {
+                    let wait_ms = (((head_pts - cur_video_pos - 0.010 * speed_f64) / speed_f64)
+                        * 1000.0)
+                        .clamp(2.0, 10.0) as u64;
                     match cmd_rx.recv_timeout(Duration::from_millis(wait_ms)) {
                         Ok(cmd) => handle(
                             cmd,
                             &mut stop_now,
                             &mut playing,
                             &mut eof,
+                            &mut stretcher_flushed,
                             &mut wasapi_started,
+                            &mut audio_speed,
+                            &mut raw_pcm_queue,
                             &mut pcm_queue,
+                            &mut stretcher,
                             &mut queue_head_pts,
                             &mut last_submitted_end_pts,
                             &mut seek_trim_target,
@@ -5090,9 +5498,9 @@ fn run_preview_audio_thread(
                 unsafe {
                     let _ = render_client.ReleaseBuffer(to_write, 0);
                 }
-                let dur_written = to_write as f64 / sample_rate_f64;
+                let dur_media = (to_write as f64 / sample_rate_f64) * speed_f64;
                 let head = queue_head_pts.unwrap_or(last_submitted_end_pts);
-                let new_head = head + dur_written;
+                let new_head = head + dur_media;
                 queue_head_pts = Some(new_head);
                 last_submitted_end_pts = new_head;
 
@@ -5110,18 +5518,19 @@ fn run_preview_audio_thread(
         }
 
         // Publish EMA-smoothed live WASAPI playback position (filtering 10–15 ms hardware
-        // `GetCurrentPadding()` staircase steps against monotonic `Instant`).
+        // `GetCurrentPadding()` staircase steps against monotonic `Instant`, scaled by `speed`).
         if wasapi_started {
             let cur_padding = unsafe { audio_client.GetCurrentPadding().unwrap_or(0) };
-            let raw_heard =
-                (last_submitted_end_pts - (cur_padding as f64 / sample_rate_f64)).max(0.0);
+            let raw_heard = (last_submitted_end_pts
+                - (cur_padding as f64 / sample_rate_f64) * speed_f64)
+                .max(0.0);
             let now = Instant::now();
             let filtered_heard = match smoothed_heard_pts {
                 Some((prev_pts, prev_t)) => {
                     let dt = now.duration_since(prev_t).as_secs_f64().clamp(0.0, 0.25);
-                    let predicted = prev_pts + dt;
+                    let predicted = prev_pts + dt * speed_f64;
                     let err = raw_heard - predicted;
-                    if err.abs() > 0.120 {
+                    if err.abs() > 0.120 * speed_f64.max(1.0) {
                         raw_heard
                     } else {
                         (predicted + err * 0.08).max(prev_pts)
@@ -5142,8 +5551,12 @@ fn run_preview_audio_thread(
                 &mut stop_now,
                 &mut playing,
                 &mut eof,
+                &mut stretcher_flushed,
                 &mut wasapi_started,
+                &mut audio_speed,
+                &mut raw_pcm_queue,
                 &mut pcm_queue,
+                &mut stretcher,
                 &mut queue_head_pts,
                 &mut last_submitted_end_pts,
                 &mut seek_trim_target,
@@ -5544,5 +5957,78 @@ mod tests {
             compute_audio_trim_action(10.80, 1024, 10.80, rate),
             AudioSeekTrimAction::Aligned
         );
+    }
+
+    #[test]
+    fn wsola_bypass_at_1x_is_bit_exact() {
+        let mut stretcher = WsolaTimeStretcher::new(1.0, 2);
+        assert!(stretcher.is_bypass());
+        let mut raw_in: VecDeque<f32> = (0..4096).map(|i| (i as f32 * 0.01).sin()).collect();
+        let expected: Vec<f32> = raw_in.iter().copied().collect();
+        let mut out = VecDeque::new();
+        stretcher.process_deque(&mut raw_in, &mut out);
+        stretcher.flush_to_deque(&mut out);
+        assert_eq!(out.into_iter().collect::<Vec<f32>>(), expected);
+    }
+
+    #[test]
+    fn wsola_time_stretch_preserves_pitch_and_duration_across_speeds() {
+        let sr = 48_000.0f64;
+        let freq = 440.0f64;
+        let in_frames = 48_000usize; // 1.0 second of 440 Hz stereo sine wave
+        let mut source_samples = Vec::with_capacity(in_frames * 2);
+        for i in 0..in_frames {
+            let v = (2.0 * std::f64::consts::PI * freq * (i as f64) / sr).sin() as f32 * 0.6;
+            source_samples.push(v);
+            source_samples.push(v);
+        }
+
+        for &speed in &[0.25f32, 0.5, 0.75, 1.5, 2.0, 3.0] {
+            let mut stretcher = WsolaTimeStretcher::new(speed, 2);
+            assert!(speed_allows_audio(speed));
+            let mut raw = VecDeque::new();
+            let mut out = VecDeque::new();
+            // Feed in realistic 1024-frame AAC chunks to exercise streaming overlap-add.
+            for chunk in source_samples.chunks(1024 * 2) {
+                raw.extend(chunk.iter().copied());
+                stretcher.process_deque(&mut raw, &mut out);
+            }
+            stretcher.flush_to_deque(&mut out);
+
+            let out_frames = out.len() / 2;
+            let expected_frames = (in_frames as f64) / (speed as f64);
+            let rel_err = ((out_frames as f64) - expected_frames).abs() / expected_frames;
+            assert!(
+                rel_err < 0.08,
+                "speed={speed}: out_frames={out_frames} vs expected={expected_frames:.0} (rel_err={rel_err:.3})"
+            );
+
+            // Samples must remain finite and well-bounded (no NaN / clipping explosion).
+            let max_abs = out.iter().fold(0.0f32, |m, &x| {
+                assert!(x.is_finite(), "non-finite sample at speed={speed}");
+                m.max(x.abs())
+            });
+            assert!(
+                max_abs > 0.25 && max_abs <= 1.05,
+                "speed={speed}: unexpected peak amplitude {max_abs}"
+            );
+
+            // Verify pitch preservation in the middle 50% of the output via positive zero-crossings:
+            // a 440 Hz tone must stay near 440 Hz regardless of playback speed!
+            let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+            let start = left.len() / 4;
+            let end = (left.len() * 3) / 4;
+            let mut crossings = 0usize;
+            for w in left[start..end].windows(2) {
+                if w[0] <= 0.0 && w[1] > 0.0 {
+                    crossings += 1;
+                }
+            }
+            let measured_hz = (crossings as f64) * sr / ((end - start) as f64);
+            assert!(
+                (measured_hz - freq).abs() < 35.0,
+                "speed={speed}: pitch drifted! measured={measured_hz:.1} Hz vs expected={freq} Hz"
+            );
+        }
     }
 }

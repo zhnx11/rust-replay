@@ -20,14 +20,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetSystemMetrics, IDC_ARROW, LoadCursorW, MSG, PostMessageW, PostThreadMessageW,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, KillTimer,
+    GetMessageW, GetSystemMetrics, HWND_MESSAGE, IDC_ARROW, KillTimer, LoadCursorW, MSG,
+    PostMessageW, PostThreadMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -36,6 +36,8 @@ use replay_core::OverlayCorner;
 use crate::i18n::{Language, tr};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: isize = 3;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_OVERLAY_WAKE: u32 = WM_APP + 10;
 const TIMER_TOAST_ANIM: usize = 1;
@@ -117,7 +119,7 @@ impl OverlayManager {
 
         match ready_rx.recv() {
             Ok(Ok((tid, wake_hwnd))) => {
-                info!("Safe native Win32 overlay initialized (WDA_EXCLUDEFROMCAPTURE active, all HWNDs hidden)");
+                info!("Safe native Win32 overlay initialized (message-only wake HWND; zero TOPMOST/LAYERED/WDA windows while hidden)");
                 Ok(Self {
                     win32_thread_id: tid,
                     wake_hwnd,
@@ -218,9 +220,11 @@ impl Drop for OverlayManager {
 
 // Thread-local state accessed exclusively from the `"win32-overlay"` thread WndProc.
 struct OverlayRuntime {
-    toast_hwnd: HWND,
-    indicator_hwnd: HWND,
-    panel_hwnd: HWND,
+    hinstance: HINSTANCE,
+    wake_hwnd: HWND,
+    toast_hwnd: Option<HWND>,
+    indicator_hwnd: Option<HWND>,
+    panel_hwnd: Option<HWND>,
     cmd_rx: mpsc::Receiver<OverlayCmd>,
     action_tx: mpsc::Sender<OverlayAction>,
     toasts_enabled: bool,
@@ -279,9 +283,9 @@ fn run_overlay_thread(
     any_visible: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<(u32, isize)>>,
 ) {
-    let init_res = create_overlay_windows();
-    let (toast_hwnd, indicator_hwnd, panel_hwnd) = match init_res {
-        Ok(hwnds) => hwnds,
+    let init_res = create_overlay_wake_window();
+    let (hinstance, wake_hwnd) = match init_res {
+        Ok(v) => v,
         Err(err) => {
             let _ = ready_tx.send(Err(err));
             return;
@@ -291,9 +295,11 @@ fn run_overlay_thread(
     any_visible.store(false, Ordering::Relaxed);
 
     let mut state = Box::new(OverlayRuntime {
-        toast_hwnd,
-        indicator_hwnd,
-        panel_hwnd,
+        hinstance,
+        wake_hwnd,
+        toast_hwnd: None,
+        indicator_hwnd: None,
+        panel_hwnd: None,
         cmd_rx,
         action_tx,
         toasts_enabled: true,
@@ -325,7 +331,7 @@ fn run_overlay_thread(
     *OVERLAY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(raw_ptr);
 
     let tid = unsafe { GetCurrentThreadId() };
-    let _ = ready_tx.send(Ok((tid, toast_hwnd.0 as isize)));
+    let _ = ready_tx.send(Ok((tid, wake_hwnd.0 as isize)));
 
     let mut msg = MSG::default();
     loop {
@@ -342,19 +348,32 @@ fn run_overlay_thread(
     *OVERLAY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state.any_visible.store(false, Ordering::Relaxed);
     unsafe {
-        if state.toast_active {
-            let _ = KillTimer(Some(toast_hwnd), TIMER_TOAST_ANIM);
+        if let Some(hwnd) = state.toast_hwnd.take() {
+            if state.toast_active {
+                let _ = KillTimer(Some(hwnd), TIMER_TOAST_ANIM);
+            }
+            let _ = DestroyWindow(hwnd);
         }
-        let _ = DestroyWindow(toast_hwnd);
-        let _ = DestroyWindow(indicator_hwnd);
-        let _ = DestroyWindow(panel_hwnd);
+        if let Some(hwnd) = state.indicator_hwnd.take() {
+            let _ = DestroyWindow(hwnd);
+        }
+        if let Some(hwnd) = state.panel_hwnd.take() {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = DestroyWindow(state.wake_hwnd);
     }
 }
 
-fn create_overlay_windows() -> Result<(HWND, HWND, HWND)> {
+const OVERLAY_CLASS_NAME: &str = "RustReplaySafeOverlayClass";
+
+/// Creates ONLY a lightweight message-only `HWND_MESSAGE` wake window (outside DWM composition
+/// and desktop Z-order, with NO `WS_EX_TOPMOST`, `WS_EX_LAYERED`, or `WDA_EXCLUDEFROMCAPTURE`).
+/// Actual layered overlay HWNDs are created lazily only while visible and destroyed on hide so
+/// fullscreen games never see any dormant TOPMOST/LAYERED/WDA surface from `rust-replay`.
+fn create_overlay_wake_window() -> Result<(HINSTANCE, HWND)> {
     let hmodule = unsafe { GetModuleHandleW(None).context("GetModuleHandleW failed")? };
     let hinstance = HINSTANCE(hmodule.0);
-    let class_name = HSTRING::from("RustReplaySafeOverlayClass");
+    let class_name = HSTRING::from(OVERLAY_CLASS_NAME);
 
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -369,75 +388,70 @@ fn create_overlay_windows() -> Result<(HWND, HWND, HWND)> {
         let _ = RegisterClassExW(&wc);
     }
 
-    let clickthrough_ex = WS_EX_TOPMOST
-        | WS_EX_LAYERED
-        | WS_EX_TRANSPARENT
-        | WS_EX_NOACTIVATE
-        | WS_EX_TOOLWINDOW;
-
-    let toast_hwnd = unsafe {
+    let wake_hwnd = unsafe {
         CreateWindowExW(
-            clickthrough_ex,
+            WINDOW_EX_STYLE(0),
             &class_name,
-            &HSTRING::from("rust-replay toast"),
+            &HSTRING::from("rust-replay wake"),
             WS_POPUP,
             0,
             0,
-            TOAST_W,
-            TOAST_H,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance),
+            None,
+        )
+        .context("CreateWindowExW(message-only wake) failed")?
+    };
+
+    Ok((hinstance, wake_hwnd))
+}
+
+fn create_layered_overlay_window(
+    hinstance: HINSTANCE,
+    title: &str,
+    ex_style: WINDOW_EX_STYLE,
+    w: i32,
+    h: i32,
+) -> Option<HWND> {
+    let class_name = HSTRING::from(OVERLAY_CLASS_NAME);
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            ex_style,
+            &class_name,
+            &HSTRING::from(title),
+            WS_POPUP,
+            0,
+            0,
+            w,
+            h,
             None,
             None,
             Some(hinstance),
             None,
         )
-        .context("CreateWindowExW(toast) failed")?
-    };
-
-    let indicator_hwnd = unsafe {
-        CreateWindowExW(
-            clickthrough_ex,
-            &class_name,
-            &HSTRING::from("rust-replay indicator"),
-            WS_POPUP,
-            0,
-            0,
-            IND_W,
-            IND_H,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        )
-        .context("CreateWindowExW(indicator) failed")?
-    };
-
-    let panel_ex = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
-    let panel_hwnd = unsafe {
-        CreateWindowExW(
-            panel_ex,
-            &class_name,
-            &HSTRING::from("rust-replay overlay"),
-            WS_POPUP,
-            0,
-            0,
-            PANEL_W,
-            PANEL_H,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        )
-        .context("CreateWindowExW(quick panel) failed")?
-    };
-
-    // CRITICAL: Exclude every single overlay window from DXGI Desktop Duplication capture!
-    for hwnd in [toast_hwnd, indicator_hwnd, panel_hwnd] {
-        if let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
-            warn!(?err, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed");
+    } {
+        Ok(h) => h,
+        Err(err) => {
+            warn!(?err, title, "CreateWindowExW(overlay) failed");
+            return None;
         }
+    };
+    // Exclude active overlay window from DXGI/WGC capture.
+    if let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
+        warn!(?err, title, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed");
     }
+    Some(hwnd)
+}
 
-    Ok((toast_hwnd, indicator_hwnd, panel_hwnd))
+fn clickthrough_ex_style() -> WINDOW_EX_STYLE {
+    WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+}
+
+fn panel_ex_style() -> WINDOW_EX_STYLE {
+    WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -455,6 +469,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_OVERLAY_WAKE
             | WM_TIMER
             | WM_DISPLAYCHANGE
+            | WM_MOUSEACTIVATE
             | WM_MOUSEMOVE
             | WM_MOUSELEAVE
             | WM_LBUTTONDOWN
@@ -482,34 +497,42 @@ unsafe extern "system" fn overlay_wnd_proc(
                 step_toast_animation(st);
                 LRESULT(0)
             }
+            WM_MOUSEACTIVATE if st.panel_hwnd != Some(hwnd) => {
+                // Guarantee non-interactive toast/indicator windows never steal activation or
+                // disrupt fullscreen game cursors.
+                LRESULT(MA_NOACTIVATE)
+            }
             WM_DISPLAYCHANGE => {
                 // Fullscreen resolution switch / Alt-Tab (e.g. CS2 1920x1080 <-> 1280x960):
-                // hide transient quick panel and re-anchor visible layered windows to the new
-                // work area so overlay HWNDs never stay stranded at stale screen coordinates.
+                // hide transient quick panel and ONLY re-anchor overlay HWNDs that are genuinely
+                // enabled & visible so hidden windows never exist or call ShowWindow.
                 if st.panel_visible {
                     hide_quick_panel(st);
                 }
-                if st.indicator_visible {
+                if st.indicator_visible && st.indicator_enabled && st.is_recording {
                     st.indicator_rendered_state = None;
                     refresh_indicator(st);
                 }
                 if st.toast_visible && st.toast_active {
-                    let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
-                    unsafe {
-                        let _ = SetWindowPos(
-                            st.toast_hwnd,
-                            None,
-                            x,
-                            y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                    if let Some(toast_hwnd) = st.toast_hwnd {
+                        let (x, y) =
+                            toast_position(st.corner, st.indicator_enabled && st.is_recording);
+                        unsafe {
+                            let _ = SetWindowPos(
+                                toast_hwnd,
+                                None,
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
                     }
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
-            WM_MOUSEMOVE if hwnd == st.panel_hwnd => {
+            WM_MOUSEMOVE if st.panel_hwnd == Some(hwnd) => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if !st.mouse_tracked {
@@ -531,7 +554,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_MOUSELEAVE if hwnd == st.panel_hwnd => {
+            WM_MOUSELEAVE if st.panel_hwnd == Some(hwnd) => {
                 st.mouse_tracked = false;
                 if st.hovered_button.is_some() {
                     st.hovered_button = None;
@@ -539,7 +562,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN if hwnd == st.panel_hwnd => {
+            WM_LBUTTONDOWN if st.panel_hwnd == Some(hwnd) => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if let Some(btn_idx) = hit_test_panel_button(x, y) {
@@ -577,7 +600,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_KEYDOWN if hwnd == st.panel_hwnd => {
+            WM_KEYDOWN if st.panel_hwnd == Some(hwnd) => {
                 if wparam.0 == VK_ESCAPE.0 as usize {
                     hide_quick_panel(st);
                     return LRESULT(0);
@@ -640,6 +663,20 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                     .toast_rendered_key
                     .as_ref()
                     .is_none_or(|(t, s, k)| *t != title || *s != subtitle || *k != kind);
+                let Some(toast_hwnd) = st.toast_hwnd.or_else(|| {
+                    let h = create_layered_overlay_window(
+                        st.hinstance,
+                        "rust-replay toast",
+                        clickthrough_ex_style(),
+                        TOAST_W,
+                        TOAST_H,
+                    );
+                    st.toast_hwnd = h;
+                    h
+                }) else {
+                    continue;
+                };
+
                 st.toast_title = title;
                 st.toast_subtitle = subtitle;
                 st.toast_kind = kind;
@@ -658,10 +695,13 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                     ));
                 }
 
+                // Commit initial layered bitmap & position BEFORE ShowWindow so a newly created
+                // or re-triggered toast never flashes a stale frame/position.
+                step_toast_animation(st);
                 let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
                 unsafe {
                     let _ = SetWindowPos(
-                        st.toast_hwnd,
+                        toast_hwnd,
                         None,
                         x,
                         y,
@@ -669,11 +709,10 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    let _ = ShowWindow(st.toast_hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, TOAST_FADE_TICK_MS, None);
+                    let _ = ShowWindow(toast_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetTimer(Some(toast_hwnd), TIMER_TOAST_ANIM, TOAST_FADE_TICK_MS, None);
                 }
                 st.sync_visible_flag();
-                step_toast_animation(st);
             }
             OverlayCmd::SetLanguage(lang) => {
                 if st.lang != lang {
@@ -704,6 +743,10 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
     if !st.toast_active {
         return;
     }
+    let Some(toast_hwnd) = st.toast_hwnd else {
+        hide_toast(st);
+        return;
+    };
     let elapsed_ms = st.toast_started.elapsed().as_secs_f32() * 1000.0;
     // Short, lightweight fade-in (120 ms) + single-wakeup static hold (2.4 s, 0 redraws)
     // + short fade-out (180 ms) -> ~12 total UpdateLayeredWindow calls per toast.
@@ -717,7 +760,7 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
         if !st.toast_hold_timer_set {
             let wait_ms = ((hold_end - elapsed_ms).ceil() as u32).max(TOAST_FADE_TICK_MS);
             unsafe {
-                let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, wait_ms, None);
+                let _ = SetTimer(Some(toast_hwnd), TIMER_TOAST_ANIM, wait_ms, None);
             }
             st.toast_hold_timer_set = true;
         }
@@ -725,7 +768,7 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
     } else if elapsed_ms < total_end {
         if st.toast_hold_timer_set {
             unsafe {
-                let _ = SetTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM, TOAST_FADE_TICK_MS, None);
+                let _ = SetTimer(Some(toast_hwnd), TIMER_TOAST_ANIM, TOAST_FADE_TICK_MS, None);
             }
             st.toast_hold_timer_set = false;
         }
@@ -741,7 +784,7 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
     }
     st.toast_last_alpha = Some(const_alpha);
     let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
-    commit_layered_surface(st.toast_hwnd, &st.toast_canvas, TOAST_W, TOAST_H, x, y, const_alpha);
+    commit_layered_surface(toast_hwnd, &st.toast_canvas, TOAST_W, TOAST_H, x, y, const_alpha);
 }
 
 fn hide_toast(st: &mut OverlayRuntime) {
@@ -749,9 +792,12 @@ fn hide_toast(st: &mut OverlayRuntime) {
     st.toast_visible = false;
     st.toast_last_alpha = None;
     st.toast_hold_timer_set = false;
-    unsafe {
-        let _ = KillTimer(Some(st.toast_hwnd), TIMER_TOAST_ANIM);
-        let _ = ShowWindow(st.toast_hwnd, SW_HIDE);
+    if let Some(hwnd) = st.toast_hwnd.take() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_TOAST_ANIM);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = DestroyWindow(hwnd);
+        }
     }
     st.sync_visible_flag();
 }
@@ -759,37 +805,70 @@ fn hide_toast(st: &mut OverlayRuntime) {
 fn refresh_indicator(st: &mut OverlayRuntime) {
     if st.indicator_enabled && st.is_recording {
         let desired = (st.is_direct_recording, st.corner);
-        if st.indicator_visible && st.indicator_rendered_state == Some(desired) {
+        if st.indicator_visible
+            && st.indicator_hwnd.is_some()
+            && st.indicator_rendered_state == Some(desired)
+        {
             return;
         }
+        let Some(hwnd) = st.indicator_hwnd.or_else(|| {
+            let h = create_layered_overlay_window(
+                st.hinstance,
+                "rust-replay indicator",
+                clickthrough_ex_style(),
+                IND_W,
+                IND_H,
+            );
+            st.indicator_hwnd = h;
+            h
+        }) else {
+            return;
+        };
         let pixels = build_indicator_bitmap(st.is_direct_recording);
         let (x, y) = indicator_position(st.corner);
-        commit_layered_surface(st.indicator_hwnd, &pixels, IND_W, IND_H, x, y, 235);
+        commit_layered_surface(hwnd, &pixels, IND_W, IND_H, x, y, 235);
         unsafe {
-            let _ = ShowWindow(st.indicator_hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         st.indicator_visible = true;
         st.indicator_rendered_state = Some(desired);
         st.sync_visible_flag();
-    } else {
-        if st.indicator_visible || st.indicator_rendered_state.is_some() {
+    } else if st.indicator_visible
+        || st.indicator_rendered_state.is_some()
+        || st.indicator_hwnd.is_some()
+    {
+        if let Some(hwnd) = st.indicator_hwnd.take() {
             unsafe {
-                let _ = ShowWindow(st.indicator_hwnd, SW_HIDE);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = DestroyWindow(hwnd);
             }
-            st.indicator_visible = false;
-            st.indicator_rendered_state = None;
-            st.sync_visible_flag();
         }
+        st.indicator_visible = false;
+        st.indicator_rendered_state = None;
+        st.sync_visible_flag();
     }
 }
 
 fn show_quick_panel(st: &mut OverlayRuntime) {
+    let Some(hwnd) = st.panel_hwnd.or_else(|| {
+        let h = create_layered_overlay_window(
+            st.hinstance,
+            "rust-replay overlay",
+            panel_ex_style(),
+            PANEL_W,
+            PANEL_H,
+        );
+        st.panel_hwnd = h;
+        h
+    }) else {
+        return;
+    };
     st.panel_visible = true;
     st.hovered_button = None;
     render_quick_panel(st);
     unsafe {
-        let _ = ShowWindow(st.panel_hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(st.panel_hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
     }
     st.sync_visible_flag();
 }
@@ -798,13 +877,19 @@ fn hide_quick_panel(st: &mut OverlayRuntime) {
     st.panel_visible = false;
     st.hovered_button = None;
     st.mouse_tracked = false;
-    unsafe {
-        let _ = ShowWindow(st.panel_hwnd, SW_HIDE);
+    if let Some(hwnd) = st.panel_hwnd.take() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = DestroyWindow(hwnd);
+        }
     }
     st.sync_visible_flag();
 }
 
 fn render_quick_panel(st: &OverlayRuntime) {
+    let Some(hwnd) = st.panel_hwnd else {
+        return;
+    };
     let pixels = build_quick_panel_bitmap(
         st.lang,
         st.is_recording,
@@ -815,7 +900,7 @@ fn render_quick_panel(st: &OverlayRuntime) {
     let wa = work_area();
     let x = wa.left + ((wa.right - wa.left) - PANEL_W) / 2;
     let y = wa.top + 28;
-    commit_layered_surface(st.panel_hwnd, &pixels, PANEL_W, PANEL_H, x, y, 255);
+    commit_layered_surface(hwnd, &pixels, PANEL_W, PANEL_H, x, y, 255);
 }
 
 fn hit_test_panel_button(x: i32, y: i32) -> Option<usize> {

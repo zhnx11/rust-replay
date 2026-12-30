@@ -906,6 +906,9 @@ impl PipelineTelemetry {
             0.0
         };
         let dxgi_access_lost = capturer.take_access_lost_events();
+        let (capture_cursor, cursor_drawn, pointer_shape, cursor_src) =
+            capturer.take_cursor_diagnostics();
+        let cursor_mode = converter.cursor_compositor_mode();
         let frame_interval_ms = 1000.0 / target_fps.max(1) as f64;
         let frame_budget_pct =
             ((avg_capture_ms + avg_convert_ms + avg_input_ms) / frame_interval_ms) * 100.0;
@@ -924,6 +927,11 @@ impl PipelineTelemetry {
             dropped_frames = self.dropped_frames,
             reinit_ticks = self.reinit_ticks,
             dxgi_access_lost,
+            capture_cursor,
+            cursor_src,
+            cursor_mode,
+            cursor_drawn,
+            pointer_shape,
             encoded_packets = enc_snap.encoded_packets,
             src_res = format_args!("{}x{}", capturer.width(), capturer.height()),
             out_res = format_args!("{}x{}", converter.output_width(), converter.output_height()),
@@ -1238,7 +1246,7 @@ fn spawn_encoder_thread(
 
                 let job = if is_async {
                     let wait = if encoder.has_in_flight_work() {
-                        Duration::from_millis(4)
+                        Duration::from_millis(2)
                     } else {
                         Duration::from_millis(25)
                     };
@@ -1881,6 +1889,7 @@ fn run_session_inner(
 
     info!(
         capture_backend = capturer.backend_name(),
+        capture_cursor = config.capture_cursor,
         codec = enc_info.codec_name,
         mft = %enc_info.mft_name,
         width = converter.output_width(),
@@ -2303,18 +2312,10 @@ fn run_session_inner(
             next_tick = now_after + frame_interval;
         }
 
-        // For DXGI Desktop Duplication use a short AcquireNextFrame timeout (2 ms at >= 90 FPS,
-        // 4 ms at <= 60 FPS) so high-FPS fullscreen games (CS2) don't miss swapchain flips while
-        // keeping static ticks snappy; for WGC take the latest frame non-blocking (0 ms).
-        let acquire_timeout_ms = if frame_index > 0 {
-            if capturer.backend_name() == "DXGI" {
-                if target_fps >= 90 { 2 } else { 4 }
-            } else {
-                0
-            }
-        } else {
-            50
-        };
+        // HighResTimer already paces every frame slot cleanly; use non-blocking `0 ms` polling
+        // after frame 0 so DXGI Desktop Duplication never blocks 8-19 ms in the kernel on static
+        // desktop ticks (DWM already buffers the latest presented surface until we call Acquire).
+        let acquire_timeout_ms = if frame_index > 0 { 0 } else { 50 };
         // Optional headless test hook: simulate a `CaptureOutcome::Reinitializing` pause starting
         // at t = 1.5 s so we can verify CFR PTS resync and A/V synchronization in `--test-save-after`.
         let simulated_reinit_active = simulate_reinit_secs.is_some_and(|gap_secs| {
@@ -2336,6 +2337,7 @@ fn run_session_inner(
         let nv12_opt = match acquire_res {
             Ok(CaptureOutcome::NewFrame {
                 texture,
+                cursor,
                 cursor_only_skipped,
             }) => {
                 pipeline_telemetry.new_dxgi_frames += 1;
@@ -2343,7 +2345,7 @@ fn run_session_inner(
                 pipeline_telemetry.cursor_only_frames += cursor_only_skipped as u64;
 
                 let t_conv = Instant::now();
-                let conv_res = converter.convert(texture);
+                let conv_res = converter.convert(texture, cursor);
                 pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
                 match conv_res {
                     Ok(nv12_tex) => Some(nv12_tex),
@@ -2368,8 +2370,9 @@ fn run_session_inner(
                     Ok(None) => {
                         if let Some(bgra_tex) = cached {
                             let t_conv = Instant::now();
-                            let conv_res = converter.convert(bgra_tex);
-                            pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
+                            let conv_res = converter.convert(bgra_tex, None);
+                            pipeline_telemetry
+                                .record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
                             conv_res.ok()
                         } else {
                             None
@@ -2394,8 +2397,9 @@ fn run_session_inner(
                     Ok(None) => {
                         if let Some(bgra_tex) = cached {
                             let t_conv = Instant::now();
-                            let conv_res = converter.convert(bgra_tex);
-                            pipeline_telemetry.record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
+                            let conv_res = converter.convert(bgra_tex, None);
+                            pipeline_telemetry
+                                .record_convert(t_conv.elapsed().as_secs_f64() * 1000.0);
                             conv_res.ok()
                         } else {
                             None
@@ -2519,6 +2523,7 @@ fn run_session_inner(
             let stats = ring_buffer.stats();
             let enc_bytes = encoded_video_bytes.load(Ordering::Relaxed);
             let waiting_window = capturer.is_window_waiting();
+            let backend_str = capturer.backend_name();
             let capture_warning = if session_start.elapsed() >= Duration::from_secs(5)
                 && !waiting_window
             {
@@ -2532,7 +2537,7 @@ fn run_session_inner(
                     } else if total_captured_new_frames == 0 {
                         Some(format!(
                             "Нет захвата экрана ({}, 0 кадров) — проверьте метод захвата (DXGI/WGC) в настройках",
-                            capturer.backend_name()
+                            backend_str
                         ))
                     } else {
                         Some(
@@ -2547,7 +2552,6 @@ fn run_session_inner(
                 None
             };
 
-            let backend_str = capturer.backend_name();
             status_shared.modify(|st| {
                 st.buffer_ram_mb = stats.total_bytes as f64 / (1024.0 * 1024.0);
                 st.buffered_secs = stats.duration_secs;

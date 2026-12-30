@@ -1016,7 +1016,7 @@ impl HardwareEncoder {
                 output_stream_id,
                 is_async,
                 mft_provides_samples,
-                output_buffer_size: out_info.cbSize.max(1024 * 1024),
+                output_buffer_size: out_info.cbSize.max(256 * 1024),
                 pending_input_requests: 0,
                 output_media_type: current_output_type,
                 output_type_version: 0,
@@ -1472,7 +1472,7 @@ impl HardwareEncoder {
                         peak_mbps = format_args!("{:.1}", peak_bitrate as f64 / 1_000_000.0),
                         vbv_bytes = vbv_buffer_bytes,
                         gop = config.gop_size,
-                        "Rate control active: CBR"
+                        "Rate control active: VBR"
                     );
                 }
             }

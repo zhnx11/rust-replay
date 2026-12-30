@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/replay-app"]
 
 [workspace.package]
-version = "0.5.5"
+version = "0.5.6"
 edition = "2024"
 
 [workspace.dependencies]
@@ -79,4 +79,4 @@ debug = false
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = true

@@ -4519,9 +4519,8 @@ impl ReplayApp {
                         }
                     }
 
-                    let audio_at_normal_speed =
-                        snap.has_audio && (snap.playback_speed - 1.0).abs() < 0.01;
-                    let right_controls_w = if audio_at_normal_speed { 294.0 } else { 276.0 };
+                    let has_preview_audio = snap.has_audio;
+                    let right_controls_w = if has_preview_audio { 294.0 } else { 276.0 };
                     let slider_w = (ui.available_width() - right_controls_w).max(80.0);
                     if !trim_enabled {
                         let (scrub_rect, scrub_resp) = ui.allocate_exact_size(
@@ -4690,7 +4689,7 @@ impl ReplayApp {
                                 }
                             });
 
-                        if audio_at_normal_speed {
+                        if has_preview_audio {
                             ui.style_mut().spacing.slider_width = 64.0;
                             let mut vol = if self.preview_muted {
                                 0.0
@@ -4735,11 +4734,7 @@ impl ReplayApp {
                                 }
                             }
                         } else {
-                            let no_audio_tip = if snap.has_audio {
-                                "Звук доступен только на 1.0x"
-                            } else {
-                                "В этом клипе нет аудиодорожки"
-                            };
+                            let no_audio_tip = "В этом клипе нет аудиодорожки";
                             ui.label(
                                 RichText::new("Без звука")
                                     .size(11.0)
@@ -6221,6 +6216,10 @@ impl ReplayApp {
                             self.draft.capture_backend = CaptureBackendChoice::Wgc;
                         }
                     });
+                });
+                setting_divider(ui);
+                setting_row(ui, t.video_capture_cursor, None, |ui| {
+                    mini_toggle(ui, &mut self.draft.capture_cursor);
                 });
                 setting_divider(ui);
                 setting_row(ui, t.video_preview_zero_copy, None, |ui| {
