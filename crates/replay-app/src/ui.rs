@@ -360,11 +360,119 @@ enum ClipJobKind {
     Compress,
 }
 
+/// EMA-smoothed ETA and realtime-speed (`x`) estimator for offline clip compression.
+/// Skips the first `1.5 s` warm-up window (and `< 1.5%` progress) so MFT startup never causes
+/// noisy jumps in the displayed remaining time.
+struct CompressEtaTracker {
+    started_at: Instant,
+    media_duration_secs: f64,
+    last_sample_at: Instant,
+    last_frac: f64,
+    ema_speed_x: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompressEtaSnapshot {
+    eta_secs: f64,
+    speed_x: f64,
+}
+
+impl CompressEtaTracker {
+    fn new(media_duration_secs: f64, now: Instant) -> Self {
+        let safe_dur = if media_duration_secs.is_finite() {
+            media_duration_secs.clamp(0.5, 86_400.0)
+        } else {
+            1.0
+        };
+        Self {
+            started_at: now,
+            media_duration_secs: safe_dur,
+            last_sample_at: now,
+            last_frac: 0.0,
+            ema_speed_x: None,
+        }
+    }
+
+    fn update(&mut self, frac: f64, now: Instant) -> Option<CompressEtaSnapshot> {
+        if !frac.is_finite() {
+            return None;
+        }
+        let frac = frac.clamp(0.0, 1.0);
+        let elapsed = now.duration_since(self.started_at).as_secs_f64();
+        if !elapsed.is_finite() || elapsed < 1.5 || frac < 0.015 {
+            if frac > self.last_frac {
+                self.last_frac = frac;
+                self.last_sample_at = now;
+            }
+            return None;
+        }
+
+        let dt = now.duration_since(self.last_sample_at).as_secs_f64();
+        let df = frac - self.last_frac;
+        if self.ema_speed_x.is_none() {
+            let cum_speed = ((frac * self.media_duration_secs) / elapsed).clamp(0.05, 50.0);
+            self.ema_speed_x = Some(cum_speed);
+            self.last_frac = frac;
+            self.last_sample_at = now;
+        } else if dt >= 0.25 && df > 0.0005 {
+            let inst_speed = ((df * self.media_duration_secs) / dt).clamp(0.05, 50.0);
+            let prev = self.ema_speed_x.unwrap_or(inst_speed);
+            self.ema_speed_x = Some((prev * 0.75 + inst_speed * 0.25).clamp(0.05, 50.0));
+            self.last_frac = frac;
+            self.last_sample_at = now;
+        }
+
+        let speed_x = self.ema_speed_x?;
+        if !speed_x.is_finite() || speed_x <= 0.0 {
+            return None;
+        }
+        let remaining_media = (1.0 - frac).max(0.0) * self.media_duration_secs;
+        let eta_secs = (remaining_media / speed_x).max(0.0);
+        if !eta_secs.is_finite() {
+            return None;
+        }
+        Some(CompressEtaSnapshot { eta_secs, speed_x })
+    }
+}
+
+fn format_eta_duration(secs: f64) -> String {
+    if !secs.is_finite() {
+        return "—".to_string();
+    }
+    let total = secs.round().clamp(0.0, 86_400.0) as u64;
+    if total == 0 {
+        "<1 с".to_string()
+    } else if total < 60 {
+        format!("~{total} с")
+    } else {
+        let mins = total / 60;
+        let rem = total % 60;
+        if rem == 0 {
+            format!("~{mins} мин")
+        } else {
+            format!("~{mins} мин {rem} с")
+        }
+    }
+}
+
+fn format_compress_progress_label(frac: f32, eta: Option<CompressEtaSnapshot>) -> String {
+    let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+    match eta {
+        Some(snap) => format!(
+            "{pct}% • {} • {:.1}x",
+            format_eta_duration(snap.eta_secs),
+            snap.speed_x
+        ),
+        None => format!("{pct}%"),
+    }
+}
+
 struct ClipJobState {
     kind: ClipJobKind,
     label: String,
     progress_permille: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
+    eta_tracker: Option<CompressEtaTracker>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1453,6 +1561,7 @@ impl ReplayApp {
             },
             progress_permille: Arc::clone(&progress),
             cancel: Arc::clone(&cancel),
+            eta_tracker: None,
         });
 
         let src_path = clip.path.clone();
@@ -1537,6 +1646,11 @@ impl ReplayApp {
         let src_path = modal.clip.path.clone();
         let clip_name = modal.clip.filename.clone();
 
+        let eff_dur = if modal.trim_available && modal.use_trim_range {
+            (modal.trim_out - modal.trim_in).max(0.5)
+        } else {
+            modal.clip.duration_secs.max(0.5)
+        };
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         self.clip_job = Some(ClipJobState {
@@ -1548,13 +1662,9 @@ impl ReplayApp {
             },
             progress_permille: Arc::clone(&progress),
             cancel: Arc::clone(&cancel),
+            eta_tracker: Some(CompressEtaTracker::new(eff_dur, Instant::now())),
         });
 
-        let eff_dur = if modal.trim_available && modal.use_trim_range {
-            (modal.trim_out - modal.trim_in).max(0.5)
-        } else {
-            modal.clip.duration_secs.max(0.5)
-        };
         let plan = compute_compress_plan(
             eff_dur,
             modal.src_width,
@@ -2760,10 +2870,15 @@ impl eframe::App for ReplayApp {
                 )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        if let Some(ref job) = self.clip_job {
+                        if let Some(ref mut job) = self.clip_job {
                             let frac = (job.progress_permille.load(Ordering::Relaxed) as f32
                                 / 1000.0)
                                 .clamp(0.0, 1.0);
+                            let eta_snap = job
+                                .eta_tracker
+                                .as_mut()
+                                .and_then(|tr| tr.update(frac as f64, Instant::now()));
+                            let prog_text = format_compress_progress_label(frac, eta_snap);
                             ui.label(
                                 RichText::new(&job.label)
                                     .family(semibold_family())
@@ -2778,7 +2893,7 @@ impl eframe::App for ReplayApp {
                                     .fill(ACCENT_BRAND),
                             );
                             ui.label(
-                                RichText::new(format!("{:.0}%", frac * 100.0))
+                                RichText::new(prog_text)
                                     .monospace()
                                     .size(11.5)
                                     .color(TEXT_SECONDARY),
@@ -4833,9 +4948,15 @@ impl ReplayApp {
         let mut reveal_result_path: Option<PathBuf> = None;
         let mut cancel_job = false;
 
-        let active_compress_progress = self.clip_job.as_ref().and_then(|j| {
+        let active_compress_progress = self.clip_job.as_mut().and_then(|j| {
             if j.kind == ClipJobKind::Compress {
-                Some((j.progress_permille.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.0, 1.0))
+                let frac = (j.progress_permille.load(Ordering::Relaxed) as f32 / 1000.0)
+                    .clamp(0.0, 1.0);
+                let eta_snap = j
+                    .eta_tracker
+                    .as_mut()
+                    .and_then(|tr| tr.update(frac as f64, Instant::now()));
+                Some((frac, format_compress_progress_label(frac, eta_snap)))
             } else {
                 None
             }
@@ -4847,8 +4968,8 @@ impl ReplayApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
-            .min_width(456.0)
-            .max_width(456.0)
+            .min_width(496.0)
+            .max_width(496.0)
             .frame(
                 Frame::new()
                     .fill(BG_CARD)
@@ -5278,31 +5399,34 @@ impl ReplayApp {
                 ui.add_space(14.0);
 
                 // Progress bar / Completed state / Start button
-                if let Some(frac) = active_compress_progress {
-                    ui.horizontal(|ui| {
+                if let Some((frac, ref prog_text)) = active_compress_progress {
+                    ui.vertical(|ui| {
                         ui.add(
                             egui::ProgressBar::new(frac)
-                                .desired_width(ui.available_width() - 126.0)
+                                .desired_width(ui.available_width())
                                 .desired_height(10.0)
                                 .fill(ACCENT_BRAND),
                         );
-                        ui.label(
-                            RichText::new(format!("{:.0}%", frac * 100.0))
-                                .monospace()
-                                .size(11.5)
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let cbtn = egui::Button::new(
-                                RichText::new("Отмена").size(12.0).color(TEXT_PRIMARY),
-                            )
-                            .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(72.0, 28.0));
-                            if ui.add(cbtn).clicked() {
-                                cancel_job = true;
-                            }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(prog_text)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let cbtn = egui::Button::new(
+                                    RichText::new("Отмена").size(12.0).color(TEXT_PRIMARY),
+                                )
+                                .fill(BG_ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(76.0, 28.0));
+                                if ui.add(cbtn).clicked() {
+                                    cancel_job = true;
+                                }
+                            });
                         });
                     });
                 } else if let Some(ref res) = modal.finished_output {
@@ -8135,4 +8259,44 @@ fn pick_filesystem_dialog(pick_folders: bool) -> Option<PathBuf> {
         }
     }
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_eta_tracker_skips_warmup_and_formats_speed_and_remaining_time() {
+        let t0 = Instant::now();
+        let mut tracker = CompressEtaTracker::new(120.0, t0);
+
+        // During the first 1.5 s warm-up, ETA must stay hidden to avoid jumpy estimates.
+        assert!(tracker.update(0.05, t0 + Duration::from_millis(800)).is_none());
+        assert_eq!(format_compress_progress_label(0.05, None), "5%");
+
+        // After 2.0 s at 4% of 120 s (= 4.8 s processed -> 2.4x speed, 115.2 s left -> ~48 s).
+        let snap1 = tracker
+            .update(0.04, t0 + Duration::from_secs(2))
+            .expect("ETA should activate after warm-up");
+        assert!((snap1.speed_x - 2.4).abs() < 0.05, "speed={}", snap1.speed_x);
+        assert!((snap1.eta_secs - 48.0).abs() < 1.5, "eta={}", snap1.eta_secs);
+        assert_eq!(
+            format_compress_progress_label(0.04, Some(snap1)),
+            "4% • ~48 с • 2.4x"
+        );
+
+        // Minute formatting (> 60 s) and NaN/inf resilience.
+        assert_eq!(format_eta_duration(75.0), "~1 мин 15 с");
+        assert_eq!(format_eta_duration(120.0), "~2 мин");
+        assert_eq!(format_eta_duration(0.2), "<1 с");
+        assert_eq!(format_eta_duration(f64::NAN), "—");
+        assert_eq!(format_eta_duration(f64::INFINITY), "—");
+
+        let mut inf_tracker = CompressEtaTracker::new(f64::INFINITY, t0);
+        assert!(inf_tracker.update(f64::NAN, t0 + Duration::from_secs(3)).is_none());
+        let ok = inf_tracker
+            .update(0.5, t0 + Duration::from_secs(3))
+            .expect("finite clamped duration should still compute ETA");
+        assert!(ok.eta_secs.is_finite() && ok.speed_x.is_finite());
+    }
 }

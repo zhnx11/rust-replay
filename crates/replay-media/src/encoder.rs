@@ -12,9 +12,9 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoEncodeQP,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformDrainComplete, METransformHaveOutput,
     METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
@@ -178,6 +178,58 @@ pub struct EncoderConfig {
     pub quality_vs_speed_override: Option<u32>,
 }
 
+/// Resolved Media Foundation rate-control parameters computed from [`EncoderConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedRateControl {
+    /// Peak-constrained VBR (`eAVEncCommonRateControlMode_PeakConstrainedVBR`) with hard
+    /// `MeanBitRate`, `MaxBitRate`, and 2-second VBV `BufferSize` enforced across AMD, NVIDIA,
+    /// and Intel hardware MFTs. Used for `Vbr` and for `Quality` whenever a `bitrate_mbps` cap
+    /// is configured so high-motion scenes (e.g. 1440p60 racing) can never explode to 500+ Mbps.
+    PeakConstrainedVbr {
+        mean_bps: u32,
+        peak_bps: u32,
+        vbv_bytes: u32,
+    },
+    /// Constant bitrate (`eAVEncCommonRateControlMode_CBR`) with tight peak ceiling.
+    Cbr {
+        mean_bps: u32,
+        peak_bps: u32,
+        vbv_bytes: u32,
+    },
+    /// Uncapped constant-QP mode (`eAVEncCommonRateControlMode_Quality`), used ONLY when
+    /// `bitrate == 0` (no bitrate ceiling requested). Uses `CODECAPI_AVEncVideoEncodeQP` (`u64`)
+    /// without an overriding high `CODECAPI_AVEncCommonQuality`.
+    PureCqp {
+        qp_u64: u64,
+        fallback_mf_quality: u32,
+        safety_peak_bps: u32,
+        hint_avg_bps: u32,
+    },
+}
+
+impl ResolvedRateControl {
+    pub fn avg_bitrate_bps(self) -> u32 {
+        match self {
+            ResolvedRateControl::PeakConstrainedVbr { mean_bps, .. }
+            | ResolvedRateControl::Cbr { mean_bps, .. } => mean_bps,
+            ResolvedRateControl::PureCqp { hint_avg_bps, .. } => hint_avg_bps,
+        }
+    }
+}
+
+/// Packs `(qp_i, qp_p, qp_b)` into the 64-bit `VT_UI8` format expected by
+/// `CODECAPI_AVEncVideoEncodeQP` (bits 0..16 = I, 16..32 = P, 32..48 = B).
+#[inline]
+fn pack_encode_qp_u64(qp_i: u16, qp_p: u16, qp_b: u16) -> u64 {
+    (qp_i as u64) | ((qp_p as u64) << 16) | ((qp_b as u64) << 32)
+}
+
+#[inline]
+fn compute_vbv_buffer_bytes(mean_bps: u32) -> u32 {
+    // 2-second VBV buffer in bytes (`mean_bps * 2 / 8`), clamped to [512 KB, 32 MB].
+    ((mean_bps as u64).saturating_mul(2) / 8).clamp(512 * 1024, 32 * 1024 * 1024) as u32
+}
+
 impl EncoderConfig {
     #[allow(clippy::too_many_arguments)]
     pub fn from_app_settings(
@@ -240,26 +292,95 @@ impl EncoderConfig {
         }
     }
 
-    /// Computes codec-adjusted target bitrate in bps: AV1 needs ~30% less bitrate than H.264
-    /// and HEVC needs ~18% less for equivalent visual sharpness in VBR/Quality modes.
-    pub fn effective_bitrate_for_codec(&self, codec: VideoCodec) -> u32 {
-        let base = self.bitrate.max(1_000_000) as u64;
-        let scaled = match self.rate_control {
-            RateControlMode::Cbr => base,
-            RateControlMode::Vbr | RateControlMode::Quality => match codec {
-                VideoCodec::Av1 => base * 70 / 100,
-                VideoCodec::Hevc => base * 82 / 100,
-                VideoCodec::H264 => base,
-            },
-        };
-        scaled.clamp(2_000_000, 60_000_000) as u32
+    /// Resolves exact Media Foundation rate-control parameters (`MeanBitRate`, `MaxBitRate`,
+    /// `BufferSize`, or pure `AVEncVideoEncodeQP`) for the selected codec and user bitrate budget.
+    pub fn resolved_rate_control(&self, codec: VideoCodec) -> ResolvedRateControl {
+        let qp = self.quality_qp.clamp(16, 35);
+        match self.rate_control {
+            RateControlMode::Cbr => {
+                let mean_bps = self.bitrate.clamp(2_000_000, 60_000_000);
+                // Keep CBR tightly bounded (`1.1x` peak headroom so strict MFTs never reject MaxBitRate).
+                let peak_bps = ((mean_bps as u64).saturating_mul(11) / 10).min(66_000_000) as u32;
+                let vbv_bytes = compute_vbv_buffer_bytes(mean_bps);
+                ResolvedRateControl::Cbr {
+                    mean_bps,
+                    peak_bps,
+                    vbv_bytes,
+                }
+            }
+            RateControlMode::Vbr => {
+                let mean_bps = self.bitrate.clamp(2_000_000, 60_000_000);
+                let peak_bps = ((mean_bps as u64).saturating_mul(3) / 2).min(90_000_000) as u32;
+                let vbv_bytes = compute_vbv_buffer_bytes(mean_bps);
+                ResolvedRateControl::PeakConstrainedVbr {
+                    mean_bps,
+                    peak_bps,
+                    vbv_bytes,
+                }
+            }
+            RateControlMode::Quality => {
+                if self.bitrate > 0 {
+                    // When the user configures `bitrate_mbps`, enforce a REAL bitrate ceiling via
+                    // `PeakConstrainedVBR` on all GPUs (AMD AMF, NVIDIA NVENC, Intel QSV): hardware
+                    // MFTs ignore `AVEncCommonMaxBitRate` in `eAVEncCommonRateControlMode_Quality`,
+                    // which caused 1440p60 AV1 scenes (e.g. Forza Horizon 6) to spike to 520+ Mbps.
+                    // Higher QP (> 23, e.g. Compact preset QP 29) softly reduces the mean target
+                    // below the configured cap, while QP <= 23 targets the exact user `bitrate_mbps`.
+                    let cap_bps = self.bitrate.clamp(2_000_000, 60_000_000);
+                    let qp_scale_pct = if qp <= 23 {
+                        100u64
+                    } else {
+                        (100u64.saturating_sub(((qp - 23) as u64).saturating_mul(3))).clamp(60, 100)
+                    };
+                    let mean_bps = ((cap_bps as u64) * qp_scale_pct / 100)
+                        .clamp(2_000_000, cap_bps as u64) as u32;
+                    let peak_bps = ((mean_bps as u64).saturating_mul(3) / 2)
+                        .min(((cap_bps as u64).saturating_mul(3) / 2).min(90_000_000))
+                        as u32;
+                    let vbv_bytes = compute_vbv_buffer_bytes(mean_bps);
+                    ResolvedRateControl::PeakConstrainedVbr {
+                        mean_bps,
+                        peak_bps,
+                        vbv_bytes,
+                    }
+                } else {
+                    // Explicit uncapped CQP (`bitrate == 0`): pass `CODECAPI_AVEncVideoEncodeQP`
+                    // directly without setting an overriding high `AVEncCommonQuality`.
+                    let (qp_i, qp_p, qp_b) = match codec {
+                        // AV1 qindex scale (`0..=255`): map H.264-style QP 16..35 -> qindex 64..140.
+                        VideoCodec::Av1 => {
+                            let base = (qp * 4).clamp(64, 180) as u16;
+                            (base, base.saturating_add(8).min(220), base.saturating_add(16).min(235))
+                        }
+                        VideoCodec::Hevc | VideoCodec::H264 => {
+                            let base = qp as u16;
+                            (base, base.saturating_add(2).min(51), base.saturating_add(4).min(51))
+                        }
+                    };
+                    ResolvedRateControl::PureCqp {
+                        qp_u64: pack_encode_qp_u64(qp_i, qp_p, qp_b),
+                        fallback_mf_quality: self.mf_common_quality(),
+                        safety_peak_bps: 40_000_000,
+                        hint_avg_bps: 15_000_000,
+                    }
+                }
+            }
+        }
     }
 
-    /// Maps visual QP (`16..=35`) onto Media Foundation's `CODECAPI_AVEncCommonQuality` (`0..=100`,
-    /// where higher = sharper video): QP 20 -> 84, QP 25 -> 72, QP 29 -> 62.
+    /// Returns the resolved target average bitrate in bps for `MF_MT_AVG_BITRATE` and
+    /// `CODECAPI_AVEncCommonMeanBitRate`.
+    pub fn effective_bitrate_for_codec(&self, codec: VideoCodec) -> u32 {
+        self.resolved_rate_control(codec).avg_bitrate_bps()
+    }
+
+    /// Conservative fallback mapping from visual QP (`16..=35`) onto Media Foundation's
+    /// `CODECAPI_AVEncCommonQuality` (`0..=100`), used ONLY when a driver rejects
+    /// `CODECAPI_AVEncVideoEncodeQP` in pure CQP (`bitrate == 0`) mode:
+    /// QP 20 -> 60, QP 23 -> 54, QP 29 -> 42 (prevents near-lossless 500+ Mbps spikes).
     pub fn mf_common_quality(&self) -> u32 {
         let qp = self.quality_qp.clamp(16, 35);
-        134u32.saturating_sub(qp * 25 / 10).clamp(45, 95)
+        100u32.saturating_sub(qp.saturating_mul(2)).clamp(30, 70)
     }
 
     pub fn mf_nominal_range(&self) -> u32 {
@@ -1297,16 +1418,124 @@ impl HardwareEncoder {
             return;
         };
 
-        let target_bitrate = config.effective_bitrate_for_codec(codec);
-        let peak_bitrate = target_bitrate.saturating_mul(3) / 2;
-        // 2-second VBV buffer in bytes (`bitrate_bps * 2 / 8`) so rapid flicks and explosions
-        // don't collapse sharpness under rate control without adding extra GPU load.
-        let vbv_buffer_bytes =
-            ((target_bitrate as u64).saturating_mul(2) / 8).min(u32::MAX as u64) as u32;
+        let resolved_rc = config.resolved_rate_control(codec);
 
-        match config.rate_control {
-            RateControlMode::Quality => {
-                let mf_quality = config.mf_common_quality();
+        match resolved_rc {
+            ResolvedRateControl::PeakConstrainedVbr {
+                mean_bps,
+                peak_bps,
+                vbv_bytes,
+            } => {
+                let mut active_mode = "PeakConstrainedVBR";
+                let vbr_peak =
+                    VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+                if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr_peak) }
+                    .is_err()
+                {
+                    let vbr_unconstrained =
+                        VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
+                    if unsafe {
+                        codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr_unconstrained)
+                    }
+                    .is_ok()
+                    {
+                        active_mode = "UnconstrainedVBR";
+                    } else {
+                        active_mode = "CBR(Fallback)";
+                        set_codec_u32(
+                            &codec_api,
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            eAVEncCommonRateControlMode_CBR.0 as u32,
+                            "RateControlMode=CBR(Fallback)",
+                            stage,
+                        );
+                    }
+                }
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    mean_bps,
+                    "MeanBitRate",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    peak_bps,
+                    "MaxBitRate",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    vbv_bytes,
+                    "BufferSize(2sVBV)",
+                    stage,
+                );
+                if stage == "post-type" {
+                    info!(
+                        codec = codec.short_name(),
+                        requested_mode = ?config.rate_control,
+                        active_mode,
+                        qp = config.quality_qp,
+                        mean_mbps = format_args!("{:.1}", mean_bps as f64 / 1_000_000.0),
+                        peak_mbps = format_args!("{:.1}", peak_bps as f64 / 1_000_000.0),
+                        vbv_bytes,
+                        gop = config.gop_size,
+                        "Rate control active: PeakConstrainedVBR"
+                    );
+                }
+            }
+            ResolvedRateControl::Cbr {
+                mean_bps,
+                peak_bps,
+                vbv_bytes,
+            } => {
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_CBR.0 as u32,
+                    "RateControlMode=CBR",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    mean_bps,
+                    "MeanBitRate",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    peak_bps,
+                    "MaxBitRate(1.1x)",
+                    stage,
+                );
+                set_codec_u32(
+                    &codec_api,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    vbv_bytes,
+                    "BufferSize(2sVBV)",
+                    stage,
+                );
+                if stage == "post-type" {
+                    info!(
+                        codec = codec.short_name(),
+                        mean_mbps = format_args!("{:.1}", mean_bps as f64 / 1_000_000.0),
+                        peak_mbps = format_args!("{:.1}", peak_bps as f64 / 1_000_000.0),
+                        vbv_bytes,
+                        gop = config.gop_size,
+                        "Rate control active: CBR"
+                    );
+                }
+            }
+            ResolvedRateControl::PureCqp {
+                qp_u64,
+                fallback_mf_quality,
+                safety_peak_bps,
+                hint_avg_bps,
+            } => {
                 let rc_quality = VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32);
                 let quality_ok = unsafe {
                     codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_quality)
@@ -1314,39 +1543,47 @@ impl HardwareEncoder {
                 .is_ok();
 
                 if quality_ok {
-                    set_codec_u32(
-                        &codec_api,
-                        &CODECAPI_AVEncCommonQuality,
-                        mf_quality,
-                        "CommonQuality(CQP)",
-                        stage,
-                    );
-                    set_codec_u32(
+                    // Prefer explicit `CODECAPI_AVEncVideoEncodeQP` (VT_UI8) without setting an
+                    // overriding `CODECAPI_AVEncCommonQuality`; only fall back to conservative
+                    // `AVEncCommonQuality` if the driver rejects `AVEncVideoEncodeQP`.
+                    let qp_var = VARIANT::from(qp_u64);
+                    let qp_ok =
+                        unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoEncodeQP, &qp_var) }
+                            .is_ok();
+                    if !qp_ok {
+                        set_codec_u32(
+                            &codec_api,
+                            &CODECAPI_AVEncCommonQuality,
+                            fallback_mf_quality,
+                            "CommonQuality(CQPFallback)",
+                            stage,
+                        );
+                    }
+                    set_codec_u32_quiet_einval(
                         &codec_api,
                         &CODECAPI_AVEncCommonMaxBitRate,
-                        peak_bitrate,
-                        "MaxBitRate(QualityCap)",
+                        safety_peak_bps,
+                        "MaxBitRate(SafetyCap)",
                         stage,
                     );
                     if stage == "post-type" {
                         info!(
                             codec = codec.short_name(),
                             qp = config.quality_qp,
-                            mf_quality,
-                            peak_mbps = format_args!("{:.1}", peak_bitrate as f64 / 1_000_000.0),
+                            encode_qp_applied = qp_ok,
+                            fallback_mf_quality = if qp_ok { 0 } else { fallback_mf_quality },
+                            safety_peak_mbps =
+                                format_args!("{:.1}", safety_peak_bps as f64 / 1_000_000.0),
                             gop = config.gop_size,
-                            "Rate control active: Quality (CQP)"
+                            "Rate control active: Pure CQP (Quality)"
                         );
                     }
                 } else {
-                    // Driver rejected Quality mode: fall back transparently to PeakConstrainedVBR
-                    // with a QP-tuned codec-efficient mean bitrate so files stay small and crisp.
-                    let qp_factor = ((42u64.saturating_sub(config.quality_qp as u64)) * 100 / 22)
-                        .clamp(45, 100);
-                    let vbr_mean = ((target_bitrate as u64) * qp_factor / 100)
-                        .clamp(2_000_000, target_bitrate as u64) as u32;
-                    let vbr_peak = vbr_mean.saturating_mul(3) / 2;
-                    let vbr_rc = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+                    let vbr_peak_bps =
+                        ((hint_avg_bps as u64).saturating_mul(3) / 2).min(60_000_000) as u32;
+                    let vbv_bytes = compute_vbv_buffer_bytes(hint_avg_bps);
+                    let vbr_rc =
+                        VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
                     if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr_rc) }
                         .is_err()
                     {
@@ -1361,21 +1598,21 @@ impl HardwareEncoder {
                     set_codec_u32(
                         &codec_api,
                         &CODECAPI_AVEncCommonMeanBitRate,
-                        vbr_mean,
+                        hint_avg_bps,
                         "MeanBitRate(VBRFallback)",
                         stage,
                     );
                     set_codec_u32(
                         &codec_api,
                         &CODECAPI_AVEncCommonMaxBitRate,
-                        vbr_peak,
+                        vbr_peak_bps,
                         "MaxBitRate(VBRFallback)",
                         stage,
                     );
                     set_codec_u32(
                         &codec_api,
                         &CODECAPI_AVEncCommonBufferSize,
-                        vbv_buffer_bytes,
+                        vbv_bytes,
                         "BufferSize(2sVBV)",
                         stage,
                     );
@@ -1383,97 +1620,13 @@ impl HardwareEncoder {
                         info!(
                             codec = codec.short_name(),
                             qp = config.quality_qp,
-                            mean_mbps = format_args!("{:.1}", vbr_mean as f64 / 1_000_000.0),
-                            peak_mbps = format_args!("{:.1}", vbr_peak as f64 / 1_000_000.0),
+                            mean_mbps = format_args!("{:.1}", hint_avg_bps as f64 / 1_000_000.0),
+                            peak_mbps = format_args!("{:.1}", vbr_peak_bps as f64 / 1_000_000.0),
+                            vbv_bytes,
                             gop = config.gop_size,
                             "Driver does not support Quality mode; using PeakConstrainedVBR fallback"
                         );
                     }
-                }
-            }
-            RateControlMode::Cbr => {
-                set_codec_u32(
-                    &codec_api,
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    eAVEncCommonRateControlMode_CBR.0 as u32,
-                    "RateControlMode=CBR",
-                    stage,
-                );
-                set_codec_u32(
-                    &codec_api,
-                    &CODECAPI_AVEncCommonMeanBitRate,
-                    target_bitrate,
-                    "MeanBitRate",
-                    stage,
-                );
-                set_codec_u32(
-                    &codec_api,
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    peak_bitrate,
-                    "MaxBitRate(1.5x)",
-                    stage,
-                );
-                set_codec_u32(
-                    &codec_api,
-                    &CODECAPI_AVEncCommonBufferSize,
-                    vbv_buffer_bytes,
-                    "BufferSize(2sVBV)",
-                    stage,
-                );
-                if stage == "post-type" {
-                    info!(
-                        codec = codec.short_name(),
-                        target_mbps = format_args!("{:.1}", target_bitrate as f64 / 1_000_000.0),
-                        peak_mbps = format_args!("{:.1}", peak_bitrate as f64 / 1_000_000.0),
-                        vbv_bytes = vbv_buffer_bytes,
-                        gop = config.gop_size,
-                        "Rate control active: CBR"
-                    );
-                }
-            }
-            RateControlMode::Vbr => {
-                let vbr_peak = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
-                if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr_peak) }
-                    .is_err()
-                {
-                    set_codec_u32(
-                        &codec_api,
-                        &CODECAPI_AVEncCommonRateControlMode,
-                        eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
-                        "RateControlMode=UnconstrainedVBR",
-                        stage,
-                    );
-                }
-                set_codec_u32(
-                    &codec_api,
-                    &CODECAPI_AVEncCommonMeanBitRate,
-                    target_bitrate,
-                    "MeanBitRate",
-                    stage,
-                );
-                set_codec_u32(
-                    &codec_api,
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    peak_bitrate,
-                    "MaxBitRate(1.5x)",
-                    stage,
-                );
-                set_codec_u32(
-                    &codec_api,
-                    &CODECAPI_AVEncCommonBufferSize,
-                    vbv_buffer_bytes,
-                    "BufferSize(2sVBV)",
-                    stage,
-                );
-                if stage == "post-type" {
-                    info!(
-                        codec = codec.short_name(),
-                        target_mbps = format_args!("{:.1}", target_bitrate as f64 / 1_000_000.0),
-                        peak_mbps = format_args!("{:.1}", peak_bitrate as f64 / 1_000_000.0),
-                        vbv_bytes = vbv_buffer_bytes,
-                        gop = config.gop_size,
-                        "Rate control active: VBR"
-                    );
                 }
             }
         }
@@ -1891,6 +2044,112 @@ mod tests {
         assert_eq!(
             cfg.resolved_quality_vs_speed("AMDav1Encoder"),
             QUALITY_VS_SPEED_FLOOR
+        );
+    }
+
+    #[test]
+    fn rate_control_enforces_peak_constrained_vbr_when_bitrate_is_set() {
+        // Reproduces exact Forza Horizon 6 settings: 1440p60 AV1, Quality, qp=23, bitrate=15 Mbps.
+        // MUST resolve to PeakConstrainedVBR with Mean=15 Mbps, Peak=22.5 Mbps, VBV=3.75 MB (2s)
+        // instead of uncapped CQP that spiked to 528 Mbps.
+        let cfg = EncoderConfig::from_app_settings(
+            2560,
+            1440,
+            60,
+            15,
+            2,
+            RateControlMode::Quality,
+            23,
+            ColorRangeMode::Full,
+            EncoderLatencyMode::Quality,
+            CodecChoice::Av1,
+        );
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
+            assert_eq!(
+                cfg.resolved_rate_control(codec),
+                ResolvedRateControl::PeakConstrainedVbr {
+                    mean_bps: 15_000_000,
+                    peak_bps: 22_500_000,
+                    vbv_bytes: 3_750_000,
+                }
+            );
+        }
+
+        // Higher QP (e.g. Compact preset QP=29, bitrate=10 Mbps) lowers mean target below cap.
+        let compact = EncoderConfig::from_app_settings(
+            1920,
+            1080,
+            60,
+            10,
+            2,
+            RateControlMode::Quality,
+            29,
+            ColorRangeMode::Full,
+            EncoderLatencyMode::Quality,
+            CodecChoice::Auto,
+        );
+        assert_eq!(
+            compact.resolved_rate_control(VideoCodec::Av1),
+            ResolvedRateControl::PeakConstrainedVbr {
+                mean_bps: 8_200_000,
+                peak_bps: 12_300_000,
+                vbv_bytes: 2_050_000,
+            }
+        );
+
+        // Explicit uncapped CQP (`bitrate_mbps == 0`) uses AVEncVideoEncodeQP (VT_UI8) with
+        // codec-scaled QP and conservative fallback quality (never 77+).
+        let pure_cqp = EncoderConfig::from_app_settings(
+            2560,
+            1440,
+            60,
+            0,
+            2,
+            RateControlMode::Quality,
+            23,
+            ColorRangeMode::Full,
+            EncoderLatencyMode::Quality,
+            CodecChoice::Av1,
+        );
+        assert_eq!(
+            pure_cqp.resolved_rate_control(VideoCodec::Av1),
+            ResolvedRateControl::PureCqp {
+                qp_u64: pack_encode_qp_u64(92, 100, 108),
+                fallback_mf_quality: 54,
+                safety_peak_bps: 40_000_000,
+                hint_avg_bps: 15_000_000,
+            }
+        );
+        assert_eq!(
+            pure_cqp.resolved_rate_control(VideoCodec::H264),
+            ResolvedRateControl::PureCqp {
+                qp_u64: pack_encode_qp_u64(23, 25, 27),
+                fallback_mf_quality: 54,
+                safety_peak_bps: 40_000_000,
+                hint_avg_bps: 15_000_000,
+            }
+        );
+
+        // CBR keeps tight 1.1x peak tolerance around exact target bitrate.
+        let cbr = EncoderConfig::from_app_settings(
+            1920,
+            1080,
+            60,
+            20,
+            2,
+            RateControlMode::Cbr,
+            23,
+            ColorRangeMode::Full,
+            EncoderLatencyMode::LowLatency,
+            CodecChoice::H264,
+        );
+        assert_eq!(
+            cbr.resolved_rate_control(VideoCodec::H264),
+            ResolvedRateControl::Cbr {
+                mean_bps: 20_000_000,
+                peak_bps: 22_000_000,
+                vbv_bytes: 5_000_000,
+            }
         );
     }
 }

@@ -256,17 +256,27 @@ pub fn preset_chip(
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(12, 10))
+        .inner_margin(Margin::symmetric(10, 9))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(title)
-                    .family(semibold_family())
-                    .size(13.0)
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(2.0);
-            ui.label(RichText::new(sub).size(11.5).color(TEXT_SECONDARY));
+            // Explicitly use non-justified top-down layout so `ui.columns(3)` never stretches
+            // inter-character spacing or wraps titles mid-word on narrow preset cards.
+            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .family(semibold_family())
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Truncate),
+                );
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(sub).size(11.0).color(TEXT_SECONDARY))
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                );
+            });
         })
         .response
         .interact(Sense::click());

@@ -15,17 +15,18 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
-    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -1202,6 +1203,51 @@ impl OfflineGpuScaler {
             full_range,
         )?;
 
+        let idx = self.pool_idx;
+        self.pool_idx = (self.pool_idx + 1) % self.pool.len();
+        let (out_tex, out_view) = &self.pool[idx];
+
+        // Fast path: when source is already 1:1 NV12 with no scaling needed (e.g. 1440p -> 1440p
+        // in Balanced / High presets), copy directly via hardware VRAM DMA (`CopySubresourceRegion`)
+        // instead of running a full `ID3D11VideoProcessor::VideoProcessorBlt` shader pass!
+        // Explicitly verify D3D11 NV12 CopySubresourceRegion invariants (even box, single mip/sample,
+        // valid array slice) so odd/non-standard decoder surfaces fall through safely to VideoProcessorBlt.
+        if desc.Format == DXGI_FORMAT_NV12
+            && desc.MipLevels == 1
+            && desc.SampleDesc.Count == 1
+            && subresource_idx < desc.ArraySize.max(1)
+            && eff_w == out_w
+            && eff_h == out_h
+            && out_w.is_multiple_of(2)
+            && out_h.is_multiple_of(2)
+            && desc.Width >= out_w
+            && desc.Height >= out_h
+        {
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: out_w,
+                bottom: out_h,
+                back: 1,
+            };
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    out_tex,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &src_tex,
+                    subresource_idx,
+                    Some(&src_box),
+                );
+                self.context.Flush();
+            }
+            self.frame_idx = self.frame_idx.wrapping_add(1);
+            return Ok(out_tex.clone());
+        }
+
         let key = (raw_tex as usize, subresource_idx);
         let in_view = if let Some((_, v)) = self.cached_in_views.iter().find(|(k, _)| *k == key) {
             v.clone()
@@ -1231,9 +1277,6 @@ impl OfflineGpuScaler {
             view
         };
 
-        let idx = self.pool_idx;
-        self.pool_idx = (self.pool_idx + 1) % self.pool.len();
-        let (out_tex, out_view) = &self.pool[idx];
         let processor = self.processor.as_ref().context("Missing VideoProcessor")?;
 
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -1271,9 +1314,24 @@ impl Drop for OfflineGpuScaler {
     }
 }
 
-/// Dedicated offline hardware video MFT (`H.264 High` -> `HEVC Main`) configured for maximum
-/// quality-per-megabyte (`AVLowLatencyMode=false`, `QualityVsSpeed=85`, `PeakConstrainedVBR`,
-/// 2s VBV, `CABAC=true`, monotonic `DefaultBPictureCount=0` for 100% seekable MP4s).
+/// Selects a fast hardware `CODECAPI_AVEncCommonQualityVsSpeed` tier for offline GPU compression.
+/// On AMD AMF MFTs (`AMDh264Encoder` / `AMDh265Encoder`), `QualityVsSpeed >= 74` (previously `85`)
+/// activates slow multi-pass Pre-Analysis (~0.8x realtime at 1440p60 on RX 9070 XT). Keeping AMD
+/// at `50` and NVIDIA/Intel at `60` unlocks multi-x VCN/NVENC/QSV throughput while preserving
+/// PeakConstrainedVBR + 2s VBV + CABAC visual sharpness.
+#[inline]
+fn select_offline_quality_vs_speed(mft_name: &str) -> u32 {
+    let lower = mft_name.to_ascii_lowercase();
+    if lower.contains("amd") || lower.contains("radeon") {
+        50
+    } else {
+        60
+    }
+}
+
+/// Dedicated offline hardware video MFT (`H.264 High` -> `HEVC Main`) configured for fast,
+/// high-efficiency offline transcoding (`PeakConstrainedVBR`, 2s VBV, `CABAC=true`, monotonic
+/// `DefaultBPictureCount=0` for 100% seekable MP4s, fast vendor-tuned `QualityVsSpeed`).
 /// Completely isolated from real-time `encoder.rs` / `engine.rs`.
 struct OfflineHwMft {
     mft: Option<IMFTransform>,
@@ -1341,14 +1399,15 @@ impl OfflineHwMft {
                     full_range,
                 ) {
                     Ok(enc) => {
+                        let qvs = select_offline_quality_vs_speed(&enc.mft_name);
                         info!(
                             codec = label,
                             mft = %enc.mft_name,
                             out_res = format_args!("{out_w}x{out_h}"),
                             video_kbps = bitrate_bps / 1000,
-                            qvs = 85,
+                            qvs,
                             is_async = enc.is_async,
-                            "Offline zero-copy GPU MFT ready (PeakVBR, QualityVsSpeed=85)"
+                            "Offline zero-copy GPU MFT ready (PeakVBR, fast HW QualityVsSpeed)"
                         );
                         return Ok(enc);
                     }
@@ -1495,7 +1554,7 @@ impl OfflineHwMft {
 
     fn apply_offline_codec_api(
         mft: &IMFTransform,
-        _mft_name: &str,
+        mft_name: &str,
         subtype: GUID,
         bitrate_bps: u32,
         gop_frames: u32,
@@ -1505,7 +1564,7 @@ impl OfflineHwMft {
         };
         let max_bps = ((bitrate_bps as u64) * 115 / 100).min(u32::MAX as u64) as u32;
         let vbv_bytes = ((bitrate_bps as u64) * 2 / 8).clamp(256 * 1024, 24 * 1024 * 1024) as u32;
-        let target_qvs: u32 = 85;
+        let target_qvs: u32 = select_offline_quality_vs_speed(mft_name);
         let low_latency = false;
 
         unsafe {
@@ -2295,6 +2354,249 @@ fn write_compressed_video_packet(
     Ok(())
 }
 
+struct SendOfflineMediaType(IMFMediaType);
+unsafe impl Send for SendOfflineMediaType {}
+
+struct PassthroughAudioTrack {
+    media_type: SendOfflineMediaType,
+    packets: Vec<OfflineEncodedPacket>,
+}
+
+enum OfflineAudioPayload {
+    Pcm(MixedAudioTrack),
+    PassthroughAac(PassthroughAudioTrack),
+}
+
+impl OfflineAudioPayload {
+    fn is_non_empty(&self) -> bool {
+        match self {
+            OfflineAudioPayload::Pcm(m) => !m.pcm.is_empty(),
+            OfflineAudioPayload::PassthroughAac(p) => !p.packets.is_empty(),
+        }
+    }
+
+    fn mode_label(&self) -> &'static str {
+        match self {
+            OfflineAudioPayload::Pcm(_) => "pcm-reencode",
+            OfflineAudioPayload::PassthroughAac(_) => "aac-passthrough",
+        }
+    }
+}
+
+/// Checks whether a clip's single AAC audio stream can be copied losslessly without decoding and
+/// re-encoding (e.g. `Balanced` / `High` presets where `audio_bitrate_kbps >= 128` and default
+/// 1.0x volume balance is selected). Tight Discord presets (`< 128 kbps`) and 2-track mixes still
+/// decode and re-encode to hit their target size or custom audio balance.
+#[inline]
+fn should_try_aac_passthrough(audio_bitrate_kbps: u32, audio_mix: AudioMixSettings) -> bool {
+    audio_bitrate_kbps >= 128 && (audio_mix.game_volume - 1.0).abs() < 0.01
+}
+
+/// Attempts zero-decode AAC packet extraction when the source has exactly 1 compatible AAC audio
+/// stream (`<= 256 kbps`). Returns `Ok(None)` when remixing or re-encoding is needed so caller
+/// falls back transparently to `decode_and_mix_audio_pcm16`.
+fn try_extract_passthrough_aac(
+    src_path: &Path,
+    in_hns: i64,
+    out_hns: Option<i64>,
+    cancel: &Arc<AtomicBool>,
+    child_cancel: Option<&AtomicBool>,
+) -> Result<Option<PassthroughAudioTrack>> {
+    let is_cancelled = || {
+        cancel.load(Ordering::Relaxed)
+            || child_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+    let src_url = HSTRING::from(src_path.as_os_str());
+    let reader: IMFSourceReader = unsafe { MFCreateSourceReaderFromURL(&src_url, None)? };
+
+    let mut audio_streams: Vec<(u32, IMFMediaType)> = Vec::new();
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+    }
+    for idx in 0..16u32 {
+        let mt = match unsafe { reader.GetNativeMediaType(idx, 0) } {
+            Ok(t) => t,
+            Err(_) => break,
+        };
+        if unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) }.ok() == Some(MFMediaType_Audio) {
+            audio_streams.push((idx, mt));
+        }
+    }
+
+    if audio_streams.len() != 1 {
+        return Ok(None);
+    }
+    let (stream_idx, native_mt) = audio_streams.remove(0);
+    if unsafe { native_mt.GetGUID(&MF_MT_SUBTYPE) }.ok() != Some(MFAudioFormat_AAC) {
+        return Ok(None);
+    }
+    // MP4 IMFSinkWriter passthrough requires raw AAC payload (`MF_MT_AAC_PAYLOAD_TYPE == 0`),
+    // valid channel count, and valid sample rate; ADTS or malformed headers fall back to PCM re-encode.
+    let payload_type = unsafe { native_mt.GetUINT32(&MF_MT_AAC_PAYLOAD_TYPE).unwrap_or(0) };
+    let channels = unsafe { native_mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0) };
+    let sample_rate = unsafe { native_mt.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0) };
+    if payload_type != 0 || channels == 0 || sample_rate == 0 {
+        return Ok(None);
+    }
+    let avg_bps = unsafe { native_mt.GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND).unwrap_or(0) }
+        .saturating_mul(8);
+    if avg_bps > 256_000 {
+        return Ok(None);
+    }
+
+    let cloned_mt = unsafe { MFCreateMediaType()? };
+    unsafe {
+        native_mt.CopyAllItems(&cloned_mt)?;
+        reader.SetStreamSelection(stream_idx, true)?;
+    }
+
+    if in_hns > 500_000 {
+        let pv = PROPVARIANT::from((in_hns - 500_000).max(0));
+        let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &pv) };
+    }
+
+    let mut packets: Vec<OfflineEncodedPacket> = Vec::with_capacity(2048);
+    let default_aac_dur: i64 = 213_333; // ~21.33 ms (1024 samples @ 48 kHz)
+    loop {
+        if is_cancelled() {
+            bail!("Сжатие отменено");
+        }
+        let mut flags = 0u32;
+        let mut ts_hns = 0i64;
+        let mut sample_opt = None;
+        unsafe {
+            reader.ReadSample(
+                stream_idx,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut ts_hns),
+                Some(&mut sample_opt),
+            )?;
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            break;
+        }
+        let Some(sample) = sample_opt else {
+            continue;
+        };
+        let dur_hns = unsafe { sample.GetSampleDuration().unwrap_or(default_aac_dur) }.max(1);
+        if ts_hns + dur_hns <= in_hns - 500_000 {
+            continue;
+        }
+        if out_hns.is_some_and(|end| ts_hns > end + 500_000) {
+            break;
+        }
+        let buf = unsafe { sample.ConvertToContiguousBuffer()? };
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0u32;
+        unsafe { buf.Lock(&mut ptr, None, Some(&mut len))? };
+        if !ptr.is_null() && len > 0 {
+            let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize).to_vec() };
+            packets.push(OfflineEncodedPacket {
+                data,
+                pts_hns: ts_hns,
+                dur_hns,
+                is_keyframe: true,
+            });
+        }
+        unsafe {
+            let _ = buf.Unlock();
+        }
+    }
+    drop(reader);
+
+    if packets.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PassthroughAudioTrack {
+        media_type: SendOfflineMediaType(cloned_mt),
+        packets,
+    }))
+}
+
+fn prepare_offline_audio_payload(
+    src_path: &Path,
+    in_hns: i64,
+    out_hns: Option<i64>,
+    audio_bitrate_kbps: u32,
+    audio_mix: AudioMixSettings,
+    cancel: &Arc<AtomicBool>,
+    child_cancel: Option<&AtomicBool>,
+) -> Result<Option<OfflineAudioPayload>> {
+    let _mf = OpsMfGuard::init()?;
+    if should_try_aac_passthrough(audio_bitrate_kbps, audio_mix) {
+        match try_extract_passthrough_aac(src_path, in_hns, out_hns, cancel, child_cancel) {
+            Ok(Some(pt)) => {
+                debug!(
+                    packets = pt.packets.len(),
+                    "Using zero-reencode AAC audio passthrough for offline compression"
+                );
+                return Ok(Some(OfflineAudioPayload::PassthroughAac(pt)));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed)
+                    || child_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    return Err(err);
+                }
+                debug!(error = %err, "AAC passthrough probe failed; falling back to PCM audio re-encode");
+            }
+        }
+    }
+    Ok(decode_and_mix_audio_pcm16(
+        src_path,
+        in_hns,
+        out_hns,
+        audio_mix,
+        cancel,
+        child_cancel,
+    )?
+    .map(OfflineAudioPayload::Pcm))
+}
+
+fn write_passthrough_aac_to_writer(
+    writer: &IMFSinkWriter,
+    aud_stream_idx: u32,
+    track: &PassthroughAudioTrack,
+    video_origin_hns: i64,
+    max_duration_hns: Option<i64>,
+) -> Result<()> {
+    let mut last_pts: i64 = -1;
+    for pkt in &track.packets {
+        // Align to the nearest AAC frame boundary (`±10.6 ms` max quantization at 48 kHz) so a
+        // straddling packet before `video_origin_hns` never overlaps packet 1 in MP4 `stts`.
+        if pkt.pts_hns.saturating_add(pkt.dur_hns / 2) < video_origin_hns {
+            continue;
+        }
+        let mut rel_pts = pkt.pts_hns.saturating_sub(video_origin_hns).max(0);
+        if max_duration_hns.is_some_and(|lim| rel_pts > lim) {
+            break;
+        }
+        if rel_pts <= last_pts {
+            rel_pts = last_pts + 1;
+        }
+        last_pts = rel_pts;
+        let len = u32::try_from(pkt.data.len()).context("AAC packet > u32::MAX")?;
+        unsafe {
+            let buf = MFCreateMemoryBuffer(len)?;
+            let mut ptr = std::ptr::null_mut();
+            buf.Lock(&mut ptr, None, None)?;
+            std::ptr::copy_nonoverlapping(pkt.data.as_ptr(), ptr, pkt.data.len());
+            buf.Unlock()?;
+            buf.SetCurrentLength(len)?;
+
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            sample.SetSampleTime(rel_pts)?;
+            sample.SetSampleDuration(pkt.dur_hns)?;
+            writer.WriteSample(aud_stream_idx, &sample)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_mixed_audio_pcm16_to_writer(
     writer: &IMFSinkWriter,
     aud_stream_idx: u32,
@@ -2399,13 +2701,14 @@ fn compress_clip_gpu_zero_copy_pass(
     let out_h = req.plan.out_height.max(240) & !1;
     let gop_frames = ((fps_num / fps_den.max(1)).clamp(24, 90) * 2).min(180);
 
-    // Decode & mix 1 or 2 audio tracks in parallel while GPU transcodes video!
+    // Extract passthrough AAC (or decode & mix 1-2 audio tracks) in parallel while GPU transcodes video!
     // Uses a dedicated child cancel flag + RAII join guard so `offline-audio-mix` is ALWAYS
     // cancelled and joined on every exit path (including MFT init failure or mid-stream error).
     let audio_cancel = Arc::new(AtomicBool::new(false));
     let audio_handle = if req.plan.audio_bitrate_kbps > 0 {
         let src_clone = req.src_path.clone();
         let out_opt = req.out_secs.map(|_| out_hns);
+        let audio_kbps = req.plan.audio_bitrate_kbps;
         let mix = req.audio_mix;
         let cancel_parent = Arc::clone(cancel);
         let cancel_local = Arc::clone(&audio_cancel);
@@ -2413,13 +2716,14 @@ fn compress_clip_gpu_zero_copy_pass(
             thread::Builder::new()
                 .name("offline-audio-mix".to_string())
                 .spawn(move || {
-                    decode_and_mix_audio_pcm16(
+                    prepare_offline_audio_payload(
                         &src_clone,
                         in_hns,
                         out_opt,
+                        audio_kbps,
                         mix,
                         &cancel_parent,
-                        Some(&cancel_local),
+                        Some(cancel_local.as_ref()),
                     )
                 })
                 .context("Failed to spawn offline-audio-mix thread")?,
@@ -2430,10 +2734,10 @@ fn compress_clip_gpu_zero_copy_pass(
 
     struct AudioJoinGuard {
         cancel: Arc<AtomicBool>,
-        handle: Option<thread::JoinHandle<Result<Option<MixedAudioTrack>>>>,
+        handle: Option<thread::JoinHandle<Result<Option<OfflineAudioPayload>>>>,
     }
     impl AudioJoinGuard {
-        fn join_into(&mut self) -> Option<MixedAudioTrack> {
+        fn join_into(&mut self) -> Option<OfflineAudioPayload> {
             self.handle
                 .take()
                 .and_then(|h| h.join().ok())
@@ -2457,8 +2761,9 @@ fn compress_clip_gpu_zero_copy_pass(
         }
     }
 
-    // Spawn dedicated GPU MFT encoder + passthrough MP4 muxer thread fed via bounded(4) channel.
-    let (job_tx, job_rx) = mpsc::sync_channel::<OfflineVideoJob>(4);
+    // Spawn dedicated GPU MFT encoder + passthrough MP4 muxer thread fed via bounded(12) channel
+    // so DXVA decode + NV12 copy stay well overlapped with hardware encoding across our 32-surface VRAM pool.
+    let (job_tx, job_rx) = mpsc::sync_channel::<OfflineVideoJob>(12);
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
     let in_flight = Arc::new(AtomicU64::new(0));
     let enc_done = Arc::new(AtomicBool::new(false));
@@ -2468,6 +2773,9 @@ fn compress_clip_gpu_zero_copy_pass(
     let enc_video_origin = Arc::clone(&video_origin_hns);
     let enc_audio_cancel = Arc::clone(&audio_cancel);
     let enc_dxgi = SendDxgiMgr(scaler.dxgi_manager.clone());
+    let enc_src_path = req.src_path.clone();
+    let enc_out_hns_opt = req.out_secs.map(|_| out_hns);
+    let enc_audio_mix = req.audio_mix;
     let enc_tmp_path = tmp_path.to_path_buf();
     let enc_bitrate = req.plan.video_bitrate_bps;
     let enc_audio_kbps = req.plan.audio_bitrate_kbps;
@@ -2520,7 +2828,8 @@ fn compress_clip_gpu_zero_copy_pass(
             let open_writer_if_ready =
                 |mft: &OfflineHwMft,
                  writer_opt: &mut Option<(IMFSinkWriter, u32, Option<u32>)>,
-                 want_audio: bool|
+                 audio_payload: &mut Option<OfflineAudioPayload>,
+                 audio_mode_used: &mut &'static str|
                  -> Result<()> {
                     if writer_opt.is_some() || !mft.output_type_finalized {
                         return Ok(());
@@ -2535,27 +2844,72 @@ fn compress_clip_gpu_zero_copy_pass(
                             .context("Offline passthrough SetInputMediaType(Video) failed")?;
                         idx
                     };
-                    let aud_idx = if want_audio && enc_audio_kbps > 0 {
-                        let pcm_in = build_pcm16_48k_stereo_type()?;
-                        let mut added = None;
-                        for kbps in [enc_audio_kbps, 128, 192] {
-                            if let Ok(aac_out) = build_aac_output_type(kbps) {
-                                let ok = unsafe {
-                                    writer.AddStream(&aac_out).and_then(|idx| {
-                                        writer.SetInputMediaType(idx, &pcm_in, None)?;
-                                        Ok(idx)
-                                    })
-                                };
-                                if let Ok(idx) = ok {
-                                    added = Some(idx);
-                                    break;
+                    // Try native AAC passthrough first; if IMFSinkWriter rejects the source's AAC
+                    // header, fall back seamlessly to PCM16 decode + AAC re-encode instead of
+                    // silently dropping audio!
+                    let mut aud_idx = match audio_payload.as_ref() {
+                        Some(OfflineAudioPayload::PassthroughAac(pt))
+                            if !pt.packets.is_empty() =>
+                        {
+                            let added = unsafe {
+                                writer.AddStream(&pt.media_type.0).and_then(|idx| {
+                                    writer.SetInputMediaType(idx, &pt.media_type.0, None)?;
+                                    Ok(idx)
+                                })
+                            };
+                            match added {
+                                Ok(idx) => Some(idx),
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        "IMFSinkWriter rejected native AAC passthrough header; falling back to PCM -> AAC re-encode"
+                                    );
+                                    *audio_payload = decode_and_mix_audio_pcm16(
+                                        &enc_src_path,
+                                        in_hns,
+                                        enc_out_hns_opt,
+                                        enc_audio_mix,
+                                        &enc_cancel,
+                                        None,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .map(OfflineAudioPayload::Pcm);
+                                    *audio_mode_used = if audio_payload
+                                        .as_ref()
+                                        .is_some_and(OfflineAudioPayload::is_non_empty)
+                                    {
+                                        "pcm-reencode-fallback"
+                                    } else {
+                                        "none"
+                                    };
+                                    None
                                 }
                             }
                         }
-                        added
-                    } else {
-                        None
+                        _ => None,
                     };
+                    if aud_idx.is_none() {
+                        if let Some(OfflineAudioPayload::Pcm(m)) = audio_payload.as_ref() {
+                            if !m.pcm.is_empty() && enc_audio_kbps > 0 {
+                                let pcm_in = build_pcm16_48k_stereo_type()?;
+                                for kbps in [enc_audio_kbps, 128, 192] {
+                                    if let Ok(aac_out) = build_aac_output_type(kbps) {
+                                        let ok = unsafe {
+                                            writer.AddStream(&aac_out).and_then(|idx| {
+                                                writer.SetInputMediaType(idx, &pcm_in, None)?;
+                                                Ok(idx)
+                                            })
+                                        };
+                                        if let Ok(idx) = ok {
+                                            aud_idx = Some(idx);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     unsafe {
                         writer
                             .BeginWriting()
@@ -2570,7 +2924,8 @@ fn compress_clip_gpu_zero_copy_pass(
                  pkts: &mut Vec<OfflineEncodedPacket>,
                  writer_opt: &mut Option<(IMFSinkWriter, u32, Option<u32>)>,
                  pre_buf: &mut Vec<OfflineEncodedPacket>,
-                 want_audio: bool|
+                 audio_payload: &mut Option<OfflineAudioPayload>,
+                 audio_mode_used: &mut &'static str|
                  -> Result<()> {
                     if pkts.is_empty() {
                         return Ok(());
@@ -2582,7 +2937,7 @@ fn compress_clip_gpu_zero_copy_pass(
                     );
                     total_pkts_out += drained_n;
 
-                    open_writer_if_ready(mft, writer_opt, want_audio)?;
+                    open_writer_if_ready(mft, writer_opt, audio_payload, audio_mode_used)?;
                     if let Some((ref writer, vid_idx, _)) = *writer_opt {
                         let mut write_rebased = |mut p: OfflineEncodedPacket| -> Result<()> {
                             let origin = *first_out_vid_pts.get_or_insert(p.pts_hns);
@@ -2603,18 +2958,25 @@ fn compress_clip_gpu_zero_copy_pass(
                     Ok(())
                 };
 
-            // Determine whether we will write audio (join audio thread only when muxing audio).
-            let mut audio_track_opt: Option<MixedAudioTrack> = None;
+            // Join audio thread lazily once the first video packet arrives (so audio prep runs in parallel).
+            let mut audio_payload_opt: Option<OfflineAudioPayload> = None;
             let mut audio_joined = false;
+            let mut audio_mode_used = "none";
 
             let ensure_audio_joined = |audio_guard: &mut AudioJoinGuard,
-                                       audio_track_opt: &mut Option<MixedAudioTrack>,
-                                       audio_joined: &mut bool| {
+                                       audio_payload_opt: &mut Option<OfflineAudioPayload>,
+                                       audio_joined: &mut bool,
+                                       audio_mode_used: &mut &'static str| {
                 if *audio_joined {
                     return;
                 }
                 *audio_joined = true;
-                *audio_track_opt = audio_guard.join_into();
+                *audio_payload_opt = audio_guard.join_into();
+                if let Some(ref payload) = *audio_payload_opt {
+                    if payload.is_non_empty() {
+                        *audio_mode_used = payload.mode_label();
+                    }
+                }
             };
 
             while let Ok(job) = job_rx.recv() {
@@ -2627,17 +2989,22 @@ fn compress_clip_gpu_zero_copy_pass(
                 enc_time += t_e.elapsed();
                 if !batch_pkts.is_empty() && !audio_joined {
                     let t_aj = Instant::now();
-                    ensure_audio_joined(&mut audio_guard, &mut audio_track_opt, &mut audio_joined);
+                    ensure_audio_joined(
+                        &mut audio_guard,
+                        &mut audio_payload_opt,
+                        &mut audio_joined,
+                        &mut audio_mode_used,
+                    );
                     audio_join_time += t_aj.elapsed();
                 }
-                let want_audio = audio_track_opt.as_ref().is_some_and(|a| !a.pcm.is_empty());
                 let t_m = Instant::now();
                 flush_pkts(
                     &mft,
                     &mut batch_pkts,
                     &mut writer_opt,
                     &mut pre_writer_pkts,
-                    want_audio,
+                    &mut audio_payload_opt,
+                    &mut audio_mode_used,
                 )?;
                 mux_time += t_m.elapsed();
             }
@@ -2647,9 +3014,13 @@ fn compress_clip_gpu_zero_copy_pass(
             }
 
             let t_aj = Instant::now();
-            ensure_audio_joined(&mut audio_guard, &mut audio_track_opt, &mut audio_joined);
+            ensure_audio_joined(
+                &mut audio_guard,
+                &mut audio_payload_opt,
+                &mut audio_joined,
+                &mut audio_mode_used,
+            );
             audio_join_time += t_aj.elapsed();
-            let want_audio = audio_track_opt.as_ref().is_some_and(|a| !a.pcm.is_empty());
             batch_pkts.clear();
             let t_e = Instant::now();
             mft.drain(&mut batch_pkts)?;
@@ -2660,38 +3031,54 @@ fn compress_clip_gpu_zero_copy_pass(
                 &mut batch_pkts,
                 &mut writer_opt,
                 &mut pre_writer_pkts,
-                want_audio,
+                &mut audio_payload_opt,
+                &mut audio_mode_used,
             )?;
             mux_time += t_m.elapsed();
 
             if let Some((writer, _, aud_idx_opt)) = writer_opt.take() {
-                if let (Some(aud_idx), Some(audio_track)) = (aud_idx_opt, audio_track_opt.take()) {
+                if let (Some(aud_idx), Some(audio_payload)) =
+                    (aud_idx_opt, audio_payload_opt.take())
+                {
                     let raw_v_origin = enc_video_origin.load(Ordering::Acquire);
                     let v_origin = if raw_v_origin == i64::MIN {
                         in_hns
                     } else {
                         raw_v_origin
                     };
-                    let delta_ms = (audio_track.start_hns - v_origin) as f64 / 10_000.0;
                     let max_aud_hns = (last_out_vid_end_hns > 0)
                         .then_some(last_out_vid_end_hns + 500_000);
-                    let aligned_pcm =
-                        align_audio_pcm_to_video_origin(audio_track, v_origin, max_aud_hns);
-                    debug!(
-                        video_origin_ms = format_args!("{:.1}", v_origin as f64 / 10_000.0),
-                        audio_delta_ms = format_args!("{:+.1}", delta_ms),
-                        aligned_audio_secs = format_args!(
-                            "{:.2}",
-                            (aligned_pcm.len() / OFFLINE_AUDIO_CHANNELS) as f64
-                                / OFFLINE_AUDIO_RATE as f64
-                        ),
-                        "Aligned offline GPU compressed audio to exact video origin"
-                    );
-                    if !aligned_pcm.is_empty() {
-                        let t_aw = Instant::now();
-                        write_mixed_audio_pcm16_to_writer(&writer, aud_idx, &aligned_pcm)?;
-                        audio_write_time += t_aw.elapsed();
+                    let t_aw = Instant::now();
+                    match audio_payload {
+                        OfflineAudioPayload::PassthroughAac(pt) => {
+                            write_passthrough_aac_to_writer(
+                                &writer,
+                                aud_idx,
+                                &pt,
+                                v_origin,
+                                max_aud_hns,
+                            )?;
+                        }
+                        OfflineAudioPayload::Pcm(audio_track) => {
+                            let delta_ms = (audio_track.start_hns - v_origin) as f64 / 10_000.0;
+                            let aligned_pcm =
+                                align_audio_pcm_to_video_origin(audio_track, v_origin, max_aud_hns);
+                            debug!(
+                                video_origin_ms = format_args!("{:.1}", v_origin as f64 / 10_000.0),
+                                audio_delta_ms = format_args!("{:+.1}", delta_ms),
+                                aligned_audio_secs = format_args!(
+                                    "{:.2}",
+                                    (aligned_pcm.len() / OFFLINE_AUDIO_CHANNELS) as f64
+                                        / OFFLINE_AUDIO_RATE as f64
+                                ),
+                                "Aligned offline GPU compressed audio to exact video origin"
+                            );
+                            if !aligned_pcm.is_empty() {
+                                write_mixed_audio_pcm16_to_writer(&writer, aud_idx, &aligned_pcm)?;
+                            }
+                        }
                     }
+                    audio_write_time += t_aw.elapsed();
                 }
                 let t_fin = Instant::now();
                 unsafe {
@@ -2707,6 +3094,7 @@ fn compress_clip_gpu_zero_copy_pass(
 
             info!(
                 pkts = total_pkts_out,
+                audio_mode = audio_mode_used,
                 enc_s = format_args!("{:.2}", enc_time.as_secs_f64()),
                 mux_s = format_args!("{:.2}", mux_time.as_secs_f64()),
                 audio_join_s = format_args!("{:.2}", audio_join_time.as_secs_f64()),
@@ -3744,7 +4132,7 @@ fn build_video_encoding_params(
         let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonBufferSize, buf_bytes);
         let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
         let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 0);
-        let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 85);
+        let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 55);
     }
     Ok(attrs)
 }
@@ -4031,5 +4419,32 @@ mod tests {
         assert!(meta_10.width == plan_10.out_width && meta_10.height == plan_10.out_height);
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn offline_quality_vs_speed_avoids_amd_slow_preanalysis_cliff() {
+        assert_eq!(select_offline_quality_vs_speed("AMDh264Encoder"), 50);
+        assert_eq!(select_offline_quality_vs_speed("AMDh265Encoder"), 50);
+        assert_eq!(select_offline_quality_vs_speed("Radeon H.264 MFT"), 50);
+        assert_eq!(select_offline_quality_vs_speed("NVIDIA H.264 Encoder MFT"), 60);
+        assert_eq!(select_offline_quality_vs_speed("Intel(R) Quick Sync H.264"), 60);
+    }
+
+    #[test]
+    fn aac_passthrough_eligibility_respects_preset_bitrate_and_mix() {
+        let default_mix = AudioMixSettings::default();
+        assert!(should_try_aac_passthrough(128, default_mix));
+        assert!(should_try_aac_passthrough(192, default_mix));
+        // Tight Discord preset (96 kbps) must re-encode audio to save bits.
+        assert!(!should_try_aac_passthrough(96, default_mix));
+        assert!(!should_try_aac_passthrough(0, default_mix));
+        // Custom game volume requires PCM decode + gain scaling.
+        assert!(!should_try_aac_passthrough(
+            192,
+            AudioMixSettings {
+                game_volume: 0.7,
+                ..default_mix
+            }
+        ));
     }
 }
