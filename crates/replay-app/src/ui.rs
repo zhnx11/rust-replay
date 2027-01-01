@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
@@ -14,7 +14,7 @@ use eframe::egui::{
     Vec2, ViewportBuilder, ViewportCommand,
 };
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -92,7 +92,302 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon_256.png");
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
 
-type ClipMetaCache = HashMap<(PathBuf, u64, SystemTime), Option<Mp4ClipMeta>>;
+/// Persistent on-disk MP4 metadata cache (`%LOCALAPPDATA%\rust-replay\clip_meta_cache.json`)
+/// keyed by `(path, size, mtime_secs)` so cold restarts skip re-opening/parsing MP4 `moov` atoms
+/// for unchanged clips. Written atomically ONLY when entries are added, updated, or pruned.
+struct ClipMetaCache {
+    path: PathBuf,
+    entries: HashMap<(PathBuf, u64, u64), Option<Mp4ClipMeta>>,
+}
+
+impl ClipMetaCache {
+    fn default_path() -> PathBuf {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data)
+                .join("rust-replay")
+                .join("clip_meta_cache.json");
+        }
+        PathBuf::from("clip_meta_cache.json")
+    }
+
+    fn load_default() -> Self {
+        Self::load_from(Self::default_path())
+    }
+
+    fn load_from(path: PathBuf) -> Self {
+        let mut cache = Self {
+            path,
+            entries: HashMap::new(),
+        };
+        if let Ok(raw) = std::fs::read_to_string(&cache.path) {
+            match parse_clip_meta_cache_json(&raw) {
+                Ok(entries) => {
+                    cache.entries = entries;
+                }
+                Err(err) => {
+                    debug!(
+                        path = %cache.path.display(),
+                        error = %err,
+                        "Could not parse clip_meta_cache.json; rebuilding metadata cache lazily"
+                    );
+                }
+            }
+        }
+        cache
+    }
+
+    fn retain<F>(&mut self, f: F)
+    where
+        F: FnMut(&(PathBuf, u64, u64), &mut Option<Mp4ClipMeta>) -> bool,
+    {
+        self.entries.retain(f);
+    }
+
+    fn save(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = serialize_clip_meta_cache_json(&self.entries);
+        let tmp_path = self.path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, json.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return;
+        }
+        if std::fs::rename(&tmp_path, &self.path).is_err() {
+            let _ = std::fs::remove_file(&self.path);
+            if std::fs::rename(&tmp_path, &self.path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+    }
+}
+
+#[inline]
+fn system_time_to_unix_secs(ts: SystemTime) -> u64 {
+    ts.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn serialize_clip_meta_cache_json(
+    entries: &HashMap<(PathBuf, u64, u64), Option<Mp4ClipMeta>>,
+) -> String {
+    let mut out = String::with_capacity(entries.len() * 128 + 16);
+    out.push_str("[\n");
+    let mut rows: Vec<_> = entries.iter().collect();
+    rows.sort_by(|((p1, s1, m1), _), ((p2, s2, m2), _)| {
+        p1.cmp(p2).then_with(|| s1.cmp(s2)).then_with(|| m1.cmp(m2))
+    });
+    for (idx, ((path, size, mtime), meta_opt)) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            out.push_str(",\n");
+        }
+        let path_json = json_escape_str(&path.to_string_lossy());
+        match meta_opt {
+            Some(m) => {
+                let dur = if m.duration_secs.is_finite() {
+                    m.duration_secs.max(0.0)
+                } else {
+                    0.0
+                };
+                let codec_json = json_escape_str(&m.codec);
+                use std::fmt::Write as _;
+                let _ = write!(
+                    out,
+                    "  {{\"p\":{path_json},\"s\":{size},\"m\":{mtime},\"ok\":1,\"w\":{},\"h\":{},\"f\":{},\"c\":{codec_json},\"d\":{dur:.4},\"a\":{}}}",
+                    m.width, m.height, m.fps, m.audio_track_count
+                );
+            }
+            None => {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    out,
+                    "  {{\"p\":{path_json},\"s\":{size},\"m\":{mtime},\"ok\":0}}"
+                );
+            }
+        }
+    }
+    out.push_str("\n]\n");
+    out
+}
+
+fn parse_clip_meta_cache_json(
+    raw: &str,
+) -> Result<HashMap<(PathBuf, u64, u64), Option<Mp4ClipMeta>>, &'static str> {
+    struct Cursor<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Cursor<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+        fn expect_byte(&mut self, b: u8) -> Result<(), &'static str> {
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err("unexpected token")
+            }
+        }
+        fn parse_string(&mut self) -> Result<String, &'static str> {
+            self.expect_byte(b'"')?;
+            let mut out = String::new();
+            let s = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| "invalid utf8")?;
+            let mut chars = s.char_indices();
+            while let Some((off, ch)) = chars.next() {
+                match ch {
+                    '"' => {
+                        self.pos += off + 1;
+                        return Ok(out);
+                    }
+                    '\\' => {
+                        let (_, esc) = chars.next().ok_or("eof in escape")?;
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            'u' => {
+                                let mut hex = String::with_capacity(4);
+                                for _ in 0..4 {
+                                    let (_, hc) = chars.next().ok_or("eof in unicode escape")?;
+                                    hex.push(hc);
+                                }
+                                let code = u32::from_str_radix(&hex, 16)
+                                    .map_err(|_| "bad unicode escape")?;
+                                out.push(char::from_u32(code).ok_or("invalid codepoint")?);
+                            }
+                            _ => return Err("unknown escape"),
+                        }
+                    }
+                    c => out.push(c),
+                }
+            }
+            Err("unterminated string")
+        }
+        fn parse_number_str(&mut self) -> Result<&'a str, &'static str> {
+            self.skip_ws();
+            let start = self.pos;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.pos == start {
+                return Err("expected number");
+            }
+            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad number")
+        }
+    }
+
+    let mut cur = Cursor {
+        bytes: raw.as_bytes(),
+        pos: 0,
+    };
+    cur.expect_byte(b'[')?;
+    let mut out = HashMap::new();
+    if cur.peek() == Some(b']') {
+        return Ok(out);
+    }
+
+    loop {
+        cur.expect_byte(b'{')?;
+        let mut p: Option<String> = None;
+        let mut s: Option<u64> = None;
+        let mut m: Option<u64> = None;
+        let mut ok: Option<u32> = None;
+        let mut w: u32 = 0;
+        let mut h: u32 = 0;
+        let mut f: u32 = 0;
+        let mut c = String::new();
+        let mut d: f64 = 0.0;
+        let mut a: u8 = 0;
+
+        if cur.peek() != Some(b'}') {
+            loop {
+                let key = cur.parse_string()?;
+                cur.expect_byte(b':')?;
+                match key.as_str() {
+                    "p" => p = Some(cur.parse_string()?),
+                    "c" => c = cur.parse_string()?,
+                    "s" => s = Some(cur.parse_number_str()?.parse::<u64>().map_err(|_| "bad s")?),
+                    "m" => m = Some(cur.parse_number_str()?.parse::<u64>().map_err(|_| "bad m")?),
+                    "ok" => ok = Some(cur.parse_number_str()?.parse::<u32>().map_err(|_| "bad ok")?),
+                    "w" => w = cur.parse_number_str()?.parse::<u32>().map_err(|_| "bad w")?,
+                    "h" => h = cur.parse_number_str()?.parse::<u32>().map_err(|_| "bad h")?,
+                    "f" => f = cur.parse_number_str()?.parse::<u32>().map_err(|_| "bad f")?,
+                    "d" => d = cur.parse_number_str()?.parse::<f64>().map_err(|_| "bad d")?,
+                    "a" => a = cur.parse_number_str()?.parse::<u8>().map_err(|_| "bad a")?,
+                    _ => return Err("unknown key"),
+                }
+                match cur.peek() {
+                    Some(b',') => cur.pos += 1,
+                    Some(b'}') => break,
+                    _ => return Err("expected , or }"),
+                }
+            }
+        }
+        cur.expect_byte(b'}')?;
+
+        let (Some(path_s), Some(size), Some(mtime), Some(ok_v)) = (p, s, m, ok) else {
+            return Err("missing required fields");
+        };
+        let meta = if ok_v != 0 && d.is_finite() {
+            Some(Mp4ClipMeta {
+                width: w,
+                height: h,
+                fps: f,
+                codec: c,
+                duration_secs: d.max(0.0),
+                audio_track_count: a,
+            })
+        } else {
+            None
+        };
+        if out.len() < 1024 {
+            out.insert((PathBuf::from(path_s), size, mtime), meta);
+        }
+
+        match cur.peek() {
+            Some(b',') => cur.pos += 1,
+            Some(b']') => break,
+            _ => return Err("expected , or ]"),
+        }
+    }
+    Ok(out)
+}
 
 fn load_embedded_brand_icons() -> (egui::IconData, Vec<u8>, u32, u32, egui::ColorImage) {
     let decoded = image::load_from_memory(APP_ICON_PNG)
@@ -882,7 +1177,7 @@ struct ReplayApp {
     cmd_rx: mpsc::Receiver<UiCommand>,
     hotkey_controller: Option<HotkeyController>,
     hotkey_conflicts: Vec<(String, String)>,
-    overlay: Option<OverlayManager>,
+    overlay: Option<Arc<OverlayManager>>,
     overlay_bridge_thread: Option<JoinHandle<()>>,
     _tray_icon: Option<TrayIcon>,
     save_menu_item: Option<MenuItem>,
@@ -893,9 +1188,15 @@ struct ReplayApp {
 
     // Active resolved UI language (`RU / EN / UK / PL`)
     lang: Language,
+    shared_lang: Arc<Mutex<Language>>,
 
     // Window & transient feedback state
     window_visible: bool,
+    /// Shared visibility mirror so background engine callbacks (`ReplaySaved` / `ReplaySaveFailed`)
+    /// never wake the hidden OpenGL `egui` window while minimized in the system tray.
+    window_visible_flag: Arc<AtomicBool>,
+    /// Set when a clip is saved while hidden in the tray; triggers a fresh library scan on next `ShowWindow`.
+    pending_library_refresh: Arc<AtomicBool>,
     tray_idle_active: bool,
     pending_initial_hide: bool,
     startup_frames: u8,
@@ -972,13 +1273,17 @@ impl ReplayApp {
                     config.overlay_corner,
                 );
                 mgr.update_state(engine.is_running(), false, engine.is_mic_muted());
-                Some(mgr)
+                Some(Arc::new(mgr))
             }
             Err(err) => {
                 warn!(error = %err, "Could not start native overlay");
                 None
             }
         };
+
+        let window_visible_flag = Arc::new(AtomicBool::new(!start_hidden));
+        let pending_library_refresh = Arc::new(AtomicBool::new(false));
+        let shared_lang = Arc::new(Mutex::new(lang));
 
         let overlay_bridge_thread = {
             let tx = cmd_tx.clone();
@@ -1006,18 +1311,65 @@ impl ReplayApp {
         {
             let tx = cmd_tx.clone();
             let egui_ctx = ctx.clone();
+            let vis_flag = Arc::clone(&window_visible_flag);
+            let pending_lib = Arc::clone(&pending_library_refresh);
+            let lang_shared = Arc::clone(&shared_lang);
+            let ov_weak = overlay.as_ref().map(Arc::downgrade);
+            let engine_weak = Arc::downgrade(&engine);
             engine.set_on_saved_callback(Arc::new(move |info| {
-                let _ = tx.send(UiCommand::ReplaySaved(info));
-                egui_ctx.request_repaint();
+                if vis_flag.load(Ordering::Relaxed) {
+                    let _ = tx.send(UiCommand::ReplaySaved(info));
+                    egui_ctx.request_repaint();
+                } else {
+                    // Window is hidden in tray: show native Win32 overlay toast directly and defer
+                    // library rescan until `ShowWindow` so we NEVER wake the hidden OpenGL UI thread!
+                    pending_lib.store(true, Ordering::Release);
+                    if let Some(ov) = ov_weak.as_ref().and_then(|w| w.upgrade()) {
+                        let cur_lang = *lang_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let t = tr(cur_lang);
+                        let title = if info.is_direct_recording {
+                            t.toast_recording_saved
+                        } else {
+                            t.toast_replay_saved
+                        };
+                        if let Some(eng) = engine_weak.upgrade() {
+                            let st = eng.status();
+                            ov.update_state(
+                                st.is_recording,
+                                st.is_direct_recording,
+                                eng.is_mic_muted(),
+                            );
+                        }
+                        let dur_label = format_duration_short_lang(
+                            cur_lang,
+                            info.duration_secs.round() as u32,
+                        );
+                        ov.show_toast(
+                            title,
+                            format!("{dur_label} • {:.1} {}", info.size_mb, t.unit_mb),
+                            ToastKind::Saved,
+                        );
+                    }
+                }
             }));
         }
 
         {
             let tx = cmd_tx.clone();
             let egui_ctx = ctx.clone();
+            let vis_flag = Arc::clone(&window_visible_flag);
+            let lang_shared = Arc::clone(&shared_lang);
+            let ov_weak = overlay.as_ref().map(Arc::downgrade);
             engine.set_on_save_error_callback(Arc::new(move |err_msg| {
-                let _ = tx.send(UiCommand::ReplaySaveFailed(err_msg));
-                egui_ctx.request_repaint();
+                if vis_flag.load(Ordering::Relaxed) {
+                    let _ = tx.send(UiCommand::ReplaySaveFailed(err_msg));
+                    egui_ctx.request_repaint();
+                } else if let Some(ov) = ov_weak.as_ref().and_then(|w| w.upgrade()) {
+                    let cur_lang = *lang_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let t = tr(cur_lang);
+                    let short_reason: String = err_msg.chars().take(48).collect();
+                    ov.show_toast(t.toast_save_failed, short_reason, ToastKind::Error);
+                }
             }));
         }
 
@@ -1087,7 +1439,7 @@ impl ReplayApp {
             disk_space: None,
             selected_game_filter: None,
             search_query: String::new(),
-            clip_meta_cache: ClipMetaCache::new(),
+            clip_meta_cache: ClipMetaCache::load_default(),
             clip_notes: ClipNotesStore::load_default(),
             thumb_service,
             thumb_textures: HashMap::new(),
@@ -1118,7 +1470,10 @@ impl ReplayApp {
             folder_menu_item,
             exit_menu_item,
             lang,
+            shared_lang,
             window_visible: !start_hidden,
+            window_visible_flag,
+            pending_library_refresh,
             tray_idle_active: false,
             pending_initial_hide: start_hidden,
             startup_frames: 0,
@@ -1240,11 +1595,17 @@ impl ReplayApp {
         }
     }
 
+    fn set_window_visible(&mut self, visible: bool) {
+        self.window_visible = visible;
+        self.window_visible_flag.store(visible, Ordering::Relaxed);
+    }
+
     fn apply_language_immediately(&mut self, pref: AppLanguage) {
         self.draft.language = pref;
         self.active_config.language = pref;
         let next_lang = resolve_language(pref);
         self.lang = next_lang;
+        *self.shared_lang.lock().unwrap_or_else(|e| e.into_inner()) = next_lang;
         if let Err(err) = self.active_config.save_to(&self.config_path) {
             warn!(error = %err, "Failed to persist language preference to config.toml");
         }
@@ -2008,8 +2369,9 @@ impl ReplayApp {
                     self.default_output_hands_free = default_device_is_hands_free(false);
                     self.default_mic_hands_free = default_device_is_hands_free(true);
                     self.available_windows = enumerate_windows();
+                    self.pending_library_refresh.store(false, Ordering::Relaxed);
                     self.refresh_library();
-                    self.window_visible = true;
+                    self.set_window_visible(true);
                     self.tray_idle_active = false;
                     self.pending_initial_hide = false;
                     self.last_shown_at = Some(Instant::now());
@@ -2657,10 +3019,12 @@ impl eframe::App for ReplayApp {
             && ctx.input(|i| i.viewport().focused == Some(true))
         {
             info!("Window became focused while marked hidden; syncing visibility & prefetching thumbnails");
-            self.window_visible = true;
+            self.set_window_visible(true);
             self.tray_idle_active = false;
             self.last_shown_at = Some(Instant::now());
-            if !self.library_loaded {
+            let needs_refresh =
+                !self.library_loaded || self.pending_library_refresh.swap(false, Ordering::AcqRel);
+            if needs_refresh {
                 self.microphones = enumerate_microphones();
                 self.output_devices = enumerate_output_devices();
                 self.audio_session_apps = enumerate_audio_session_apps();
@@ -2685,7 +3049,7 @@ impl eframe::App for ReplayApp {
             if self.active_config.minimize_to_tray_on_close {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                self.window_visible = false;
+                self.set_window_visible(false);
                 self.binding_hotkey = None;
                 self.enter_tray_idle_mode(frame.gl().map(|v| &**v));
                 info!("Window hidden to system tray on close (X)");
@@ -2743,7 +3107,7 @@ impl eframe::App for ReplayApp {
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.window_visible = false;
+            self.set_window_visible(false);
             self.binding_hotkey = None;
             self.enter_tray_idle_mode(frame.gl().map(|v| &**v));
         }
@@ -7820,6 +8184,9 @@ fn scan_library_clips(
 
     let mut game_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut clips = Vec::with_capacity(files.len().min(limit));
+    let mut active_keys: std::collections::HashSet<(PathBuf, u64, u64)> =
+        std::collections::HashSet::with_capacity(files.len().min(limit));
+    let mut cache_dirty = false;
 
     for (modified, size, path) in files.into_iter().take(limit) {
         let dt: DateTime<Local> = modified.into();
@@ -7830,15 +8197,18 @@ fn scan_library_clips(
         let game_name = extract_game_name(dir, &path, &filename);
         *game_counts.entry(game_name.clone()).or_insert(0) += 1;
 
-        let cache_key = (path.clone(), size, modified);
-        let parsed_meta = if let Some(cached) = meta_cache.get(&cache_key) {
+        let mtime_secs = system_time_to_unix_secs(modified);
+        let cache_key = (path.clone(), size, mtime_secs);
+        active_keys.insert(cache_key.clone());
+        let parsed_meta = if let Some(cached) = meta_cache.entries.get(&cache_key) {
             cached.clone()
         } else {
             let parsed = peek_mp4_metadata(&path);
-            if meta_cache.len() > 512 {
-                meta_cache.clear();
+            if meta_cache.entries.len() > 512 {
+                meta_cache.entries.clear();
             }
-            meta_cache.insert(cache_key, parsed.clone());
+            meta_cache.entries.insert(cache_key, parsed.clone());
+            cache_dirty = true;
             parsed
         };
 
@@ -7861,6 +8231,15 @@ fn scan_library_clips(
             duration_secs,
             meta_summary,
         });
+    }
+
+    let before_prune = meta_cache.entries.len();
+    meta_cache.entries.retain(|k, _| active_keys.contains(k));
+    if meta_cache.entries.len() != before_prune {
+        cache_dirty = true;
+    }
+    if cache_dirty {
+        meta_cache.save();
     }
 
     let mut games: Vec<(String, usize)> = game_counts.into_iter().collect();
@@ -8298,5 +8677,62 @@ mod tests {
             .update(0.5, t0 + Duration::from_secs(3))
             .expect("finite clamped duration should still compute ETA");
         assert!(ok.eta_secs.is_finite() && ok.speed_x.is_finite());
+    }
+
+    #[test]
+    fn clip_meta_disk_cache_roundtrip_and_corrupt_json_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-replay-meta-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let cache_file = dir.join("clip_meta_cache.json");
+
+        // 1. Roundtrip with Cyrillic/spaces path + Some(meta) + None.
+        let mut cache = ClipMetaCache::load_from(cache_file.clone());
+        assert!(cache.entries.is_empty());
+        let p1 = PathBuf::from(r"E:\откаты\cs 2\клип_1.mp4");
+        let p2 = PathBuf::from(r"E:\откаты\broken.mp4");
+        cache.entries.insert(
+            (p1.clone(), 12_345_678, 1_767_200_000),
+            Some(Mp4ClipMeta {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                codec: "AV1".to_string(),
+                duration_secs: 45.25,
+                audio_track_count: 2,
+            }),
+        );
+        cache.entries.insert((p2.clone(), 512, 1_767_200_010), None);
+        cache.save();
+
+        let reloaded = ClipMetaCache::load_from(cache_file.clone());
+        assert_eq!(reloaded.entries.len(), 2);
+        let m1 = reloaded
+            .entries
+            .get(&(p1, 12_345_678, 1_767_200_000))
+            .and_then(|v| v.as_ref())
+            .expect("reloaded metadata for p1");
+        assert_eq!(m1.width, 2560);
+        assert_eq!(m1.height, 1440);
+        assert_eq!(m1.fps, 60);
+        assert_eq!(m1.codec, "AV1");
+        assert!((m1.duration_secs - 45.25).abs() < 0.01);
+        assert_eq!(m1.audio_track_count, 2);
+        assert!(
+            reloaded
+                .entries
+                .get(&(p2, 512, 1_767_200_010))
+                .is_some_and(Option::is_none)
+        );
+
+        // 2. Corrupt / truncated JSON falls back silently to empty cache without panicking.
+        std::fs::write(&cache_file, b"[{\"p\":\"broken\",\"s\":123").expect("write corrupt json");
+        let fallback = ClipMetaCache::load_from(cache_file);
+        assert!(fallback.entries.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

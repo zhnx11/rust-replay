@@ -3,15 +3,15 @@ use std::mem::ManuallyDrop;
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 use windows::Win32::Media::MediaFoundation::{
-    AACMFTEncoder, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_USER_DATA, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Audio, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER,
+    AACMFTEncoder, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -31,6 +31,14 @@ pub struct AacEncoder {
     output_media_type: IMFMediaType,
     mft_provides_samples: bool,
     output_buffer_size: u32,
+    /// Reusable COM input sample + buffer (resized only if a larger PCM chunk arrives),
+    /// eliminating ~47-94 `MFCreateSample` + `MFCreateMemoryBuffer` allocations/sec.
+    reusable_in_sample: Option<IMFSample>,
+    reusable_in_buffer: Option<IMFMediaBuffer>,
+    reusable_in_capacity: u32,
+    /// Reusable COM output sample + buffer when `mft_provides_samples == false`.
+    reusable_out_sample: Option<IMFSample>,
+    reusable_out_buffer: Option<IMFMediaBuffer>,
     drained: bool,
     packets_produced: u64,
     label: String,
@@ -133,11 +141,30 @@ impl AacEncoder {
             "Media Foundation AAC Encoder MFT ready"
         );
 
+        let (reusable_out_sample, reusable_out_buffer) = if mft_provides_samples {
+            (None, None)
+        } else {
+            let sample = unsafe { MFCreateSample().context("MFCreateSample(aac out) failed")? };
+            let buffer = unsafe {
+                MFCreateMemoryBuffer(output_buffer_size)
+                    .context("MFCreateMemoryBuffer(aac out) failed")?
+            };
+            unsafe {
+                sample.AddBuffer(&buffer)?;
+            }
+            (Some(sample), Some(buffer))
+        };
+
         Ok(Self {
             mft,
             output_media_type: current_out_type,
             mft_provides_samples,
             output_buffer_size,
+            reusable_in_sample: None,
+            reusable_in_buffer: None,
+            reusable_in_capacity: 0,
+            reusable_out_sample,
+            reusable_out_buffer,
             drained: false,
             packets_produced: 0,
             label,
@@ -181,8 +208,33 @@ impl AacEncoder {
         let byte_len = (frames * AUDIO_BYTES_PER_FRAME as usize) as u32;
         let duration_hns = (frames as i64 * 10_000_000) / AUDIO_SAMPLE_RATE as i64;
 
-        let sample = unsafe {
-            let buffer = MFCreateMemoryBuffer(byte_len).context("MFCreateMemoryBuffer failed")?;
+        // Reuse the COM input `IMFSample` + `IMFMediaBuffer` across ticks; only reallocate if a
+        // larger PCM chunk arrives. `CLSID_AACMFTEncoder` is a synchronous MFT that copies PCM
+        // inside `ProcessInput`, so resetting `SetCurrentLength` is safe and allocation-free.
+        if self.reusable_in_sample.is_none() || byte_len > self.reusable_in_capacity {
+            let alloc_len = byte_len.max(8192);
+            let buffer = unsafe {
+                MFCreateMemoryBuffer(alloc_len).context("MFCreateMemoryBuffer failed")?
+            };
+            let sample = unsafe { MFCreateSample().context("MFCreateSample failed")? };
+            unsafe {
+                sample.AddBuffer(&buffer)?;
+            }
+            self.reusable_in_sample = Some(sample);
+            self.reusable_in_buffer = Some(buffer);
+            self.reusable_in_capacity = alloc_len;
+        }
+
+        let sample = self
+            .reusable_in_sample
+            .as_ref()
+            .context("Missing reusable AAC input sample")?;
+        let buffer = self
+            .reusable_in_buffer
+            .as_ref()
+            .context("Missing reusable AAC input buffer")?;
+
+        unsafe {
             let mut dst: *mut u8 = std::ptr::null_mut();
             buffer
                 .Lock(&mut dst, None, None)
@@ -202,17 +254,13 @@ impl AacEncoder {
             buffer
                 .SetCurrentLength(byte_len)
                 .context("IMFMediaBuffer::SetCurrentLength failed")?;
-
-            let sample = MFCreateSample().context("MFCreateSample failed")?;
-            sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(pts_100ns)?;
             sample.SetSampleDuration(duration_hns)?;
-            sample
-        };
+        }
 
         unsafe {
             self.mft
-                .ProcessInput(0, &sample, 0)
+                .ProcessInput(0, sample, 0)
                 .context("AAC MFT ProcessInput failed")?;
         }
 
@@ -247,12 +295,21 @@ impl AacEncoder {
             let preallocated = if self.mft_provides_samples {
                 None
             } else {
-                unsafe {
-                    let sample = MFCreateSample().context("MFCreateSample failed")?;
-                    let buffer = MFCreateMemoryBuffer(self.output_buffer_size)
-                        .context("MFCreateMemoryBuffer failed")?;
-                    sample.AddBuffer(&buffer)?;
-                    Some(sample)
+                if let Some(ref buf) = self.reusable_out_buffer {
+                    unsafe {
+                        let _ = buf.SetCurrentLength(0);
+                    }
+                }
+                if let Some(ref sample) = self.reusable_out_sample {
+                    Some(sample.clone())
+                } else {
+                    unsafe {
+                        let sample = MFCreateSample().context("MFCreateSample failed")?;
+                        let buffer = MFCreateMemoryBuffer(self.output_buffer_size)
+                            .context("MFCreateMemoryBuffer failed")?;
+                        sample.AddBuffer(&buffer)?;
+                        Some(sample)
+                    }
                 }
             };
 

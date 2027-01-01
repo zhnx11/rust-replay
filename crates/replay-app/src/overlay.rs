@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, GdiFlush, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, GdiFlush, HBITMAP,
+    HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -218,6 +218,121 @@ impl Drop for OverlayManager {
     }
 }
 
+/// Cached GDI `HDC` + `HBITMAP` (`CreateDIBSection`) kept alive for the lifetime of an active
+/// toast so fade-in / fade-out ticks only invoke `UpdateLayeredWindow` with a new
+/// `SourceConstantAlpha` (zero repeated `CreateCompatibleDC` / `CreateDIBSection` / `memcpy`).
+/// Deterministically freed on `hide_toast()` and `Drop` exclusively on the overlay UI thread.
+struct CachedLayeredSurface {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    width: i32,
+    height: i32,
+    canvas_version: u64,
+}
+
+impl CachedLayeredSurface {
+    fn from_bgra_premul(
+        bgra_premul: &[u8],
+        width: i32,
+        height: i32,
+        canvas_version: u64,
+    ) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))?;
+        if bgra_premul.len() < expected_len {
+            return None;
+        }
+
+        unsafe {
+            let mem_dc: HDC = CreateCompatibleDC(None);
+            if mem_dc.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let Ok(hbmp) =
+                CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            if !bits_ptr.is_null() {
+                std::ptr::copy_nonoverlapping(
+                    bgra_premul.as_ptr(),
+                    bits_ptr as *mut u8,
+                    expected_len,
+                );
+            }
+            let old_bmp = SelectObject(mem_dc, hbmp.into());
+            Some(Self {
+                mem_dc,
+                hbmp,
+                old_bmp,
+                width,
+                height,
+                canvas_version,
+            })
+        }
+    }
+
+    fn present(&self, hwnd: HWND, screen_x: i32, screen_y: i32, const_alpha: u8) {
+        let dst_pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        let src_pt = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: self.width,
+            cy: self.height,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: const_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&dst_pt),
+                Some(&size),
+                Some(self.mem_dc),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for CachedLayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old_bmp);
+            let _ = DeleteObject(self.hbmp.into());
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
 // Thread-local state accessed exclusively from the `"win32-overlay"` thread WndProc.
 struct OverlayRuntime {
     hinstance: HINSTANCE,
@@ -234,6 +349,8 @@ struct OverlayRuntime {
     is_direct_recording: bool,
     mic_muted: bool,
     lang: Language,
+    /// Cached desktop work area (`SPI_GETWORKAREA`), invalidated on `WM_DISPLAYCHANGE`.
+    cached_work_area: Option<RECT>,
     // Toast animation state
     toast_active: bool,
     toast_visible: bool,
@@ -244,6 +361,8 @@ struct OverlayRuntime {
     toast_subtitle: String,
     toast_kind: ToastKind,
     toast_canvas: Vec<u8>, // cached premultiplied BGRA bitmap for fast alpha fades
+    toast_canvas_version: u64,
+    toast_surface: Option<CachedLayeredSurface>,
     toast_rendered_key: Option<(String, String, ToastKind)>,
     // Corner indicator state
     indicator_visible: bool,
@@ -262,6 +381,15 @@ impl OverlayRuntime {
             self.toast_visible || self.indicator_visible || self.panel_visible,
             Ordering::Relaxed,
         );
+    }
+
+    fn work_area(&mut self) -> RECT {
+        if let Some(wa) = self.cached_work_area {
+            return wa;
+        }
+        let wa = query_work_area();
+        self.cached_work_area = Some(wa);
+        wa
     }
 }
 
@@ -309,6 +437,7 @@ fn run_overlay_thread(
         is_direct_recording: false,
         mic_muted: false,
         lang: Language::Ru,
+        cached_work_area: None,
         toast_active: false,
         toast_visible: false,
         toast_started: Instant::now(),
@@ -318,6 +447,8 @@ fn run_overlay_thread(
         toast_subtitle: String::new(),
         toast_kind: ToastKind::Saved,
         toast_canvas: Vec::new(),
+        toast_canvas_version: 0,
+        toast_surface: None,
         toast_rendered_key: None,
         indicator_visible: false,
         indicator_rendered_state: None,
@@ -347,6 +478,8 @@ fn run_overlay_thread(
 
     *OVERLAY_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     state.any_visible.store(false, Ordering::Relaxed);
+    // Release any active cached GDI HDC/HBITMAP cleanly BEFORE destroying HWNDs.
+    state.toast_surface = None;
     unsafe {
         if let Some(hwnd) = state.toast_hwnd.take() {
             if state.toast_active {
@@ -504,8 +637,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             WM_DISPLAYCHANGE => {
                 // Fullscreen resolution switch / Alt-Tab (e.g. CS2 1920x1080 <-> 1280x960):
-                // hide transient quick panel and ONLY re-anchor overlay HWNDs that are genuinely
-                // enabled & visible so hidden windows never exist or call ShowWindow.
+                // refresh cached desktop work area, hide transient quick panel, and ONLY
+                // re-anchor overlay HWNDs that are genuinely enabled & visible.
+                st.cached_work_area = None;
                 if st.panel_visible {
                     hide_quick_panel(st);
                 }
@@ -515,8 +649,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 if st.toast_visible && st.toast_active {
                     if let Some(toast_hwnd) = st.toast_hwnd {
-                        let (x, y) =
-                            toast_position(st.corner, st.indicator_enabled && st.is_recording);
+                        let wa = st.work_area();
+                        let (x, y) = toast_position_in_rect(
+                            wa,
+                            st.corner,
+                            st.indicator_enabled && st.is_recording,
+                        );
                         unsafe {
                             let _ = SetWindowPos(
                                 toast_hwnd,
@@ -688,6 +826,8 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                 if need_rebuild || st.toast_canvas.is_empty() {
                     st.toast_canvas =
                         build_toast_bitmap(&st.toast_title, &st.toast_subtitle, st.toast_kind);
+                    st.toast_canvas_version = st.toast_canvas_version.wrapping_add(1);
+                    st.toast_surface = None;
                     st.toast_rendered_key = Some((
                         st.toast_title.clone(),
                         st.toast_subtitle.clone(),
@@ -698,7 +838,12 @@ fn process_overlay_commands(st: &mut OverlayRuntime) {
                 // Commit initial layered bitmap & position BEFORE ShowWindow so a newly created
                 // or re-triggered toast never flashes a stale frame/position.
                 step_toast_animation(st);
-                let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
+                let wa = st.work_area();
+                let (x, y) = toast_position_in_rect(
+                    wa,
+                    st.corner,
+                    st.indicator_enabled && st.is_recording,
+                );
                 unsafe {
                     let _ = SetWindowPos(
                         toast_hwnd,
@@ -783,8 +928,23 @@ fn step_toast_animation(st: &mut OverlayRuntime) {
         return;
     }
     st.toast_last_alpha = Some(const_alpha);
-    let (x, y) = toast_position(st.corner, st.indicator_enabled && st.is_recording);
-    commit_layered_surface(toast_hwnd, &st.toast_canvas, TOAST_W, TOAST_H, x, y, const_alpha);
+    let wa = st.work_area();
+    let (x, y) = toast_position_in_rect(wa, st.corner, st.indicator_enabled && st.is_recording);
+    let need_surface = st
+        .toast_surface
+        .as_ref()
+        .is_none_or(|surf| surf.canvas_version != st.toast_canvas_version);
+    if need_surface {
+        st.toast_surface = CachedLayeredSurface::from_bgra_premul(
+            &st.toast_canvas,
+            TOAST_W,
+            TOAST_H,
+            st.toast_canvas_version,
+        );
+    }
+    if let Some(ref surf) = st.toast_surface {
+        surf.present(toast_hwnd, x, y, const_alpha);
+    }
 }
 
 fn hide_toast(st: &mut OverlayRuntime) {
@@ -792,6 +952,8 @@ fn hide_toast(st: &mut OverlayRuntime) {
     st.toast_visible = false;
     st.toast_last_alpha = None;
     st.toast_hold_timer_set = false;
+    // Deterministically release cached GDI HDC + HBITMAP as soon as the toast hides.
+    st.toast_surface = None;
     if let Some(hwnd) = st.toast_hwnd.take() {
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_TOAST_ANIM);
@@ -825,7 +987,8 @@ fn refresh_indicator(st: &mut OverlayRuntime) {
             return;
         };
         let pixels = build_indicator_bitmap(st.is_direct_recording);
-        let (x, y) = indicator_position(st.corner);
+        let wa = st.work_area();
+        let (x, y) = indicator_position_in_rect(wa, st.corner);
         commit_layered_surface(hwnd, &pixels, IND_W, IND_H, x, y, 235);
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -886,7 +1049,7 @@ fn hide_quick_panel(st: &mut OverlayRuntime) {
     st.sync_visible_flag();
 }
 
-fn render_quick_panel(st: &OverlayRuntime) {
+fn render_quick_panel(st: &mut OverlayRuntime) {
     let Some(hwnd) = st.panel_hwnd else {
         return;
     };
@@ -897,7 +1060,7 @@ fn render_quick_panel(st: &OverlayRuntime) {
         st.mic_muted,
         st.hovered_button,
     );
-    let wa = work_area();
+    let wa = st.work_area();
     let x = wa.left + ((wa.right - wa.left) - PANEL_W) / 2;
     let y = wa.top + 28;
     commit_layered_surface(hwnd, &pixels, PANEL_W, PANEL_H, x, y, 255);
@@ -912,7 +1075,7 @@ fn hit_test_panel_button(x: i32, y: i32) -> Option<usize> {
     None
 }
 
-fn work_area() -> RECT {
+fn query_work_area() -> RECT {
     let mut rect = RECT::default();
     let ok = unsafe {
         SystemParametersInfoW(
@@ -937,8 +1100,7 @@ fn work_area() -> RECT {
     }
 }
 
-fn indicator_position(corner: OverlayCorner) -> (i32, i32) {
-    let wa = work_area();
+fn indicator_position_in_rect(wa: RECT, corner: OverlayCorner) -> (i32, i32) {
     match corner {
         OverlayCorner::TopRight => (wa.right - IND_W - MARGIN, wa.top + MARGIN),
         OverlayCorner::TopLeft => (wa.left + MARGIN, wa.top + MARGIN),
@@ -947,8 +1109,7 @@ fn indicator_position(corner: OverlayCorner) -> (i32, i32) {
     }
 }
 
-fn toast_position(corner: OverlayCorner, indicator_visible: bool) -> (i32, i32) {
-    let wa = work_area();
+fn toast_position_in_rect(wa: RECT, corner: OverlayCorner, indicator_visible: bool) -> (i32, i32) {
     let extra_y = if indicator_visible { IND_H + 10 } else { 0 };
     match corner {
         OverlayCorner::TopRight => (wa.right - TOAST_W - MARGIN, wa.top + MARGIN + extra_y),

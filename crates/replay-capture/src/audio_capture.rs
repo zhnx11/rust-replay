@@ -473,6 +473,15 @@ impl SharedMicPcm {
         }
     }
 
+    /// Clears any queued microphone PCM samples (used when muted so unmuting resumes
+    /// immediately with live audio instead of stale buffered samples).
+    pub fn clear(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.is_empty() {
+            q.clear();
+        }
+    }
+
     /// Mixes available microphone PCM samples into `game_chunk` in-place using smooth soft clipping.
     pub fn mix_into(&self, game_chunk: &mut [i16]) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2453,6 +2462,21 @@ fn run_mic_mixer_thread(
 
                 if num_frames > 0 {
                     mic_packets_this_tick = mic_packets_this_tick.saturating_add(1);
+
+                    // Early skip when microphone is muted: bypass decode, resampler, RNNoise,
+                    // gain/gate, and queue push entirely. `SharedMicPcm::mix_into` is an additive
+                    // no-op when empty, so system audio timing stays 100% intact.
+                    if mic_controls.is_muted() {
+                        mic_controls.update_peak(0.0);
+                        mic_controls.set_rnnoise_mode(RnnoiseMode::Muted);
+                        mic_pcm.clear();
+                        gate_state = NoiseGateState::new();
+                        unsafe {
+                            let _ = capture_client.ReleaseBuffer(num_frames);
+                        }
+                        continue;
+                    }
+
                     let is_silent =
                         (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
                     if is_silent {
@@ -2943,6 +2967,30 @@ fn run_audio_thread(
                 temp_stereo_src.clear();
 
                 if num_frames > 0 {
+                    // Early skip for standalone microphone track when muted: skip decode,
+                    // resampler, RNNoise, and gain/gate while emitting matching 48 kHz silence
+                    // so Track 2's AAC timeline stays strictly locked to Video + Track 1.
+                    if let Some(ref ctrl) = mic_controls {
+                        if ctrl.is_muted() {
+                            ctrl.update_peak(0.0);
+                            ctrl.set_rnnoise_mode(RnnoiseMode::Muted);
+                            gate_state = NoiseGateState::new();
+                            silent_packets += 1;
+                            let out_frames_48k = if src_fmt.sample_rate == AUDIO_SAMPLE_RATE {
+                                num_frames as usize
+                            } else {
+                                ((num_frames as u64 * AUDIO_SAMPLE_RATE as u64)
+                                    / src_fmt.sample_rate.max(1) as u64)
+                                    .max(1) as usize
+                            };
+                            pcm_48k_fifo.resize(pcm_48k_fifo.len() + out_frames_48k * 2, 0);
+                            unsafe {
+                                let _ = capture_client.ReleaseBuffer(num_frames);
+                            }
+                            continue;
+                        }
+                    }
+
                     let is_silent =
                         (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
                     if is_silent {
