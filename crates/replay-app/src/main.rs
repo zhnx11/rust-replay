@@ -362,6 +362,7 @@ struct RotatingLogFile {
     path: PathBuf,
     file: File,
     written_bytes: u64,
+    next_rotate_bytes: u64,
 }
 
 impl RotatingLogFile {
@@ -383,15 +384,23 @@ impl RotatingLogFile {
             .open(&path)
             .ok()?;
         let written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        // If startup rename failed (e.g. file locked by another tool), keep writing to the
+        // current file without panicking and defer the next rotation attempt by MAX_LOG_BYTES.
+        let next_rotate_bytes = if written_bytes >= MAX_LOG_BYTES {
+            written_bytes.saturating_add(MAX_LOG_BYTES)
+        } else {
+            MAX_LOG_BYTES
+        };
         Some(Self {
             path,
             file,
             written_bytes,
+            next_rotate_bytes,
         })
     }
 
     fn write_and_maybe_rotate(&mut self, buf: &[u8], urgent: bool) {
-        if self.written_bytes.saturating_add(buf.len() as u64) >= MAX_LOG_BYTES
+        if self.written_bytes.saturating_add(buf.len() as u64) >= self.next_rotate_bytes
             && self.written_bytes > 0
         {
             let _ = self.file.flush();
@@ -407,9 +416,16 @@ impl RotatingLogFile {
                     .append(true)
                     .open(&self.path)
                 {
+                    let fresh_len = fresh.metadata().map(|m| m.len()).unwrap_or(0);
                     self.file = fresh;
-                    self.written_bytes = 0;
+                    self.written_bytes = fresh_len;
+                    self.next_rotate_bytes = fresh_len.saturating_add(MAX_LOG_BYTES);
+                } else {
+                    // Do not spin retrying rename/open on every subsequent log line.
+                    self.next_rotate_bytes = self.written_bytes.saturating_add(MAX_LOG_BYTES);
                 }
+            } else {
+                self.next_rotate_bytes = self.written_bytes.saturating_add(MAX_LOG_BYTES);
             }
         }
         if self.file.write_all(buf).is_ok() {
@@ -1710,6 +1726,42 @@ mod tests {
             remaining_logs.len(),
             3,
             "at most 3 log files (.log, .1.log, .2.log) may exist"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_log_file_open_rotates_oversized_log_at_startup() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rust-replay-logopen-{unique}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let base = dir.join("rust-replay.log");
+        let r1 = rotated_log_path(&base, 1);
+
+        // Pre-create an oversized log (>= MAX_LOG_BYTES) before startup.
+        {
+            let f = File::create(&base).expect("create oversized log");
+            f.set_len(MAX_LOG_BYTES + 128).expect("set oversized len");
+        }
+
+        let mut log = RotatingLogFile::open(base.clone()).expect("open rotating log");
+        assert!(r1.exists(), "oversized startup log must rotate to .1.log");
+        assert_eq!(
+            std::fs::metadata(&r1).expect("r1 meta").len(),
+            MAX_LOG_BYTES + 128
+        );
+        assert_eq!(log.written_bytes, 0);
+
+        log.write_and_maybe_rotate(b"fresh-line\n", true);
+        drop(log);
+        assert_eq!(
+            std::fs::read_to_string(&base).expect("read active log"),
+            "fresh-line\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

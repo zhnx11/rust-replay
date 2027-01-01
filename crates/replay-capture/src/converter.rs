@@ -276,6 +276,8 @@ impl GpuCursorShaderBlitter {
 
     /// Copies `src_desktop` into an internal VRAM `BGRA8` render target and alpha-blends `cursor`
     /// onto it in source coordinates (`src_w x src_h`) with zero CPU readback.
+    /// Returns `Ok(None)` without running `CopyResource` or the cursor shader when the cursor is
+    /// empty or completely outside the capture region.
     fn composite_on_desktop(
         &mut self,
         device: &ID3D11Device,
@@ -285,7 +287,10 @@ impl GpuCursorShaderBlitter {
         src_h: u32,
         src_fmt: DXGI_FORMAT,
         cursor: CursorOverlay<'_>,
-    ) -> Result<ID3D11Texture2D> {
+    ) -> Result<Option<ID3D11Texture2D>> {
+        if cursor.width == 0 || cursor.height == 0 {
+            return Ok(None);
+        }
         let full_src = RECT {
             left: 0,
             top: 0,
@@ -303,7 +308,7 @@ impl GpuCursorShaderBlitter {
             src_w,
             src_h,
         ) else {
-            return Ok(src_desktop.clone());
+            return Ok(None);
         };
 
         if self.composite_tex.is_none()
@@ -424,7 +429,7 @@ impl GpuCursorShaderBlitter {
             context.PSSetShaderResources(0, Some(&empty_srv));
         }
 
-        Ok(comp_tex.clone())
+        Ok(Some(comp_tex.clone()))
     }
 }
 
@@ -714,7 +719,7 @@ impl GpuConverter {
                     desc.Format,
                     c,
                 ) {
-                    Ok(tex) => {
+                    Ok(Some(tex)) => {
                         shader_composited_tex = Some(tex);
                         if !self.logged_first_cursor_draw {
                             self.logged_first_cursor_draw = true;
@@ -730,6 +735,7 @@ impl GpuConverter {
                             );
                         }
                     }
+                    Ok(None) => {}
                     Err(err) => {
                         warn!(
                             error = %err,
@@ -1654,9 +1660,13 @@ mod tests {
         assert_eq!((sr.left, sr.top, sr.right, sr.bottom), (10, 0, 32, 32));
         assert_eq!((dr.left, dr.top, dr.right, dr.bottom), (0, 50, 22, 82));
 
-        // Completely off-screen -> None
+        // Completely off-screen or zero-sized -> None
         assert!(compute_cursor_blt_rects(1920, 0, 32, 32, 1920, 1080, full, 1920, 1080).is_none());
         assert!(compute_cursor_blt_rects(-32, 0, 32, 32, 1920, 1080, full, 1920, 1080).is_none());
+        assert!(compute_cursor_blt_rects(0, 1080, 32, 32, 1920, 1080, full, 1920, 1080).is_none());
+        assert!(compute_cursor_blt_rects(0, -32, 32, 32, 1920, 1080, full, 1920, 1080).is_none());
+        assert!(compute_cursor_blt_rects(100, 100, 0, 32, 1920, 1080, full, 1920, 1080).is_none());
+        assert!(compute_cursor_blt_rects(100, 100, 32, 0, 1920, 1080, full, 1920, 1080).is_none());
     }
 
     fn readback_nv12_as_bgra(

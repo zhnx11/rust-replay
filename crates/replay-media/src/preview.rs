@@ -2645,7 +2645,7 @@ fn load_or_generate_thumbnail(
         .context("No video frames found for thumbnail")?;
     drop(opened);
 
-    let thumb_img = fit_to_16_9_thumbnail(&frame.rgba, frame.width, frame.height)?;
+    let thumb_img = fit_to_16_9_thumbnail(frame.rgba, frame.width, frame.height)?;
 
     // Save to cache atomically with explicit PNG format (`.png.tmp` extension would fail auto-detect).
     let tmp_file = cache_file.with_extension("png.tmp");
@@ -2686,8 +2686,8 @@ fn is_frame_nearly_black(rgba: &[u8]) -> bool {
     samples == 0 || (sum / samples) < 6
 }
 
-fn fit_to_16_9_thumbnail(rgba: &[u8], src_w: u32, src_h: u32) -> Result<RgbaImage> {
-    let src: RgbaImage = ImageBuffer::from_raw(src_w, src_h, rgba.to_vec())
+fn fit_to_16_9_thumbnail(rgba: Vec<u8>, src_w: u32, src_h: u32) -> Result<RgbaImage> {
+    let src: RgbaImage = ImageBuffer::from_raw(src_w, src_h, rgba)
         .context("Invalid RGBA buffer dimensions for thumbnail")?;
 
     let src_aspect = src_w as f32 / src_h.max(1) as f32;
