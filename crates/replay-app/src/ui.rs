@@ -4615,18 +4615,25 @@ impl ReplayApp {
             );
         } else if let Some(ref active) = self.active_preview {
             if let Some((tex_id, tex_size)) = active.display_tex_info {
+                let ppp = ui.ctx().pixels_per_point().max(1.0);
                 let aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.2);
                 let inner = stage_rect.shrink(4.0);
-                // Snap fitted dimensions to exact integer pixels so 16:9 text has zero fractional stretch.
                 let raw_w = if inner.width() / inner.height().max(1.0) > aspect {
                     inner.height() * aspect
                 } else {
                     inner.width()
                 };
-                let fit_w = raw_w.floor().max(2.0);
-                let fit_h = (fit_w / aspect).round().min(inner.height().floor()).max(2.0);
-                let left = (inner.center().x - fit_w * 0.5).round();
-                let top = (inner.center().y - fit_h * 0.5).round();
+                // Snap fitted dimensions to exact even physical monitor pixels (`pixels_per_point`)
+                // while preserving aspect ratio without cropping and rendering via LINEAR filtering.
+                let fit_w_phys = ((raw_w * ppp).round().max(2.0) as u32) & !1;
+                let fit_w = fit_w_phys as f32 / ppp;
+                let fit_h_phys = (((fit_w_phys as f32 / aspect).round())
+                    .min((inner.height() * ppp).floor())
+                    .max(2.0) as u32)
+                    & !1;
+                let fit_h = fit_h_phys as f32 / ppp;
+                let left = ((inner.center().x - fit_w * 0.5) * ppp).round() / ppp;
+                let top = ((inner.center().y - fit_h * 0.5) * ppp).round() / ppp;
                 let vid_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(fit_w, fit_h));
                 p.image(
                     tex_id,

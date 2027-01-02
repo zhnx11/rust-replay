@@ -61,7 +61,21 @@ use windows::core::{GUID, HSTRING, Interface};
 
 const THUMB_WIDTH: u32 = 320;
 const THUMB_HEIGHT: u32 = 180;
-const PREVIEW_MAX_WIDTH: u32 = 1280;
+/// Maximum preview width for the 3-slot CPU `staging_ring` fallback (keeps `ColorImage` upload fast
+/// on 1440p/4K clips while preserving native resolution for <= 1080p clips).
+const PREVIEW_MAX_WIDTH_CPU: u32 = 1920;
+
+/// Returns the decode/output width limit for the active preview path:
+/// - `0` (strictly native clip resolution, e.g. 2560×1440 / 3840×2160) when GPU zero-copy
+///   (`WGL_NV_DX_interop2`) is active — zero downscaling and zero double-resampling.
+/// - `1920` when running on the CPU `staging_ring` fallback so RAM readback stays smooth.
+pub fn preview_max_width_for_mode(zero_copy: bool) -> u32 {
+    if zero_copy {
+        0
+    } else {
+        PREVIEW_MAX_WIDTH_CPU
+    }
+}
 const PREVIEW_QUEUE_CAP: usize = 3;
 const STAGING_RING_SIZE: usize = 3;
 pub const SHARED_VRAM_SLOTS: usize = 3;
@@ -2962,6 +2976,27 @@ impl VideoPreviewPlayer {
         allow_zero_copy: bool,
         on_state: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::open_with_max_width_override(
+            path,
+            initial_volume,
+            initial_muted,
+            allow_zero_copy,
+            None,
+            on_state,
+        )
+    }
+
+    /// Opens a preview player with an optional explicit `max_width_override` (`Some(w)` caps width
+    /// to `w` regardless of zero-copy mode — used by headless pixel-parity tests; `None` uses
+    /// strictly native clip resolution for GPU zero-copy and `1920` cap for CPU fallback).
+    pub fn open_with_max_width_override(
+        path: PathBuf,
+        initial_volume: f32,
+        initial_muted: bool,
+        allow_zero_copy: bool,
+        max_width_override: Option<u32>,
+        on_state: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<PreviewCmd>();
         let (audio_tx, audio_rx) = mpsc::channel::<PreviewAudioCmd>();
         let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(PREVIEW_QUEUE_CAP + 1)));
@@ -3035,6 +3070,7 @@ impl VideoPreviewPlayer {
                     thread_recycle_tx,
                     thread_stop,
                     thread_zero_copy,
+                    max_width_override,
                     thread_shared,
                     thread_perf,
                     on_state,
@@ -3744,6 +3780,7 @@ fn run_preview_thread(
     recycle_tx: mpsc::Sender<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
     zero_copy_enabled: Arc<AtomicBool>,
+    max_width_override: Option<u32>,
     shared: Arc<Mutex<SharedPreviewState>>,
     perf: Arc<Mutex<PerfSamples>>,
     on_state: Arc<dyn Fn() + Send + Sync>,
@@ -3814,11 +3851,18 @@ fn run_preview_thread(
         None
     };
 
+    let current_max_width = || -> u32 {
+        if let Some(w) = max_width_override {
+            return w;
+        }
+        preview_max_width_for_mode(zero_copy_enabled.load(Ordering::Relaxed))
+    };
+
     // Decode first frame immediately so UI paints right away, then start WASAPI audio from
     // the exact same `frame.pts_secs` so video and audio launch in lockstep.
     match read_next_sync_player_frame(
         &mut opened,
-        PREVIEW_MAX_WIDTH,
+        current_max_width(),
         &zero_copy_enabled,
         &frame_queue,
         &recycle_rx,
@@ -4030,7 +4074,7 @@ fn run_preview_thread(
             }) = read_accurate_seek_frame(
                 &mut opened,
                 clamped,
-                PREVIEW_MAX_WIDTH,
+                current_max_width(),
                 &zero_copy_enabled,
                 &frame_queue,
                 &recycle_rx,
@@ -4215,7 +4259,7 @@ fn run_preview_thread(
                         }) = read_accurate_seek_frame(
                             &mut opened,
                             clamped,
-                            PREVIEW_MAX_WIDTH,
+                            current_max_width(),
                             &zero_copy_enabled,
                             &frame_queue,
                             &recycle_rx,
@@ -4337,7 +4381,7 @@ fn run_preview_thread(
                     &mut opened,
                     &sample,
                     pts_secs,
-                    PREVIEW_MAX_WIDTH,
+                    current_max_width(),
                     &zero_copy_enabled,
                     &frame_queue,
                     &recycle_rx,
@@ -4519,7 +4563,7 @@ fn run_preview_thread(
                     }) = read_accurate_seek_frame(
                         &mut opened,
                         clamped,
-                        PREVIEW_MAX_WIDTH,
+                        current_max_width(),
                         &zero_copy_enabled,
                         &frame_queue,
                         &recycle_rx,
@@ -6030,5 +6074,22 @@ mod tests {
                 "speed={speed}: pitch drifted! measured={measured_hz:.1} Hz vs expected={freq} Hz"
             );
         }
+    }
+
+    #[test]
+    fn preview_mode_uses_native_resolution_for_zero_copy_and_caps_cpu_fallback() {
+        // GPU zero-copy: `0` means strictly native clip resolution (no downscaling).
+        let zc_limit = preview_max_width_for_mode(true);
+        assert_eq!(zc_limit, 0);
+        assert_eq!(compute_downscale_size(2560, 1440, zc_limit), (2560, 1440));
+        assert_eq!(compute_downscale_size(3840, 2160, zc_limit), (3840, 2160));
+        assert_eq!(compute_downscale_size(1920, 1080, zc_limit), (1920, 1080));
+
+        // CPU staging_ring fallback: caps at 1920 for 1440p/4K, preserves native for <= 1080p.
+        let cpu_limit = preview_max_width_for_mode(false);
+        assert_eq!(cpu_limit, 1920);
+        assert_eq!(compute_downscale_size(2560, 1440, cpu_limit), (1920, 1080));
+        assert_eq!(compute_downscale_size(1920, 1080, cpu_limit), (1920, 1080));
+        assert_eq!(compute_downscale_size(1280, 960, cpu_limit), (1280, 960));
     }
 }

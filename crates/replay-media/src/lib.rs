@@ -31,5 +31,5 @@ pub use muxer::{
 pub use preview::{
     MetricSummary, PreviewFrame, PreviewFramePayload, PreviewPerfReport, PreviewStateSnapshot,
     ReadyThumbnail, SHARED_VRAM_SLOTS, SharedAdapterLuid, SharedSlotLease, ThumbnailService,
-    VideoPreviewPlayer, extract_clip_waveform, save_clip_frame_png,
+    VideoPreviewPlayer, extract_clip_waveform, preview_max_width_for_mode, save_clip_frame_png,
 };

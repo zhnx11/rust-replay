@@ -249,9 +249,10 @@ pub fn compute_compress_plan(
             (v_bps, a_kbps)
         }
         CompressMode::TargetSizeMb(mb_raw) => {
-            // Reserve ~6.5% headroom for MP4 container overhead & VBR peaks so e.g. 10 MB / 25 MB
-            // targets fit Discord / Telegram limits reliably while maximizing visual quality.
-            let target_bytes = (mb_raw.clamp(2, 2000) as f64) * 1_048_576.0 * 0.935;
+            // Reserve ~10% headroom for MP4 container overhead, `aac-passthrough` (192 kbps), and
+            // short-clip hardware MFT PeakVBR overshoot so e.g. 10 MB / 25 MB Discord/Telegram
+            // targets strictly fit (`actual_mb <= target_mb`) without rejection.
+            let target_bytes = (mb_raw.clamp(2, 2000) as f64) * 1_048_576.0 * 0.90;
             let total_kbps = (target_bytes * 8.0 / dur) / 1000.0;
             let a_kbps = if !has_audio {
                 0

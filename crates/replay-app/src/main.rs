@@ -1148,13 +1148,15 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
     let mut presenter = WglDxInteropPresenter::new();
 
     // 1. Pixel / Color / Gamma / Y-Axis Orientation Parity Verification (Frame 0: CPU vs Zero-Copy)
+    //    Both paths decode at the same resolution (`0` = native) so every pixel can be compared 1:1.
     if let Some(ref wgl) = wgl_ctx {
         let ref_rgba = {
-            let p_ref = VideoPreviewPlayer::open_with_options(
+            let p_ref = VideoPreviewPlayer::open_with_max_width_override(
                 path.to_path_buf(),
                 0.0,
                 true,
                 false,
+                Some(0),
                 Arc::new(|| {}),
             );
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -1173,11 +1175,12 @@ fn run_headless_preview_timing_test(path: &std::path::Path) -> Result<()> {
         };
 
         if let Some((rw, rh, ref_bytes)) = ref_rgba {
-            let p_zc = VideoPreviewPlayer::open_with_options(
+            let p_zc = VideoPreviewPlayer::open_with_max_width_override(
                 path.to_path_buf(),
                 0.0,
                 true,
                 true,
+                Some(0),
                 Arc::new(|| {}),
             );
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -1520,6 +1523,13 @@ fn run_headless_compress_benchmark(path: &std::path::Path) -> Result<()> {
         let meta_after = peek_mp4_metadata(&gpu_dst);
         let _ = std::fs::remove_file(&gpu_dst);
 
+        let out_dur_after = meta_after
+            .as_ref()
+            .map(|m| m.duration_secs)
+            .filter(|d| *d > 0.0)
+            .unwrap_or(clip_dur);
+        let target_total_kbps = (plan.video_bitrate_bps / 1000) + plan.audio_bitrate_kbps;
+        let actual_total_kbps = ((res_after.size_bytes as f64 * 8.0) / out_dur_after / 1000.0).round() as u32;
         info!(
             target_mb,
             mode = "AFTER_GPU_ZERO_COPY",
@@ -1528,12 +1538,16 @@ fn run_headless_compress_benchmark(path: &std::path::Path) -> Result<()> {
             speedup_vs_before = format_args!("{:.2}x", wall_before / wall_after.max(0.01)),
             out_mb = format_args!("{:.2}", out_mb_after),
             fits_target = out_mb_after <= target_mb as f64,
-            out_res = format_args!("{}x{}", plan.out_width, plan.out_height),
-            valid_mp4 = meta_after.is_some(),
-            out_dur = format_args!(
-                "{:.2}s",
-                meta_after.as_ref().map(|m| m.duration_secs).unwrap_or(0.0)
+            out_res = format_args!(
+                "{}x{}",
+                meta_after.as_ref().map(|m| m.width).unwrap_or(plan.out_width),
+                meta_after.as_ref().map(|m| m.height).unwrap_or(plan.out_height)
             ),
+            out_fps = meta_after.as_ref().map(|m| m.fps).unwrap_or(0),
+            target_kbps = target_total_kbps,
+            actual_kbps = actual_total_kbps,
+            valid_mp4 = meta_after.is_some(),
+            out_dur = format_args!("{:.2}s", out_dur_after),
             out_audio_tracks = meta_after.as_ref().map(|m| m.audio_track_count).unwrap_or(0),
             "Compress benchmark AFTER result"
         );
