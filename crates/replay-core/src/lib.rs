@@ -10,7 +10,7 @@ pub use clip_notes::{ClipNotesStore, validate_clip_rename};
 pub use config::{
     AppConfig, AppLanguage, AudioModeConfig, CaptureBackendChoice, CaptureSource, CodecChoice,
     ColorRangeMode, EncoderLatencyMode, OutputResolution, OverlayCorner, PreviewZeroCopyMode,
-    RateControlMode, ResolutionPreset, SaveSoundPreset, ScaleMode,
+    RateControlMode, ReplayProfile, ResolutionPreset, SaveSoundPreset, ScaleMode, profile_names_eq,
 };
 pub use packet::{
     AAC_FRAME_DURATION_HNS, AAC_FRAME_SAMPLES, AUDIO_BITS_PER_SAMPLE, AUDIO_BYTES_PER_FRAME,

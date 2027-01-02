@@ -317,6 +317,107 @@ pub enum AppLanguage {
     Pl,
 }
 
+/// Unicode case-insensitive comparison for profile names (handles Cyrillic/UK/PL as well as ASCII).
+pub fn profile_names_eq(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_ascii() && tb.is_ascii() {
+        ta.eq_ignore_ascii_case(tb)
+    } else {
+        ta.to_lowercase() == tb.to_lowercase()
+    }
+}
+
+/// Named replay recording preset stored alongside `AppConfig` inside `config.toml`.
+/// Intentionally does NOT store or modify the video codec (`AppConfig::codec`) so switching,
+/// creating, or updating profiles never alters the user's hardware codec selection.
+/// Unknown legacy fields such as `codec` in older `config.toml` files are ignored on load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayProfile {
+    pub name: String,
+    pub rate_control: RateControlMode,
+    pub bitrate_mbps: u32,
+    pub fps: u32,
+    pub buffer_secs: u32,
+    pub mic_enabled: bool,
+    pub mic_separate_track: bool,
+}
+
+impl ReplayProfile {
+    /// Built-in 3 starter presets shipped with every fresh config (and used as fallback if empty/corrupt).
+    pub fn default_presets() -> Vec<Self> {
+        vec![
+            Self {
+                name: "Баланс".to_string(),
+                rate_control: RateControlMode::Quality,
+                bitrate_mbps: 18,
+                fps: 60,
+                buffer_secs: 60,
+                mic_enabled: true,
+                mic_separate_track: false,
+            },
+            Self {
+                name: "Макс. качество".to_string(),
+                rate_control: RateControlMode::Quality,
+                bitrate_mbps: 30,
+                fps: 60,
+                buffer_secs: 120,
+                mic_enabled: true,
+                mic_separate_track: true,
+            },
+            Self {
+                name: "Лёгкий".to_string(),
+                rate_control: RateControlMode::Cbr,
+                bitrate_mbps: 10,
+                fps: 60,
+                buffer_secs: 30,
+                mic_enabled: true,
+                mic_separate_track: false,
+            },
+        ]
+    }
+
+    pub fn from_config(name: impl Into<String>, cfg: &AppConfig) -> Self {
+        let mut p = Self {
+            name: name.into(),
+            rate_control: cfg.rate_control,
+            bitrate_mbps: cfg.bitrate_mbps,
+            fps: cfg.fps,
+            buffer_secs: cfg.buffer_secs,
+            mic_enabled: cfg.mic_enabled,
+            mic_separate_track: cfg.mic_separate_track,
+        };
+        p.sanitize();
+        p
+    }
+
+    pub fn sanitize(&mut self) {
+        let trimmed = self.name.trim();
+        let clean: String = trimmed.chars().take(40).collect();
+        self.name = if clean.is_empty() {
+            "Профиль".to_string()
+        } else {
+            clean
+        };
+        self.bitrate_mbps = self.bitrate_mbps.clamp(4, 50);
+        if !matches!(self.fps, 30 | 60 | 90 | 120) {
+            self.fps = 60;
+        }
+        self.buffer_secs = self.buffer_secs.clamp(5, 1200);
+    }
+
+    pub fn apply_to_config(&self, cfg: &mut AppConfig) {
+        cfg.rate_control = self.rate_control;
+        cfg.bitrate_mbps = self.bitrate_mbps;
+        cfg.fps = self.fps;
+        cfg.buffer_secs = self.buffer_secs;
+        cfg.mic_enabled = self.mic_enabled;
+        cfg.mic_separate_track = self.mic_separate_track;
+        cfg.active_profile = Some(self.name.clone());
+        cfg.sanitize();
+    }
+}
+
 /// Current schema version for `config.toml` one-time migrations.
 /// - `0`: legacy configs before v0.5.2 (where `overlay_indicator_enabled` defaulted to `true`)
 /// - `1`: v0.5.2+ (always-on corner REC indicator migrated off once to protect fullscreen DWM FPS)
@@ -407,6 +508,11 @@ pub struct AppConfig {
     pub overlay_indicator_enabled: bool,
     pub overlay_corner: OverlayCorner,
     pub overlay_hotkey: String,
+    /// Named replay recording presets & currently selected preset name.
+    #[serde(default = "ReplayProfile::default_presets")]
+    pub profiles: Vec<ReplayProfile>,
+    #[serde(default)]
+    pub active_profile: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -463,6 +569,8 @@ impl Default for AppConfig {
             overlay_indicator_enabled: false,
             overlay_corner: OverlayCorner::TopRight,
             overlay_hotkey: "Alt+F8".to_string(),
+            profiles: ReplayProfile::default_presets(),
+            active_profile: Some("Баланс".to_string()),
         }
     }
 }
@@ -675,6 +783,107 @@ impl AppConfig {
         if self.output_dir.as_os_str().is_empty() {
             self.output_dir = PathBuf::from("replays");
         }
+
+        // Sanitize & deduplicate replay profiles (always keep at least default presets).
+        let mut clean_profiles: Vec<ReplayProfile> = Vec::with_capacity(self.profiles.len().max(3));
+        for mut prof in std::mem::take(&mut self.profiles) {
+            prof.sanitize();
+            if !clean_profiles
+                .iter()
+                .any(|p| profile_names_eq(&p.name, &prof.name))
+            {
+                clean_profiles.push(prof);
+            }
+        }
+        if clean_profiles.is_empty() {
+            clean_profiles = ReplayProfile::default_presets();
+        }
+        self.profiles = clean_profiles;
+        if let Some(ref active) = self.active_profile {
+            if !self
+                .profiles
+                .iter()
+                .any(|p| profile_names_eq(&p.name, active))
+            {
+                self.active_profile = None;
+            }
+        }
+    }
+
+    /// Applies the named profile to this `AppConfig` and returns a clone of the applied profile.
+    pub fn apply_profile_by_name(&mut self, name: &str) -> Option<ReplayProfile> {
+        let found = self
+            .profiles
+            .iter()
+            .find(|p| profile_names_eq(&p.name, name))
+            .cloned()?;
+        found.apply_to_config(self);
+        Some(found)
+    }
+
+    /// Inserts a new profile or updates an existing profile with the same name (Unicode case-insensitive).
+    pub fn upsert_profile(&mut self, mut profile: ReplayProfile) {
+        profile.sanitize();
+        if let Some(slot) = self
+            .profiles
+            .iter_mut()
+            .find(|p| profile_names_eq(&p.name, &profile.name))
+        {
+            *slot = profile;
+        } else {
+            self.profiles.push(profile);
+        }
+    }
+
+    /// Renames `old_name` to `new_name` if `new_name` is non-empty and does not collide with another profile.
+    pub fn rename_profile(&mut self, old_name: &str, new_name: &str) -> bool {
+        let trimmed: String = new_name.trim().chars().take(40).collect();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(idx) = self
+            .profiles
+            .iter()
+            .position(|p| profile_names_eq(&p.name, old_name))
+        else {
+            return false;
+        };
+        if self
+            .profiles
+            .iter()
+            .enumerate()
+            .any(|(i, p)| i != idx && profile_names_eq(&p.name, &trimmed))
+        {
+            return false;
+        }
+        self.profiles[idx].name = trimmed.clone();
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(|a| profile_names_eq(a, old_name))
+        {
+            self.active_profile = Some(trimmed);
+        }
+        true
+    }
+
+    /// Deletes a profile by name, keeping at least 1 profile in the list at all times.
+    pub fn delete_profile(&mut self, name: &str) -> bool {
+        if self.profiles.len() <= 1 {
+            return false;
+        }
+        let before = self.profiles.len();
+        self.profiles.retain(|p| !profile_names_eq(&p.name, name));
+        let removed = self.profiles.len() != before;
+        if removed
+            && self
+                .active_profile
+                .as_deref()
+                .is_some_and(|a| profile_names_eq(a, name))
+        {
+            self.active_profile = self.profiles.first().map(|p| p.name.clone());
+        }
+        removed
     }
 
     pub fn resolved_output_dir(&self) -> PathBuf {
@@ -878,5 +1087,113 @@ mod tests {
                 toml::from_str(&format!("language = \"{raw}\"\n")).expect("parse language");
             assert_eq!(parsed.language, expected);
         }
+    }
+
+    #[test]
+    fn replay_profiles_roundtrip_switch_crud_and_corrupt_fallback() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("rust-replay-profiles-{unique}"));
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let cfg_path = base.join("config.toml");
+
+        // 1. Default config ships with 3 starter presets.
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.profiles.len(), 3);
+
+        // 2. Switching between all 3 default presets must NEVER overwrite the user's selected codec.
+        cfg.codec = CodecChoice::Hevc;
+        for (preset_name, exp_mbps, exp_buf, exp_sep) in [
+            ("Баланс", 18u32, 60u32, false),
+            ("Макс. качество", 30u32, 120u32, true),
+            ("Лёгкий", 10u32, 30u32, false),
+        ] {
+            let applied = cfg
+                .apply_profile_by_name(preset_name)
+                .expect("built-in preset must exist");
+            assert_eq!(applied.bitrate_mbps, exp_mbps);
+            assert_eq!(cfg.bitrate_mbps, exp_mbps);
+            assert_eq!(cfg.buffer_secs, exp_buf);
+            assert_eq!(cfg.mic_separate_track, exp_sep);
+            assert_eq!(
+                cfg.codec,
+                CodecChoice::Hevc,
+                "switching to profile '{preset_name}' must not alter selected codec"
+            );
+            assert_eq!(cfg.active_profile.as_deref(), Some(preset_name));
+        }
+
+        // 3. Create, rename, persist, reload, and delete custom profile (still keeping codec untouched).
+        cfg.codec = CodecChoice::Av1;
+        cfg.upsert_profile(ReplayProfile {
+            name: "CS2 Турнир".to_string(),
+            rate_control: RateControlMode::Cbr,
+            bitrate_mbps: 22,
+            fps: 120,
+            buffer_secs: 45,
+            mic_enabled: true,
+            mic_separate_track: true,
+        });
+        assert!(cfg.apply_profile_by_name("CS2 Турнир").is_some());
+        assert_eq!(cfg.codec, CodecChoice::Av1);
+        assert_eq!(cfg.fps, 120);
+        assert_eq!(cfg.rate_control, RateControlMode::Cbr);
+        assert!(cfg.rename_profile("CS2 Турнир", "CS2 Faceit"));
+        assert_eq!(cfg.active_profile.as_deref(), Some("CS2 Faceit"));
+
+        cfg.save_to(&cfg_path).expect("save config with profiles");
+
+        let (mut reloaded, _) = AppConfig::load_or_default_at(cfg_path.clone());
+        assert_eq!(reloaded.profiles.len(), 4);
+        assert_eq!(reloaded.active_profile.as_deref(), Some("CS2 Faceit"));
+        assert_eq!(reloaded.codec, CodecChoice::Av1);
+        assert_eq!(reloaded.fps, 120);
+
+        assert!(reloaded.delete_profile("CS2 Faceit"));
+        assert_eq!(reloaded.profiles.len(), 3);
+        // Cyrillic case-insensitive collision check & cannot delete the last remaining profile.
+        assert!(!reloaded.rename_profile("Лёгкий", "баланс"));
+        assert!(!reloaded.rename_profile("Лёгкий", "   "));
+        assert!(reloaded.delete_profile("Лёгкий"));
+        assert!(reloaded.delete_profile("Макс. качество"));
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert!(
+            !reloaded.delete_profile("Баланс"),
+            "must never delete the last remaining profile"
+        );
+
+        // 4. Legacy TOML containing old `codec = "Av1"` inside `[[profiles]]` loads cleanly without error.
+        let legacy_toml = r#"
+codec = "H264"
+active_profile = "Старый профиль"
+
+[[profiles]]
+name = "Старый профиль"
+codec = "Av1"
+rate_control = "Cbr"
+bitrate_mbps = 20
+fps = 60
+buffer_secs = 45
+mic_enabled = true
+mic_separate_track = false
+"#;
+        std::fs::write(&cfg_path, legacy_toml).expect("write legacy profile toml");
+        let (mut legacy_loaded, _) = AppConfig::load_or_default_at(cfg_path.clone());
+        assert_eq!(legacy_loaded.codec, CodecChoice::H264);
+        assert_eq!(legacy_loaded.profiles.len(), 1);
+        assert_eq!(legacy_loaded.profiles[0].name, "Старый профиль");
+        assert!(legacy_loaded.apply_profile_by_name("Старый профиль").is_some());
+        assert_eq!(legacy_loaded.codec, CodecChoice::H264);
+        assert_eq!(legacy_loaded.bitrate_mbps, 20);
+        assert_eq!(legacy_loaded.buffer_secs, 45);
+
+        // 5. Corrupt TOML falls back silently to defaults with 3 valid profiles.
+        std::fs::write(&cfg_path, b"[[profiles]\nbroken = [unterminated").expect("write corrupt");
+        let (fallback, _) = AppConfig::load_or_default_at(cfg_path);
+        assert_eq!(fallback.profiles.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

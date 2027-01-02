@@ -29,14 +29,17 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_VERSION, MFShutdown, MFStartup,
+    MFSTARTUP_FULL, MFTEnumEx, MFVideoFormat_AV1,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
     eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
@@ -1902,6 +1905,92 @@ fn pack_u32_pair(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
+/// Snapshot of hardware video encoder MFTs available on this PC (queried once for UI badges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvailableHwCodecs {
+    pub av1: bool,
+    pub hevc: bool,
+    pub h264: bool,
+}
+
+impl Default for AvailableHwCodecs {
+    fn default() -> Self {
+        Self {
+            av1: true,
+            hevc: true,
+            h264: true,
+        }
+    }
+}
+
+impl AvailableHwCodecs {
+    pub fn supports(&self, choice: CodecChoice) -> bool {
+        match choice {
+            CodecChoice::Auto => self.av1 || self.hevc || self.h264,
+            CodecChoice::Av1 => self.av1,
+            CodecChoice::Hevc => self.hevc,
+            CodecChoice::H264 => self.h264,
+        }
+    }
+}
+
+/// Probes Media Foundation once for hardware AV1 / HEVC / H.264 video encoders on the current GPU.
+/// Safe to call from any thread (uses its own balanced COM + MFStartup/MFShutdown guard).
+pub fn probe_available_hw_codecs() -> AvailableHwCodecs {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.is_ok();
+    let result = if mf_ok {
+        AvailableHwCodecs {
+            av1: enumerate_hardware_activates(Some(VideoCodec::Av1.mf_subtype()))
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
+            hevc: enumerate_hardware_activates(Some(VideoCodec::Hevc.mf_subtype()))
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
+            h264: enumerate_hardware_activates(Some(VideoCodec::H264.mf_subtype()))
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
+        }
+    } else {
+        AvailableHwCodecs::default()
+    };
+    if mf_ok {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+    if com_ok {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
+}
+
+/// Returns `Some((requested_name, active_name))` when the user explicitly chose a specific codec
+/// (e.g. `CodecChoice::Av1`) and the engine fell back to another hardware codec (e.g. `"H.264"`).
+/// Returns `None` for `CodecChoice::Auto` or when the requested codec is active.
+pub fn codec_fallback_notice(
+    requested: CodecChoice,
+    active_codec_name: &str,
+) -> Option<(&'static str, String)> {
+    let active = active_codec_name.trim();
+    if active.is_empty() {
+        return None;
+    }
+    let expected = match requested {
+        CodecChoice::Auto => return None,
+        CodecChoice::Av1 => "AV1",
+        CodecChoice::Hevc => "HEVC",
+        CodecChoice::H264 => "H.264",
+    };
+    if active.eq_ignore_ascii_case(expected) {
+        None
+    } else {
+        Some((expected, active.to_string()))
+    }
+}
+
 fn codec_fallback_priority(choice: CodecChoice) -> [VideoCodec; 3] {
     match choice {
         CodecChoice::Auto | CodecChoice::Av1 => {
@@ -1946,6 +2035,25 @@ mod tests {
         assert_eq!(
             codec_fallback_priority(CodecChoice::H264),
             [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+        );
+    }
+
+    #[test]
+    fn codec_fallback_notice_triggers_only_for_explicit_codec_mismatch() {
+        assert_eq!(codec_fallback_notice(CodecChoice::Auto, "H.264"), None);
+        assert_eq!(codec_fallback_notice(CodecChoice::Av1, "AV1"), None);
+        assert_eq!(codec_fallback_notice(CodecChoice::Av1, ""), None);
+        assert_eq!(
+            codec_fallback_notice(CodecChoice::Av1, "H.264"),
+            Some(("AV1", "H.264".to_string()))
+        );
+        assert_eq!(
+            codec_fallback_notice(CodecChoice::Av1, "HEVC"),
+            Some(("AV1", "HEVC".to_string()))
+        );
+        assert_eq!(
+            codec_fallback_notice(CodecChoice::Hevc, "H.264"),
+            Some(("HEVC", "H.264".to_string()))
         );
     }
 

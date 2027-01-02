@@ -39,14 +39,15 @@ use replay_capture::{
 use replay_core::{
     AppConfig, AppLanguage, AudioModeConfig, CaptureBackendChoice, CaptureSource, ClipNotesStore,
     CodecChoice, ColorRangeMode, EncoderLatencyMode, OutputResolution, OverlayCorner,
-    PreviewZeroCopyMode, RateControlMode, SaveSoundPreset, SavedReplayInfo, ScaleMode,
-    validate_clip_rename,
+    PreviewZeroCopyMode, RateControlMode, ReplayProfile, SaveSoundPreset, SavedReplayInfo,
+    ScaleMode, profile_names_eq, validate_clip_rename,
 };
 use replay_media::{
-    AudioMixSettings, ClipOpResult, CompressBackend, CompressMode, CompressRequest, Mp4ClipMeta,
-    PreviewFramePayload, ThumbnailService, TrimRequest, VideoPreviewPlayer, collect_mp4_files,
-    compress_clip, compute_compress_plan, detect_ffmpeg_svtav1_path, extract_clip_waveform,
-    peek_mp4_metadata, save_clip_frame_png, trim_clip_lossless, unique_sibling_path,
+    AudioMixSettings, AvailableHwCodecs, ClipOpResult, CompressBackend, CompressMode,
+    CompressRequest, Mp4ClipMeta, PreviewFramePayload, ThumbnailService, TrimRequest,
+    VideoPreviewPlayer, codec_fallback_notice, collect_mp4_files, compress_clip,
+    compute_compress_plan, detect_ffmpeg_svtav1_path, extract_clip_waveform, peek_mp4_metadata,
+    probe_available_hw_codecs, save_clip_frame_png, trim_clip_lossless, unique_sibling_path,
 };
 
 use crate::engine::{ReplayEngine, SaveSoundSettings};
@@ -1111,6 +1112,12 @@ pub fn run_tray_ui(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileEditMode {
+    Create,
+    Rename(String),
+}
+
 struct ReplayApp {
     ctx: egui::Context,
     engine: Arc<ReplayEngine>,
@@ -1132,6 +1139,7 @@ struct ReplayApp {
     default_output_hands_free: bool,
     default_mic_hands_free: bool,
     available_windows: Vec<WindowInfo>,
+    available_hw_codecs: Option<AvailableHwCodecs>,
 
     // Clips Library + Thumbnails + Built-in Preview Player
     library_clips: Vec<LibraryClip>,
@@ -1179,6 +1187,8 @@ struct ReplayApp {
     hotkey_conflicts: Vec<(String, String)>,
     overlay: Option<Arc<OverlayManager>>,
     overlay_bridge_thread: Option<JoinHandle<()>>,
+    profile_edit_mode: Option<ProfileEditMode>,
+    profile_name_input: String,
     _tray_icon: Option<TrayIcon>,
     save_menu_item: Option<MenuItem>,
     toggle_menu_item: Option<MenuItem>,
@@ -1426,6 +1436,7 @@ impl ReplayApp {
             default_output_hands_free,
             default_mic_hands_free,
             available_windows,
+            available_hw_codecs: None,
             library_clips: Vec::new(),
             library_games: Vec::new(),
             library_total_bytes: 0,
@@ -1463,6 +1474,8 @@ impl ReplayApp {
             hotkey_conflicts,
             overlay,
             overlay_bridge_thread,
+            profile_edit_mode: None,
+            profile_name_input: String::new(),
             _tray_icon: tray_icon,
             save_menu_item,
             toggle_menu_item,
@@ -1495,10 +1508,85 @@ impl ReplayApp {
             app.prefetch_library_thumbnails();
             app.ctx.request_repaint_after(Duration::from_millis(60));
         }
+        app.notify_if_codec_fell_back();
         if app.active_config.auto_check_updates {
             app.trigger_update_check(true);
         }
         app
+    }
+
+    fn notify_if_codec_fell_back(&mut self) {
+        let st = self.engine.status();
+        if !st.is_recording {
+            return;
+        }
+        if let Some((requested, active)) =
+            codec_fallback_notice(self.active_config.codec, &st.active_codec)
+        {
+            let t = tr(self.lang);
+            let msg = format!("{requested} {} {active}", t.codec_fallback_sep);
+            self.set_feedback(msg.clone(), false);
+            if let Some(ref ov) = self.overlay {
+                ov.show_toast(t.video_codec, msg, ToastKind::Info);
+            }
+        }
+    }
+
+    fn ensure_available_hw_codecs(&mut self) -> AvailableHwCodecs {
+        if let Some(cached) = self.available_hw_codecs {
+            return cached;
+        }
+        let probed = probe_available_hw_codecs();
+        self.available_hw_codecs = Some(probed);
+        probed
+    }
+
+    fn switch_replay_profile(&mut self, name: &str) {
+        if self.is_restarting {
+            return;
+        }
+        if let Some(applied) = self.draft.apply_profile_by_name(name) {
+            self.duration_unit =
+                if self.draft.buffer_secs >= 60 && self.draft.buffer_secs.is_multiple_of(60) {
+                    DurationUnit::Minutes
+                } else {
+                    DurationUnit::Seconds
+                };
+            self.apply_settings();
+            if self
+                .active_config
+                .active_profile
+                .as_deref()
+                .is_some_and(|a| profile_names_eq(a, &applied.name))
+            {
+                let t = tr(self.lang);
+                let title = format!("{}: {}", t.toast_profile_switched, applied.name);
+                let sub = format!(
+                    "{} {} • {} FPS • {} {}",
+                    applied.bitrate_mbps,
+                    t.unit_mbps,
+                    applied.fps,
+                    applied.buffer_secs,
+                    t.unit_sec
+                );
+                self.set_feedback(
+                    format!("{title} • {} {}", applied.bitrate_mbps, t.unit_mbps),
+                    false,
+                );
+                if let Some(ref ov) = self.overlay {
+                    ov.show_toast(title, sub, ToastKind::Info);
+                }
+            }
+        }
+    }
+
+    fn persist_profiles_only(&mut self) {
+        self.active_config.profiles = self.draft.profiles.clone();
+        self.active_config.active_profile = self.draft.active_profile.clone();
+        if let Err(err) = self.active_config.save_to(&self.config_path) {
+            warn!(error = %err, "Failed to save replay profiles to config.toml");
+            self.set_feedback(format!("Ошибка сохранения профилей: {err}"), true);
+        }
     }
 
     fn trigger_update_check(&mut self, silent: bool) {
@@ -2221,6 +2309,8 @@ impl ReplayApp {
             overlay_indicator_enabled,
             overlay_corner,
             overlay_hotkey,
+            profiles: _,
+            active_profile: _,
         } = &self.draft;
         let act = &self.active_config;
 
@@ -2489,6 +2579,7 @@ impl ReplayApp {
                                 ov.update_state(true, false, self.engine.is_mic_muted());
                             }
                             self.set_feedback(t.fb_applied, false);
+                            self.notify_if_codec_fell_back();
                         }
                         Err(err) => {
                             error!(error = %err, "Failed to restart ReplayEngine");
@@ -2517,6 +2608,7 @@ impl ReplayApp {
                                 ToastKind::Resumed,
                             );
                         }
+                        self.notify_if_codec_fell_back();
                     } else {
                         self.sync_tray_labels();
                         if let Some(ref ov) = self.overlay {
@@ -6238,6 +6330,174 @@ impl ReplayApp {
         card(ui, |ui| {
             card_section_title(ui, t.video_presets_title, Some(t.video_presets_desc));
 
+            // Compact Replay Profiles bar (select, update, create, rename, delete)
+            let mut switch_to_profile: Option<String> = None;
+            let mut update_active_profile = false;
+            let mut delete_active_profile: Option<String> = None;
+            let active_name = self
+                .draft
+                .active_profile
+                .clone()
+                .or_else(|| self.draft.profiles.first().map(|p| p.name.clone()))
+                .unwrap_or_default();
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(t.profiles_title)
+                        .family(semibold_family())
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                let selected_label = self
+                    .draft
+                    .profiles
+                    .iter()
+                    .find(|p| profile_names_eq(&p.name, &active_name))
+                    .map(|p| {
+                        format!(
+                            "{} ({} {} · {} FPS · {}{})",
+                            p.name, p.bitrate_mbps, t.unit_mbps, p.fps, p.buffer_secs, t.unit_sec
+                        )
+                    })
+                    .unwrap_or_else(|| active_name.clone());
+
+                egui::ComboBox::from_id_salt("replay_profile_selector")
+                    .selected_text(selected_label)
+                    .width(270.0)
+                    .show_ui(ui, |ui| {
+                        for prof in &self.draft.profiles {
+                            let is_sel = profile_names_eq(&prof.name, &active_name);
+                            let row_text = format!(
+                                "{}  ({} {} · {} FPS · {}{})",
+                                prof.name,
+                                prof.bitrate_mbps,
+                                t.unit_mbps,
+                                prof.fps,
+                                prof.buffer_secs,
+                                t.unit_sec
+                            );
+                            if ui.selectable_label(is_sel, row_text).clicked() && !is_sel {
+                                switch_to_profile = Some(prof.name.clone());
+                            }
+                        }
+                    });
+
+                if ui
+                    .add_enabled(!self.is_restarting && !active_name.is_empty(), egui::Button::new(t.profiles_update))
+                    .clicked()
+                {
+                    update_active_profile = true;
+                }
+                if ui.button(t.profiles_new).clicked() {
+                    self.profile_edit_mode = Some(ProfileEditMode::Create);
+                    self.profile_name_input.clear();
+                }
+                if ui
+                    .add_enabled(!active_name.is_empty(), egui::Button::new(t.profiles_rename))
+                    .clicked()
+                {
+                    self.profile_edit_mode = Some(ProfileEditMode::Rename(active_name.clone()));
+                    self.profile_name_input = active_name.clone();
+                }
+                if ui
+                    .add_enabled(
+                        self.draft.profiles.len() > 1 && !active_name.is_empty(),
+                        egui::Button::new(t.profiles_delete),
+                    )
+                    .clicked()
+                {
+                    delete_active_profile = Some(active_name.clone());
+                }
+            });
+
+            if let Some(mode) = self.profile_edit_mode.clone() {
+                ui.add_space(6.0);
+                let mut commit_profile_edit = false;
+                let mut cancel_profile_edit = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.profile_name_input)
+                            .hint_text(t.profiles_name_hint)
+                            .desired_width(210.0)
+                            .char_limit(40),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        commit_profile_edit = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.profile_name_input.trim().is_empty(),
+                            egui::Button::new(t.modal_save),
+                        )
+                        .clicked()
+                    {
+                        commit_profile_edit = true;
+                    }
+                    if ui.button(t.modal_cancel).clicked() {
+                        cancel_profile_edit = true;
+                    }
+                });
+                if commit_profile_edit {
+                    let clean_name = self.profile_name_input.trim().to_string();
+                    if !clean_name.is_empty() {
+                        match mode {
+                            ProfileEditMode::Create => {
+                                let mut unique_name = clean_name.clone();
+                                if self
+                                    .draft
+                                    .profiles
+                                    .iter()
+                                    .any(|p| profile_names_eq(&p.name, &unique_name))
+                                {
+                                    for n in 2..=99 {
+                                        let cand = format!("{clean_name} ({n})");
+                                        if !self
+                                            .draft
+                                            .profiles
+                                            .iter()
+                                            .any(|p| profile_names_eq(&p.name, &cand))
+                                        {
+                                            unique_name = cand;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let prof = ReplayProfile::from_config(unique_name.clone(), &self.draft);
+                                self.draft.upsert_profile(prof);
+                                self.draft.active_profile = Some(unique_name);
+                                self.persist_profiles_only();
+                            }
+                            ProfileEditMode::Rename(old) => {
+                                if self.draft.rename_profile(&old, &clean_name) {
+                                    self.persist_profiles_only();
+                                }
+                            }
+                        }
+                    }
+                    self.profile_edit_mode = None;
+                } else if cancel_profile_edit {
+                    self.profile_edit_mode = None;
+                }
+            }
+
+            if let Some(target_name) = switch_to_profile {
+                self.switch_replay_profile(&target_name);
+            } else if update_active_profile {
+                let updated = ReplayProfile::from_config(active_name.clone(), &self.draft);
+                self.draft.upsert_profile(updated);
+                self.draft.active_profile = Some(active_name);
+                self.persist_profiles_only();
+                self.set_feedback(t.fb_applied, false);
+            } else if let Some(del_name) = delete_active_profile {
+                if self.draft.delete_profile(&del_name) {
+                    self.persist_profiles_only();
+                }
+            }
+
+            setting_divider(ui);
+
             ui.columns(3, |cols| {
                 let is_compact = self.draft.rate_control == RateControlMode::Quality
                     && self.draft.quality_qp >= 28
@@ -6618,10 +6878,18 @@ impl ReplayApp {
 
             setting_divider(ui);
 
+            let hw_codecs = self.ensure_available_hw_codecs();
+            let format_codec_option = |choice: CodecChoice| -> String {
+                if choice != CodecChoice::Auto && !hw_codecs.supports(choice) {
+                    format!("{} ({})", choice.label(), t.codec_unavailable_tag)
+                } else {
+                    choice.label().to_string()
+                }
+            };
             setting_row(ui, t.video_codec, None, |ui| {
                     egui::ComboBox::from_id_salt("video_codec_combo")
-                        .selected_text(self.draft.codec.label())
-                        .width(240.0)
+                        .selected_text(format_codec_option(self.draft.codec))
+                        .width(280.0)
                         .show_ui(ui, |ui| {
                             for choice in [
                                 CodecChoice::Auto,
@@ -6629,7 +6897,11 @@ impl ReplayApp {
                                 CodecChoice::Hevc,
                                 CodecChoice::H264,
                             ] {
-                                ui.selectable_value(&mut self.draft.codec, choice, choice.label());
+                                ui.selectable_value(
+                                    &mut self.draft.codec,
+                                    choice,
+                                    format_codec_option(choice),
+                                );
                             }
                         });
                 },
